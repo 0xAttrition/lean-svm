@@ -49,6 +49,139 @@ def compileEntrypointCertifiedStrict (env : Environment) (entry : Name) (opts : 
     Except String CertifiedCompileResult :=
   compileEntrypointCertifiedWith .strict env entry opts
 
+/-- First rejected strict stage. Core compilation includes optimizer validation.
+Global lower-certificate failures have an empty node list. -/
+inductive StrictStageError where
+  | compileFailed (msg : String)
+  | extractClosureFailed (msg : String)
+  | extractConvertFailed (msg : String)
+  | replayFailed (msg : String)
+  | lowerValidateFailed (failedNodes : List (Nat × LowerCertificate.LowerRule))
+  | machineValidateFailed
+  | imageCheckFailed
+  deriving DecidableEq, Repr
+
+/-- Read-only closure discovery with an explicit budget for bounded diagnostic probes. -/
+def diagnoseStrictClosure (env : Environment) (entry : Name)
+    (budget : Nat := LowerExtract.defaultClosureBudget) : Except StrictStageError (List Name) :=
+  (LowerExtract.extractClosure env entry budget).mapError
+    StrictStageError.extractClosureFailed
+
+/-- Closure discovery is checked separately. All subsequent extraction errors are conversion errors.
+The authoritative extractor still supplies the source, rodata, and source-program check. -/
+def diagnoseStrictExtract (env : Environment) (entry : Name) :
+    Except StrictStageError (LowerSource.MonoProgram × LowerSemantics.MonoRodata) := do
+  if LowerExtract.modeledPrimitive entry then
+    throw (.extractConvertFailed "primitive entry")
+  let _ ← diagnoseStrictClosure env entry
+  (LowerExtract.extractForLower env entry).mapError StrictStageError.extractConvertFailed
+
+/-- Replay uses exactly the production replay implementation, budget, root state, and bindings. -/
+def diagnoseStrictReplay (entry : Name) (p : Program)
+    (m : LowerSource.MonoProgram) (ro : LowerSemantics.MonoRodata) :
+    Except StrictStageError LowerEvidence :=
+  (LowerTrace.emitRaw entry p m ro).mapError StrictStageError.replayFailed
+
+/-- Exact rejected node IDs paired with their actual rules, in certificate order.
+Global root, helper, source, CFG, rodata, or link failures may reject with no rejected local nodes. -/
+def strictFailedLowerNodes (p : Program) (ev : LowerEvidence) :
+    List (Nat × LowerCertificate.LowerRule) :=
+  let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
+  ev.lowerCert.nodes.toList.filterMap fun n =>
+    if LowerEndToEnd.validateLowerNode ctx n then none else some (n.id, n.rule)
+
+/-- Read-only independent validators, also usable on deliberately mutated diagnostic fixtures. -/
+def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
+    Except StrictStageError CertifiedCompileResult :=
+  if LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata r.rawProg ev.lowerCert then
+    if OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert then
+      if ProgramEndToEnd.validateMachineProgram r.optProg r.entryCert r.helperCerts then
+        if CertifiedElf.checkCertifiedImage r then
+          .ok { r with lowerEvidence? := some ev, translationValid := true }
+        else .error .imageCheckFailed
+      else .error .machineValidateFailed
+    else .error (.compileFailed "optimizer validation failed")
+  else .error (.lowerValidateFailed (strictFailedLowerNodes r.rawProg ev))
+
+/-- Read-only strict compilation diagnostics. No production lowering, replay, or validator is changed.
+Core compilation errors retain their original message. Later checks report the first rejected stage. -/
+def diagnoseStrict (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
+    Except StrictStageError CertifiedCompileResult := do
+  let r ← (compileEntrypointCertifiedCore env entry).mapError StrictStageError.compileFailed
+  let (m, ro) ← diagnoseStrictExtract env entry
+  let ev ← diagnoseStrictReplay entry (r.withOptions opts).rawProg m ro
+  diagnoseStrictValidate (r.withOptions opts) ev
+
+theorem diagnoseStrictExtract_ok (env : Environment) (entry : Name)
+    (m : LowerSource.MonoProgram) (ro : LowerSemantics.MonoRodata)
+    (h : diagnoseStrictExtract env entry = .ok (m, ro)) :
+    LowerExtract.extractForLower env entry = .ok (m, ro) := by
+  unfold diagnoseStrictExtract diagnoseStrictClosure at h
+  split at h
+  · cases h
+  · cases hc : LowerExtract.extractClosure env entry LowerExtract.defaultClosureBudget with
+    | error msg => simp [hc, Except.mapError, bind, Except.bind] at h
+    | ok names =>
+      simp only [hc, Except.mapError, bind, Except.bind] at h
+      cases hx : LowerExtract.extractForLower env entry with
+      | error msg => simp [hx] at h
+      | ok pair =>
+        simp only [hx, Except.ok.injEq] at h
+        exact h ▸ rfl
+
+/-- Staged replay and independent validation reconstruct the original authoritative emitter. -/
+theorem diagnoseStrictReplay_emit (env : Environment) (entry : Name) (p : Program)
+    (m : LowerSource.MonoProgram) (ro : LowerSemantics.MonoRodata) (ev : LowerEvidence)
+    (hx : LowerExtract.extractForLower env entry = .ok (m, ro))
+    (hr : diagnoseStrictReplay entry p m ro = .ok ev)
+    (hv : LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata p ev.lowerCert = true) :
+    LowerTrace.emit env entry p = .ok ev := by
+  unfold diagnoseStrictReplay at hr
+  cases he : LowerTrace.emitRaw entry p m ro with
+  | error msg => simp [he, Except.mapError] at hr
+  | ok raw =>
+    simp only [he, Except.mapError, Except.ok.injEq] at hr
+    subst ev
+    simp only [LowerTrace.emit, hx, bind, Except.bind, he, hv, ↓reduceIte, pure, Except.pure]
+
+/-- Diagnostic success is exactly an unchanged strict success, including its entire result. -/
+theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opts : CompileOptions)
+    (r : CertifiedCompileResult) (h : diagnoseStrict env entry opts = .ok r) :
+    compileEntrypointCertifiedStrict env entry opts = .ok r := by
+  unfold diagnoseStrict at h
+  cases hc : compileEntrypointCertifiedCore env entry with
+  | error msg => simp [hc, Except.mapError, bind, Except.bind] at h
+  | ok c =>
+    simp only [hc, Except.mapError, bind, Except.bind] at h
+    cases hx : diagnoseStrictExtract env entry with
+    | error msg => simp [hx] at h
+    | ok pair =>
+      rcases pair with ⟨m, ro⟩
+      simp only [hx] at h
+      cases hr : diagnoseStrictReplay entry (c.withOptions opts).rawProg m ro with
+      | error msg => simp [hr] at h
+      | ok ev =>
+        simp only [hr] at h
+        unfold diagnoseStrictValidate at h
+        split at h
+        · rename_i hl
+          split at h
+          · split at h
+            · rename_i hm
+              split at h
+              · rename_i hi
+                have he := diagnoseStrictReplay_emit env entry _ m ro ev
+                  (diagnoseStrictExtract_ok env entry m ro hx) hr hl
+                unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith
+                simp only [hc, bind, Except.bind, he, Except.mapError]
+                simp only [hm, hi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                cases h
+                rfl
+              · cases h
+            · cases h
+          · cases h
+        · cases h
+
 def CertifiedCompileResult.formatCertStats (r : CertifiedCompileResult) : String :=
   r.toCompileResult.formatStats ++
   "\n  ELF verify   : PASSED (sBPF v3 headers, load segments, and .text roundtrip)" ++
@@ -232,3 +365,5 @@ end LeanSVM.Compiler.CertifiedElf
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.Proofs.compileEntrypoint"
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifiedEmission."
+
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.diagnoseStrict"

@@ -221,44 +221,58 @@ private def replay (source : MonoProgram) (p : Program) :
       | _ => node code loc vars .ret kont jpMap depth reuse
     | _ => throw "unsupported replay control flow"
 
+/-- Replay the extracted source against the final program before independent validation. -/
+def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
+    (ro : LowerSemantics.MonoRodata) : Except String LowerEvidence :=
+  match findDecl m entry with
+  | none => .error "missing replay entry"
+  | some d =>
+    match d.params with
+    | [arg] =>
+      match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] [] (.direct none) (some 0) none).run {} with
+      | .error msg => .error msg
+      | .ok (root, st) => .ok ⟨m, ro, ⟨st.nodes, root, #[]⟩⟩
+    | _ => .error "replay entry must be unary"
+
 /-- Replay only the supplied final program, then run the independent whole-program checker.
     No node state exists during production lowering or any of its abandoned retries. -/
-def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except String LowerEvidence :=
-  match LowerExtract.extractForLower env entry with
-  | .error msg => .error msg
-  | .ok (m, ro) =>
-    match findDecl m entry with
-    | none => .error "missing replay entry"
-    | some d =>
-      match d.params with
-      | [arg] =>
-        match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] [] (.direct none) (some 0) none).run {} with
-        | .error msg => .error msg
-        | .ok (root, nodes) =>
-          let cert : LowerCert := ⟨nodes.nodes, root, #[]⟩
-          if validateLowerProgram m ro p cert then .ok ⟨m, ro, cert⟩
-          else .error "replayed lowering certificate rejected"
-      | _ => .error "replay entry must be unary"
+def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except String LowerEvidence := do
+  let (m, ro) ← LowerExtract.extractForLower env entry
+  let ev ← emitRaw entry p m ro
+  if validateLowerProgram ev.monoProg ev.rodata p ev.lowerCert then return ev
+  else throw "replayed lowering certificate rejected"
 
 /-- Successful emission always passes the independent checker. -/
 theorem emit_valid (env : Lean.Environment) (entry : Lean.Name) (p : Program)
     (ev : LowerEvidence) (h : emit env entry p = .ok ev) :
     validateLowerProgram ev.monoProg ev.rodata p ev.lowerCert = true := by
   unfold emit at h
+  cases hx : LowerExtract.extractForLower env entry with
+  | error msg => simp [hx, bind, Except.bind] at h
+  | ok pair =>
+    simp only [hx, bind, Except.bind] at h
+    cases hr : emitRaw entry p pair.1 pair.2 with
+    | error msg => simp [hr] at h
+    | ok raw =>
+      simp only [hr] at h
+      split at h
+      · cases h
+        assumption
+      · cases h
+
+/-- Raw replay preserves its supplied source and rodata. -/
+theorem emitRaw_extracted (entry : Lean.Name) (p : Program) (m : MonoProgram)
+    (ro : LowerSemantics.MonoRodata) (ev : LowerEvidence) (h : emitRaw entry p m ro = .ok ev) :
+    ev.monoProg = m ∧ ev.rodata = ro := by
+  unfold emitRaw at h
   split at h
   · cases h
   · split at h
-    · cases h
     · split at h
-      · split at h
-        · cases h
-        · dsimp only at h
-          split at h
-          · rename_i hv
-            cases h
-            exact hv
-          · cases h
       · cases h
+      · cases h
+        exact ⟨rfl, rfl⟩
+    · cases h
 
 /-- Replay evidence is bound to this environment and entrypoint's extraction. -/
 theorem emit_extracted (env : Lean.Environment) (entry : Lean.Name) (p : Program)
@@ -266,22 +280,18 @@ theorem emit_extracted (env : Lean.Environment) (entry : Lean.Name) (p : Program
     LowerExtract.extractForLower env entry = .ok (ev.monoProg, ev.rodata) := by
   unfold emit at h
   cases hx : LowerExtract.extractForLower env entry with
-  | error msg =>
-    rw [hx] at h
-    cases h
+  | error msg => simp [hx, bind, Except.bind] at h
   | ok pair =>
     rcases pair with ⟨m, ro⟩
-    rw [hx] at h
-    dsimp only at h
-    split at h
-    · cases h
-    · split at h
-      · split at h
-        · cases h
-        · split at h
-          · cases h
-            rfl
-          · cases h
+    simp only [hx, bind, Except.bind] at h
+    cases hr : emitRaw entry p m ro with
+    | error msg => simp [hr] at h
+    | ok raw =>
+      simp only [hr] at h
+      split at h
+      · cases h
+        obtain ⟨hm, hro⟩ := emitRaw_extracted entry p m ro ev hr
+        rw [hm, hro]
       · cases h
 
 end LowerTrace

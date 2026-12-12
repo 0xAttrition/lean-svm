@@ -499,6 +499,10 @@ private theorem materializeForLower_bound (env : Environment) (entry : Name) :
                 · exact ih rest hr d hd
             · cases h
 
+/-- Discover the production closure without converting declarations. -/
+def extractClosure (env : Environment) (entry : Name) (budget : Nat := defaultClosureBudget) :
+    Except String (List Name) := closure env modeledPrimitive budget [entry] [] []
+
 /-- Production extraction stops at modeled primitives, retains ordinary helpers, and erases
     the verified entry state parameter without renumbering its source variables.
     Rodata construction is currently unsupported, so this fragment has no source tables. -/
