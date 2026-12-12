@@ -19,6 +19,7 @@ private def usage : String :=
   "Options:\n" ++
   "  -o <path>         Output Solana sBPF v3 ELF64 .so file path (required for build)\n" ++
   "  --certify         Emit certified pre-peephole ELF with structural and .text verification\n" ++
+  "  --certify-strict  Also require source-bound lowering validation\n" ++
   "  --dump-ir         Print raw and optimized SbfIR to stdout\n" ++
   "  --dump-asm        Print generated sBPF v3 assembly to stdout\n" ++
   "  -h, --help        Show this help message\n\n" ++
@@ -58,6 +59,7 @@ def main (args : List String) : IO UInt32 := do
     let mut dumpIR := false
     let mut dumpAsm := false
     let mut certify := false
+    let mut certificationMode := CertificationMode.compat
     let mut cur := rest
     while !cur.isEmpty do
       match cur with
@@ -66,6 +68,10 @@ def main (args : List String) : IO UInt32 := do
         cur := tail
       | "--certify" :: tail =>
         certify := true
+        cur := tail
+      | "--certify-strict" :: tail =>
+        certify := true
+        certificationMode := .strict
         cur := tail
       | "--dump-ir" :: tail =>
         dumpIR := true
@@ -79,7 +85,9 @@ def main (args : List String) : IO UInt32 := do
         return 1
 
     let some outPath := outPath?
-      | do IO.eprintln "error: missing required -o <output.so> argument"; return 1
+      | do
+          IO.eprintln "error: missing required -o <output.so> argument"
+          return 1
 
     -- Initialize Lean search path including `.lake/build/lib/lean`
     initSearchPath (← findSysroot)
@@ -99,7 +107,7 @@ def main (args : List String) : IO UInt32 := do
 
     let opts : CompileOptions := { dumpIR, dumpAsm }
     if certify then
-      match compileEntrypointCertified env declName opts with
+      match compileEntrypointCertifiedWith certificationMode env declName opts with
       | .error err =>
         IO.eprintln s!"compile error ({declStr}): {err}"
         return 1

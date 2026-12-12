@@ -168,6 +168,30 @@ theorem emit_valid (env : Lean.Environment) (entry : Lean.Name) (p : Program)
           · cases h
       · cases h
 
+/-- Replay evidence is bound to this environment and entrypoint's extraction. -/
+theorem emit_extracted (env : Lean.Environment) (entry : Lean.Name) (p : Program)
+    (ev : LowerEvidence) (h : emit env entry p = .ok ev) :
+    LowerExtract.extractForLower env entry = .ok (ev.monoProg, ev.rodata) := by
+  unfold emit at h
+  cases hx : LowerExtract.extractForLower env entry with
+  | error msg =>
+    rw [hx] at h
+    cases h
+  | ok pair =>
+    rcases pair with ⟨m, ro⟩
+    rw [hx] at h
+    dsimp only at h
+    split at h
+    · cases h
+    · split at h
+      · split at h
+        · cases h
+        · split at h
+          · cases h
+            rfl
+          · cases h
+      · cases h
+
 end LowerTrace
 
 /-- Preserve production success or failure independently of certificate support. -/
