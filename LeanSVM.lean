@@ -35,3 +35,4 @@ import LeanSVM.Compiler.Driver
 import LeanSVM.Compiler.Certify
 import LeanSVM.Compiler.CertifiedEndToEnd
 import LeanSVM.Compiler.RodataProofs
+import LeanSVM.Compiler.CertificateArtifact

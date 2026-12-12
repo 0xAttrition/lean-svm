@@ -20,6 +20,7 @@ private def usage : String :=
   "  -o <path>         Output Solana sBPF v3 ELF64 .so file path (required for build)\n" ++
   "  --certify         Emit certified pre-peephole ELF with structural and .text verification\n" ++
   "  --certify-strict  Also require source-bound lowering validation\n" ++
+  "  --certify-artifact <path>  Write canonical SHA-256 certificate (implies --certify)\n" ++
   "  --dump-ir         Print raw and optimized SbfIR to stdout\n" ++
   "  --dump-asm        Print generated sBPF v3 assembly to stdout\n" ++
   "  -h, --help        Show this help message\n\n" ++
@@ -56,6 +57,7 @@ def main (args : List String) : IO UInt32 := do
       return 0
   | "build" :: modStr :: declStr :: rest =>
     let mut outPath? : Option System.FilePath := none
+    let mut artifactPath? : Option System.FilePath := none
     let mut dumpIR := false
     let mut dumpAsm := false
     let mut certify := false
@@ -66,6 +68,16 @@ def main (args : List String) : IO UInt32 := do
       | "-o" :: p :: tail =>
         outPath? := some ⟨p⟩
         cur := tail
+      | "--certify-artifact" :: p :: tail =>
+        if p.isEmpty || p.startsWith "-" then
+          IO.eprintln "usage error: --certify-artifact requires a path that does not start with '-'"
+          return 1
+        artifactPath? := some ⟨p⟩
+        certify := true
+        cur := tail
+      | ["--certify-artifact"] =>
+        IO.eprintln "usage error: --certify-artifact requires a path"
+        return 1
       | "--certify" :: tail =>
         certify := true
         cur := tail
@@ -114,6 +126,10 @@ def main (args : List String) : IO UInt32 := do
       | .ok res =>
         if let some parent := outPath.parent then
           IO.FS.createDirAll parent
+        if let some path := artifactPath? then
+          if let some parent := path.parent then
+            IO.FS.createDirAll parent
+          CertificateArtifact.writeCertificate path res
         IO.FS.writeBinFile outPath res.elfBytes
         if dumpIR then
           IO.println "=== RAW SbfIR ==="

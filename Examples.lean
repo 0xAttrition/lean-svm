@@ -29,3 +29,4 @@ import Examples.Issue67Regression
 import Examples.Issue59Regression
 import Examples.Issue68Regression
 import Examples.Issue58Regression
+import Examples.CertificateRegression

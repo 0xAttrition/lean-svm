@@ -1,0 +1,231 @@
+import Examples.CertifiedCounter
+import LeanSVM.Compiler.CertificateArtifact
+
+namespace Examples.CertificateRegression
+
+open LeanSVM LeanSVM.Compiler
+open CertificateArtifact CertifiedEndToEnd
+
+open Lean Elab Term in
+/-- Run both production compilations during elaboration, reifying only the resulting data. -/
+elab "certificate_pair" n:ident : term => do
+  let env ← getEnv
+  let name ← realizeGlobalConstNoOverloadWithInfo n
+  let quiet ← match compileEntrypointCertifiedStrict env name {} with
+    | .error msg => throwError "quiet strict compilation: {msg}"
+    | .ok r => pure r
+  let verbose ← match compileEntrypointCertifiedStrict env name { dumpIR := true, dumpAsm := true } with
+    | .error msg => throwError "verbose strict compilation: {msg}"
+    | .ok r => pure r
+  unless quiet.rawIrDump != verbose.rawIrDump && quiet.asmDump != verbose.asmDump do
+    throwError "diagnostic options did not change the dumps"
+  return toExpr (quiet, verbose.withOptions {})
+
+/-- Actual checked-counter compilations, with opposite dump settings. -/
+def counterData : CertifiedCompileResult × CertifiedCompileResult :=
+  certificate_pair LowerTrace.checkedCounter
+
+/-- Actual constant-success compilations, with opposite dump settings. -/
+def constantData : CertifiedCompileResult × CertifiedCompileResult :=
+  certificate_pair constantSuccess
+
+def counterPair : CertifiedCompileResult × CertifiedCompileResult :=
+  (counterData.1, counterData.2.withOptions { dumpIR := true, dumpAsm := true })
+
+def constantPair : CertifiedCompileResult × CertifiedCompileResult :=
+  (constantData.1, constantData.2.withOptions { dumpIR := true, dumpAsm := true })
+
+theorem counter_dumps :
+    counterPair.1.rawIrDump ≠ counterPair.2.rawIrDump ∧
+      counterPair.1.optIrDump ≠ counterPair.2.optIrDump ∧ counterPair.1.asmDump ≠ counterPair.2.asmDump := by
+  decide +kernel
+
+theorem constant_dumps :
+    constantPair.1.rawIrDump ≠ constantPair.2.rawIrDump ∧ constantPair.1.asmDump ≠ constantPair.2.asmDump := by
+  decide +kernel
+
+theorem counter_presentation :
+    counterPair.2 = counterPair.1.withOptions { dumpIR := true, dumpAsm := true } := rfl
+
+theorem constant_presentation :
+    constantPair.2 = constantPair.1.withOptions { dumpIR := true, dumpAsm := true } := rfl
+
+/-- Both real strict results have accepted evidence and image validation. -/
+theorem counter_quiet : counterPair.1 = checkedResult := rfl
+
+theorem counter_evidence : counterPair.1.lowerEvidence? = some checkedEvidence := rfl
+
+theorem counter_accepted : canIssue counterPair.1 = true := by
+  simp only [canIssue, show counterPair.1.translationValid = true from rfl,
+    ↓reduceIte, counter_evidence, ofResult]
+  rw [counter_quiet, checked_accepts.2.1, checked_accepts.2.2, ← checked_emits]
+  decide +kernel
+
+theorem constant_quiet : constantPair.1 = constantResult := rfl
+
+theorem constant_evidence : constantPair.1.lowerEvidence? = some constantEvidence := rfl
+
+theorem constant_accepted : canIssue constantPair.1 = true := by
+  simp only [canIssue, show constantPair.1.translationValid = true from rfl,
+    ↓reduceIte, constant_evidence, ofResult]
+  rw [constant_quiet, constant_accepts.1, constant_accepts.2, ← constant_emits]
+  decide +kernel
+
+/-- ELF, instructions, complete sidecar, and actual ELF SHA-256 ignore diagnostic options. -/
+theorem counter_reproducible :
+    counterPair.1.elfBytes = counterPair.2.elfBytes ∧ counterPair.1.insns = counterPair.2.insns ∧
+      certificateBytes counterPair.1 = certificateBytes counterPair.2 ∧
+      CertificateSHA256.sha256 counterPair.1.elfBytes = CertificateSHA256.sha256 counterPair.2.elfBytes := by
+  rw [counter_presentation]
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem constant_reproducible :
+    constantPair.1.elfBytes = constantPair.2.elfBytes ∧ constantPair.1.insns = constantPair.2.insns ∧
+      certificateBytes constantPair.1 = certificateBytes constantPair.2 := by
+  rw [constant_presentation]
+  exact ⟨rfl, rfl, rfl⟩
+
+/-- Each opposite-dump certificate verifies against the other real compiler result. -/
+theorem counter_cross_check :
+    checkCertificate counterPair.1 (certificateBytes counterPair.2) = true ∧
+      checkCertificate counterPair.2 (certificateBytes counterPair.1) = true := by
+  rw [counter_presentation]
+  constructor
+  · exact checkCertificate_self _ counter_accepted
+  · exact checkCertificate_self _ counter_accepted
+
+theorem constant_cross_check :
+    checkCertificate constantPair.1 (certificateBytes constantPair.2) = true ∧
+      checkCertificate constantPair.2 (certificateBytes constantPair.1) = true := by
+  rw [constant_presentation]
+  constructor
+  · exact checkCertificate_self _ constant_accepted
+  · exact checkCertificate_self _ constant_accepted
+
+/-- Corrupt exactly the first ELF byte of the real checked counter. -/
+def badImage : CertifiedCompileResult :=
+  { counterPair.1 with elfBytes := counterPair.1.elfBytes.set! 0 0 }
+
+/-- Corrupt one lowering node, retaining the entire original target and every other node. -/
+def badLower : CertifiedCompileResult :=
+  let r := counterPair.1
+  { r with lowerEvidence? := r.lowerEvidence?.map fun ev =>
+      { ev with lowerCert.nodes := ev.lowerCert.nodes.modify 0 fun n => { n with succs := [999] } } }
+
+theorem bad_image_rejected :
+    checkCertificate badImage (certificateBytes counterPair.2) = false := by
+  have h : CertifiedElf.checkCertifiedImage badImage = false := by decide +kernel
+  simp only [checkCertificate, canIssue, show badImage.translationValid = true from rfl,
+    show badImage.lowerEvidence? = some checkedEvidence from rfl, ↓reduceIte, ofResult, h,
+    Bool.and_false, Bool.false_and]
+
+theorem bad_lower_rejected :
+    checkCertificate badLower (certificateBytes counterPair.2) = false := by
+  decide +kernel
+
+/-- Removing the optimizer trace fails even with a freshly generated sidecar. -/
+theorem missing_opt_trace_rejected :
+    let r := { counterPair.1 with optCert.entryTrace := [] }
+    canIssue r = false ∧ checkCertificate r (certificateBytes r) = false := by
+  have h : OptimizeProofs.validateOptProgram counterPair.1.rawProg counterPair.1.optProg
+      { counterPair.1.optCert with entryTrace := [] } = false := by
+    decide +kernel
+  simp only [checkCertificate, canIssue, show counterPair.1.translationValid = true from rfl,
+    counter_evidence, ↓reduceIte, h, Bool.and_false, Bool.false_and]
+  exact ⟨True.intro, True.intro⟩
+
+/-- Another valid program's instructions and ELF cannot replace the certified emission. -/
+theorem substituted_emission_rejected :
+    let r := { counterPair.1 with insns := constantPair.1.insns, elfBytes := constantPair.1.elfBytes }
+    canIssue r = false ∧ checkCertificate r (certificateBytes r) = false := by
+  have h : (constantPair.1.insns == CertifiedEmission.certifiedInsns counterPair.1.optProg
+      counterPair.1.entryCert counterPair.1.helperCerts) = false := by
+    rw [counter_quiet, ← checked_emits]
+    decide +kernel
+  simp only [checkCertificate, canIssue, show counterPair.1.translationValid = true from rfl,
+    counter_evidence, ↓reduceIte, h, Bool.and_false, Bool.false_and]
+  exact ⟨True.intro, True.intro⟩
+
+/-- Different real entrypoints cannot substitute sidecars, even with opposite dump settings. -/
+theorem opposite_dump_mismatch :
+    checkCertificate counterPair.1 (certificateBytes constantPair.2) = false := by
+  simp only [checkCertificate, counter_accepted, Bool.true_and]
+  decide +kernel
+
+open Lean Elab Term in
+/-- Reify the real compiler's digest as data, then verify it independently in the kernel. -/
+elab "certificate_digest" n:ident : term => do
+  let name ← realizeGlobalConstNoOverloadWithInfo n
+  let r ← match compileEntrypointCertifiedStrict (← getEnv) name {} with
+    | .error msg => throwError "digest compilation: {msg}"
+    | .ok r => pure r
+  let digest := CertificateSHA256.sha256 r.elfBytes
+  return mkApp (.const ``ByteArray.mk []) (toExpr digest.data)
+
+def counterSHA256 : ByteArray := certificate_digest LowerTrace.checkedCounter
+
+def constantSHA256 : ByteArray := certificate_digest constantSuccess
+
+theorem counter_sha256_verified :
+    CertificateSHA256.sha256 counterPair.1.elfBytes = counterSHA256 := by
+  decide +kernel
+
+theorem constant_sha256_verified :
+    CertificateSHA256.sha256 constantPair.1.elfBytes = constantSHA256 := by
+  decide +kernel
+
+/-- The recorded digest belongs to the exact production image accepted by the image checker. -/
+theorem counter_image_and_sha256 :
+    CertifiedElf.CertifiedImage counterPair.1.elfBytes counterPair.1.insns counterPair.1.optProg.rodata ∧
+      (mkManifest counterPair.1).elfSHA256 = counterSHA256 := by
+  constructor
+  · rw [counter_quiet]
+    exact CertifiedElf.checkCertifiedImage_sound _ checked_accepts.2.2
+  · exact counter_sha256_verified
+
+/-- A one-byte production-image mutation changes its actual SHA-256 digest. -/
+theorem corrupted_image_sha256_mismatch :
+    (mkManifest badImage).elfSHA256 ≠ (mkManifest counterPair.2).elfSHA256 := by
+  decide +kernel
+
+/-- A one-node replay mutation changes the lowering-certificate SHA-256 digest. -/
+theorem corrupted_lower_sha256_mismatch :
+    (mkManifest badLower).lowerCertHash ≠ (mkManifest counterPair.2).lowerCertHash := by
+  decide +kernel
+
+/-- Opposite dump options cannot conceal substitution of a different production ELF. -/
+theorem opposite_dump_sha256_mismatch :
+    (mkManifest counterPair.1).elfSHA256 ≠ (mkManifest constantPair.2).elfSHA256 := by
+  decide +kernel
+
+/-- The artifact binds the actual extracted source and immutable rodata. -/
+theorem counter_source_bound :
+    (mkManifest counterPair.1).sourceSHA256 = CertificateSHA256.sha256
+      (CertificateCanonical.encodeMonoSource checkedEvidence.monoProg checkedEvidence.rodata) := rfl
+
+theorem constant_image_and_sha256 :
+    CertifiedElf.CertifiedImage constantPair.1.elfBytes constantPair.1.insns constantPair.1.optProg.rodata ∧
+      (mkManifest constantPair.1).elfSHA256 = constantSHA256 := by
+  constructor
+  · rw [constant_quiet]
+    exact CertifiedElf.checkCertifiedImage_sound _ constant_accepts.2
+  · exact constant_sha256_verified
+
+/-- Removing strict source evidence fails closed even with the original strict sidecar. -/
+theorem missing_strict_evidence_rejected :
+    checkCertificate { counterPair.1 with lowerEvidence? := none } (certificateBytes counterPair.2) = false := by
+  decide +kernel
+
+/-- Legacy results explicitly advertise the compatibility policy and absent source evidence. -/
+theorem legacy_policy_explicit :
+    (ofResult Legacy.exampleResult).mode = .compat ∧
+      (ofResult Legacy.exampleResult).evidencePresent = false ∧
+      (ofResult Legacy.exampleResult).translationValid = false := by
+  decide +kernel
+
+-- Re-export the universal compiler theorem alongside its production witnesses.
+export LeanSVM.Compiler (compileEntrypointCertified_deterministic)
+
+end Examples.CertificateRegression
+
+#eval LeanSVM.Verify.Hygiene.auditNamespace "Examples.CertificateRegression."

@@ -1,5 +1,6 @@
 import LeanSVM.Compiler.CertificateEncoding
 import LeanSVM.Compiler.OptimizeEndToEnd
+import LeanSVM.Compiler.LowerCertificate
 
 /-!
 Version 1 canonical binary compiler artifacts. Record fields follow declaration order,
@@ -191,6 +192,90 @@ def encodeFuncCert (fc : FuncCert) : ByteArray := artifact 3 (funcCert fc)
 /-- Entry certificate first, followed by helper certificates in their supplied order. -/
 def encodeAllocCerts (entryCert : FuncCert) (helperCerts : List FuncCert) : ByteArray :=
   artifact 4 (funcCert entryCert ++ list funcCert helperCerts)
+
+open LowerSource LowerSemantics LowerCertificate
+
+private def name : Lean.Name → Bytes
+  | .anonymous => [0]
+  | .str p s => tagged 1 [name p, string s]
+  | .num p n => tagged 2 [name p, nat n]
+
+private def lit : MonoLit → Bytes
+  | .nat n => tagged 0 [nat n]
+  | .uint8 v => tagged 1 [[v]]
+  | .uint16 v => tagged 2 [fixed 2 v.toNat]
+  | .uint32 v => tagged 3 [u32 v]
+  | .uint64 v => tagged 4 [u64 v]
+  | .bool b => tagged 5 [boolean b]
+  | .unit => [6]
+
+private def atom : MonoAtom → Bytes
+  | .var v => tagged 0 [nat v]
+  | .lit v => tagged 1 [lit v]
+  | .erased => [2]
+
+private def rhs : MonoRhs → Bytes
+  | .atom a => tagged 0 [atom a]
+  | .ctor t args => tagged 1 [nat t, list atom args]
+  | .proj i v => tagged 2 [nat i, nat v]
+  | .app f args => tagged 3 [name f, list atom args]
+  | .externCall s args => tagged 4 [string s, list atom args]
+
+mutual
+private def code : MonoCode → Bytes
+  | .letBind v r b => tagged 0 [nat v, rhs r, code b]
+  | .jp j ps jb b => tagged 1 [nat j, list nat ps, code jb, code b]
+  | .jmp j args => tagged 2 [nat j, list atom args]
+  | .cases v alts d => tagged 3 [nat v, alternatives alts, defaultCode d]
+  | .ret v => tagged 4 [nat v]
+  | .unreach => [5]
+private def alternatives : List (Nat × List MonoVar × MonoCode) → Bytes
+  | [] => [0]
+  | (t, ps, b) :: rest => tagged 1 [nat t, list nat ps, code b, alternatives rest]
+private def defaultCode : Option MonoCode → Bytes
+  | none => [0]
+  | some b => tagged 1 [code b]
+end
+
+private def decl (d : MonoDecl) : Bytes := name d.name ++ list nat d.params ++ code d.body
+
+/-- Versioned structural source and immutable rodata, retaining declaration and table order. -/
+def encodeMonoSource (p : MonoProgram) (ro : MonoRodata) : ByteArray :=
+  artifact 5 (name p.entry ++ list decl p.decls ++ list (pair u64 blob) ro)
+
+mutual
+private def varRep : VarRep → Bytes
+  | .reg r => tagged 0 [nat r]
+  | .constScalar v => tagged 1 [u64 v]
+  | .constNat n => tagged 2 [nat n]
+  | .erased => [3]
+  | .ctorTag t fs => tagged 4 [nat t, varReps fs]
+private def varReps : List VarRep → Bytes
+  | [] => [0]
+  | f :: fs => tagged 1 [varRep f, varReps fs]
+end
+
+private def rule : LowerRule → Bytes
+  | .val => [0] | .layout => [1] | .scalar => [2] | .arith => [3]
+  | .mem => [4] | .syscall => [5] | .rodata => [6] | .control => [7] | .ret => [8]
+  | .zeroFold => [9] | .inline => [10] | .helperCall => [11] | .helperRet => [12]
+  | .argPack => [13] | .fallibleRet => [14] | .arithDiamond => [15]
+
+private def kont : KontMode → Bytes
+  | .direct site => tagged 0 [option (pair nat nat) site]
+  | .loop site dsts => tagged 1 [option (pair nat nat) site, list nat dsts]
+
+private def node (n : LowerNode) : Bytes :=
+  nat n.id ++ code n.srcCode ++ option string n.irLoc.helperLabel? ++
+    nat n.irLoc.blockId ++ nat n.irLoc.stmtIdx ++ list (pair nat varRep) n.varMap ++
+    list (pair nat nat) n.jpMap ++ option nat n.callDepth? ++ rule n.rule ++
+    list nat n.succs ++ kont n.kont
+
+private def helper (h : HelperBinding) : Bytes := name h.declName ++ string h.helperLabel ++ nat h.entryNode
+
+/-- Versioned structural lowering graph, including source code, representations and continuations. -/
+def encodeLowerCert (c : LowerCert) : ByteArray :=
+  artifact 6 (array node c.nodes ++ nat c.entry ++ array helper c.helpers)
 
 /-- SHA-256 of canonical instruction bytes. -/
 def hashInsns (insns : Array SBPF.Insn) : ByteArray := CertificateSHA256.sha256 (encodeInsns insns)
