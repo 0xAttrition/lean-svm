@@ -87,19 +87,6 @@ theorem checkCertifiedImage_sound (r : CertifiedCompileResult)
     (h : checkCertifiedImage r = true) : CertifiedImage r.elfBytes r.insns r.optProg.rodata := by
   exact checkElfImage_sound _ _ _ h
 
-/-- Connect the image certificate to the exact certificate-ordered emission theorem. The
-compilation hypothesis ties the checked instruction array to the certified code generator.
--/
-theorem certifiedImage_of_certifiedCompile (e : Lean.Environment) (n : Lean.Name)
-    (o : CompileOptions) (r : CertifiedCompileResult)
-    (hc : compileEntrypointCertified e n o = .ok r) (hi : checkCertifiedImage r = true) :
-    CertifiedImage r.elfBytes (certifiedInsns r.optProg r.entryCert r.helperCerts)
-      r.optProg.rodata := by
-  have hexact := certified_emission_exact e n o r hc
-  have himage := checkCertifiedImage_sound r hi
-  rw [hexact.2.2.2.2.2] at himage
-  exact himage
-
 /-! ## Concrete kernel-checked non-vacuity and mutation witnesses
 
 The fixture uses the real assembler and ELF builder, two executable instructions, and a

@@ -314,6 +314,72 @@ theorem strictCheckedCounter_corrupted_certificate_rejected :
       strictCheckedCounterResult.1 strictCheckedCounterBadCert = false := by
   decide
 
+open LeanSVM.Compiler LeanSVM.Compiler.LowerObservation
+open LeanSVM.Compiler.ProgramMachine LeanSVM.Compiler.ProgramEndToEnd
+open LeanSVM.Compiler.EntrypointSemantics LeanSVM.Compiler.CertifiedElf
+open LeanSVM.Compiler.CertifiedEndToEnd
+
+/-- The small production witness uses exactly the checked handler defined above. -/
+theorem strictCheckedCounter_source_eq : strictCheckedCounter = LowerTrace.checkedCounter := rfl
+
+/-- The actual 408-byte image increments the counter with the runtime's exact write semantics. -/
+theorem strictCheckedCounter_increment_endToEnd {x : LeanSVM.Compiler.LowerObservation.Input}
+    {s : SvmState}
+    (ha : MachineAdmissible checkedResult.optProg checkedResult.entryCert checkedResult.helperCerts x)
+    (hi : InputRep x s) (h : s.readU64 x.ptr ≠ 0xFFFFFFFFFFFFFFFF) :
+    CertifiedImage checkedResult.elfBytes checkedResult.insns checkedResult.optProg.rodata ∧
+      ∃ z, MachineHalts checkedResult.insns checkedResult.optProg.rodata x z ∧
+        OutputRep x z 0 (s.writeU64 x.ptr (s.readU64 x.ptr + 1)) := by
+  apply checked_refines ha hi
+  simp only [checked_run, h, ↓reduceIte]
+
+/-- The same image rejects overflow and represents the unchanged runtime snapshot. -/
+theorem strictCheckedCounter_overflow_endToEnd {x : LeanSVM.Compiler.LowerObservation.Input}
+    {s : SvmState}
+    (ha : MachineAdmissible checkedResult.optProg checkedResult.entryCert checkedResult.helperCerts x)
+    (hi : InputRep x s) (h : s.readU64 x.ptr = 0xFFFFFFFFFFFFFFFF) :
+    CertifiedImage checkedResult.elfBytes checkedResult.insns checkedResult.optProg.rodata ∧
+      ∃ z, MachineHalts checkedResult.insns checkedResult.optProg.rodata x z ∧
+        OutputRep x z Err.arithmeticOverflow s := by
+  apply checked_refines ha hi
+  simp only [checked_run, h, ↓reduceIte]
+
+/-- Unary scalar success is linked to the constant-success Solana entrypoint. -/
+theorem constantSuccess_endToEnd {x : LeanSVM.Compiler.LowerObservation.Input} {s : SvmState}
+    (ha : MachineAdmissible constantResult.optProg constantResult.entryCert constantResult.helperCerts x)
+    (hi : InputRep x s) :
+    CertifiedImage constantResult.elfBytes constantResult.insns constantResult.optProg.rodata ∧
+      ∃ z, MachineHalts constantResult.insns constantResult.optProg.rodata x z ∧ OutputRep x z 0 s :=
+  constant_refines ha hi
+
+/-- Concrete snapshots exercise both branches with a valid machine stack base. -/
+def imageCounterState (v : UInt64) : SvmState :=
+  ({ mem := fun _ => 0, stackSp := 4096 } : SvmState).writeU64 1024 v
+
+private theorem imageCounterState_read (v : UInt64) :
+    (imageCounterState v).readU64 1024 = v :=
+  SvmState.readU64_writeU64_same _ _ _
+
+/-- A concrete increment run of the emitted production image, proved through source refinement. -/
+theorem imageCounter_increment_witness :
+    ∃ z, MachineHalts checkedResult.insns checkedResult.optProg.rodata
+      (LeanSVM.Compiler.LowerObservation.Input.ofSvmState 1024 (imageCounterState 0)) z ∧
+      OutputRep (LeanSVM.Compiler.LowerObservation.Input.ofSvmState 1024 (imageCounterState 0)) z 0
+        ((imageCounterState 0).writeU64 1024 1) := by
+  have h := checked_increment_image 1024 (imageCounterState 0) (by decide +kernel)
+    (by rw [imageCounterState_read]
+        decide +kernel)
+  simpa only [imageCounterState_read, UInt64.zero_add] using h
+
+/-- A concrete overflow rejection of exactly the same emitted image. -/
+theorem imageCounter_overflow_witness :
+    ∃ z, MachineHalts checkedResult.insns checkedResult.optProg.rodata
+      (LeanSVM.Compiler.LowerObservation.Input.ofSvmState 1024 (imageCounterState 0xFFFFFFFFFFFFFFFF)) z ∧
+      OutputRep
+        (LeanSVM.Compiler.LowerObservation.Input.ofSvmState 1024 (imageCounterState 0xFFFFFFFFFFFFFFFF))
+        z Err.arithmeticOverflow (imageCounterState 0xFFFFFFFFFFFFFFFF) :=
+  checked_overflow_image 1024 _ (by decide +kernel) (imageCounterState_read _)
+
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.CertifiedCounter.")
 
