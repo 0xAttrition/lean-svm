@@ -28,6 +28,8 @@ def exitValue : VarRep → Option ExitValue
   | .ctorTag 0 _ => some (.imm 0)
   | .ctorTag 1 (.constScalar c :: _) => some (.imm (if c == 0 then Err.customBase else c))
   | .ctorTag 1 (.reg r :: _) => some (.error r)
+  | .ctorTag 2 (.constScalar c :: _) => some (.imm c)
+  | .ctorTag 2 (.reg r :: _) => some (.reg r)
   | _ => none
 
 private theorem exitValue_sound {st : IRState} {rep : VarRep} {v : MonoVal} {a : ExitValue}
@@ -55,7 +57,6 @@ private theorem exitValue_sound {st : IRState} {rep : VarRep} {v : MonoVal} {a :
         rfl
       | succ t =>
         cases t with
-        | succ t => simp [exitValue] at h
         | zero =>
           cases fs with
           | nil => simp [exitValue] at h
@@ -70,6 +71,23 @@ private theorem exitValue_sound {st : IRState} {rep : VarRep} {v : MonoVal} {a :
               all_goals try contradiction
               all_goals cases h
               all_goals simp_all [VarRep.Matches, entryCode, ExitValue.eval]
+        | succ t =>
+          cases t with
+          | succ t => simp [exitValue] at h
+          | zero =>
+            cases fs with
+            | nil => simp [exitValue] at h
+            | cons f fs =>
+              cases vs with
+              | nil => contradiction
+              | cons w ws =>
+                have hhead := hm.1
+                cases f
+                all_goals cases w
+                all_goals simp only [exitValue, Option.some.injEq] at h
+                all_goals try contradiction
+                all_goals cases h
+                all_goals simp_all [VarRep.Matches, entryCode, ExitValue.eval]
   | constNat => simp [exitValue] at h
   | erased => simp [exitValue] at h
 
@@ -556,6 +574,34 @@ theorem helper_location_rejected : checkReturn
 theorem nonentry_function_rejected : checkReturn
     { okCtx with target := { okCtx.target with entry := { okCtx.target.entry with isEntry := false } } }
     okNode = false := by decide
+
+/-- A constant pair exit uses its first field verbatim. In particular, zero stays success. -/
+def pairConstCtx (code : UInt64) : LowerCtx :=
+  returnContext (.ctorTag pairTag [.constScalar code, .erased])
+    (.letBind 1 (.ctor pairTag [.lit (.uint64 code), .erased]) (.ret 1))
+    #[{ id := 0, stmts := #[.constImm 0 code], term := .ret 0 }]
+
+theorem pair_constant_success_checked : checkReturn (pairConstCtx 0)
+    (returnNode (.ctorTag pairTag [.constScalar 0, .erased])) = true := by decide
+
+theorem pair_constant_error_checked : checkReturn (pairConstCtx 7)
+    (returnNode (.ctorTag pairTag [.constScalar 7, .erased])) = true := by decide
+
+theorem pair_constant_normalized_zero_checked : checkReturn (pairConstCtx Err.customBase)
+    (returnNode (.ctorTag pairTag [.constScalar Err.customBase, .erased])) = true := by decide
+
+/-- The pair checker rejects another normalization of a successful zero. -/
+theorem pair_success_renormalized_rejected : checkReturn
+    (returnContext (.ctorTag pairTag [.constScalar 0, .erased]) (.ret 1)
+      #[{ id := 0, stmts := #[.constImm 0 Err.customBase], term := .ret 0 }])
+    (returnNode (.ctorTag pairTag [.constScalar 0, .erased])) = false := by decide
+
+/-- Missing and nonscalar pair codes cannot masquerade as a successful entry result. -/
+theorem pair_missing_code_rejected : checkReturn (pairConstCtx 0)
+    (returnNode (.ctorTag pairTag [])) = false := by decide
+
+theorem pair_erased_code_rejected : checkReturn (pairConstCtx 0)
+    (returnNode (.ctorTag pairTag [.erased, .erased])) = false := by decide
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerReturn."
 

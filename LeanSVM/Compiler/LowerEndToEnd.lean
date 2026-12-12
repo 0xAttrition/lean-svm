@@ -389,6 +389,75 @@ theorem wit_arith_rejected :
     validateLowerNode witCtx { witNode0 with rule := .arith } = false := by
   decide
 
+/-- A `runEntry` pair carries an already-normalized exit code and an erased runtime state. -/
+def pairBody (code : UInt64) : MonoCode :=
+  .letBind 2 (.atom (.lit (.uint64 code)))
+    (.letBind 1 (.ctor pairTag [.var 2, .erased]) (.ret 1))
+
+def pairSource (code : UInt64) : MonoProgram := mkProg (pairBody code)
+
+def pairTarget (code : UInt64) : Program :=
+  { entry := { name := "pair_entry", params := #[0]
+               blocks := #[{ id := 0, stmts := #[.constImm 1 code], term := .ret 1 }] }
+    rodata := ByteArray.empty }
+
+def pairCert (code : UInt64) : LowerCert :=
+  { entry := 0, helpers := #[], nodes := #[
+    { id := 0, srcCode := pairBody code, irLoc := ⟨none, 0, 0⟩, varMap := [(0, .reg 0)]
+      jpMap := [], callDepth? := some 0, rule := .val, succs := [1] },
+    { id := 1, srcCode := .letBind 1 (.ctor pairTag [.var 2, .erased]) (.ret 1)
+      irLoc := ⟨none, 0, 1⟩, varMap := [(2, .reg 1)]
+      jpMap := [], callDepth? := some 0, rule := .layout, succs := [2] },
+    { id := 2, srcCode := .ret 1, irLoc := ⟨none, 0, 1⟩
+      varMap := [(1, .ctorTag pairTag [.reg 1, .erased])]
+      jpMap := [], callDepth? := some 0, rule := .ret, succs := [] }] }
+
+/-- Success, nonzero error, and normalized error zero all pass the whole-program validator. -/
+theorem pair_success_checked : validateLowerProgram (pairSource 0) [] (pairTarget 0) (pairCert 0) = true := by
+  decide
+
+theorem pair_error_checked : validateLowerProgram (pairSource 7) [] (pairTarget 7) (pairCert 7) = true := by
+  decide
+
+theorem pair_normalized_zero_checked : validateLowerProgram (pairSource Err.customBase) []
+    (pairTarget Err.customBase) (pairCert Err.customBase) = true := by
+  decide
+
+theorem pair_success_refines : LowerRefines (pairSource 0) [] (pairTarget 0) :=
+  validateLowerProgram_sound _ _ _ _ pair_success_checked
+
+theorem pair_error_refines : LowerRefines (pairSource 7) [] (pairTarget 7) :=
+  validateLowerProgram_sound _ _ _ _ pair_error_checked
+
+theorem pair_normalized_zero_refines :
+    LowerRefines (pairSource Err.customBase) [] (pairTarget Err.customBase) :=
+  validateLowerProgram_sound _ _ _ _ pair_normalized_zero_checked
+
+/-- Symbolic halting witnesses preserve arbitrary input memory and host state. -/
+theorem pair_halts (code : UInt64) (x : Input) :
+    MonoHalts (pairSource code) [] x ⟨code, x.initMem, x.hostState⟩ := by
+  refine .step (.letVal rfl) ?_
+  refine .step (.letVal rfl) ?_
+  exact .step (.retTop rfl) (.refl _)
+
+/-- A corrupted return register is rejected despite a valid target CFG. -/
+def pairWrongTarget : Program :=
+  { (pairTarget 7) with entry := { (pairTarget 7).entry with blocks := #[
+    { id := 0, stmts := #[.constImm 1 7], term := .ret 0 }] } }
+
+theorem pair_wrong_return_cfg : checkProgramCFG pairWrongTarget = true := by decide
+
+theorem pair_wrong_return_rejected :
+    validateLowerProgram (pairSource 7) [] pairWrongTarget (pairCert 7) = false := by decide
+
+/-- Replacing the pair representation with `SvmStep.ok` fails at its constructor link. -/
+def pairWrongTagCert : LowerCert :=
+  let n := { (pairCert 7).nodes[2] with varMap := [(1, .ctorTag 0 [.reg 1, .erased])] }
+  { (pairCert 7) with nodes := (pairCert 7).nodes.set! 2 n }
+
+theorem pair_wrong_tag_rejected :
+    validateLowerProgram (pairSource 7) [] (pairTarget 7) pairWrongTagCert = false := by decide
+
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerEndToEnd."
 
 end LeanSVM.Compiler.LowerEndToEnd

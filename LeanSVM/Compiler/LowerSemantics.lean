@@ -25,6 +25,8 @@
     (the trailing `SvmState` argument is optional), `rawStackAlloc` threads the stack pointer.
   * The entry result follows `SolanaM`/`SvmStep`: `.ctor 0 _` ↦ `0`, `.ctor 1 (code :: _)` ↦ `code`
     (`0` and a missing/erased code become `Err.customBase`), a scalar ↦ itself, `erased` ↦ `0`.
+  * `Prod.mk` uses the reserved `pairTag`: its scalar first field is returned unchanged.
+    `SolanaM.runEntry` has already normalized an error zero before constructing this pair.
   * Anything else that is not a declaration of the program traps. `externCall sym` runs the host
     syscall `CompileProofs.solanaSyscallSem` on up to 5 scalar arguments (missing ones are `0`).
 -/
@@ -369,7 +371,7 @@ def jmpTarget (e : MonoEnv) (j : MonoVar) (args : List MonoAtom) : Option (MonoE
     | none => none
   | none => none
 
-/-- Exit code of the entry's returned value (`SvmStep Unit` / `UInt64` / `Unit`), `none` = trap. -/
+/-- Exit code of an entry result, including the already-normalized `runEntry` pair. -/
 def entryCode : MonoVal → Option UInt64
   | .scalar r => some r
   | .erased => some 0
@@ -384,7 +386,35 @@ def entryCode : MonoVal → Option UInt64
       if n % 2 ^ 64 == 0 then some Err.customBase
       else if n < 2 ^ 64 then some (UInt64.ofNat n) else none
     | some _ => none
+  | .ctor 2 (.scalar c :: _) => some c
   | .ctor _ _ => none
+
+/-- Pair codes are raw words, including successful zero. No second normalization occurs. -/
+theorem entryCode_pair (code : UInt64) (state : MonoVal) :
+    entryCode (.ctor pairTag [.scalar code, state]) = some code := rfl
+
+/-- `runEntry` normalizes only the error branch before the code reaches the pair ABI. -/
+theorem entryCode_runEntry (m : SolanaM Unit) (s : SvmState) :
+    entryCode (.ctor pairTag [.scalar (SolanaM.runEntry m s).1, .erased]) =
+      some (match m s with
+        | .ok _ _ => 0
+        | .err code _ => if code == 0 then Err.customBase else code) := by
+  cases h : m s with
+  | ok value state => simp [SolanaM.runEntry, h, entryCode, pairTag]
+  | err code state => simp [SolanaM.runEntry, h, entryCode, pairTag]
+
+theorem entryCode_runEntry_success (s : SvmState) :
+    entryCode (.ctor pairTag [.scalar (SolanaM.runEntry (fun st => .ok () st) s).1, .erased]) =
+      some 0 := rfl
+
+theorem entryCode_runEntry_nonzero (code : UInt64) (s : SvmState) (hne : code ≠ 0) :
+    entryCode (.ctor pairTag [.scalar (SolanaM.runEntry (SolanaM.fail code) s).1, .erased]) =
+      some code := by
+  simp [SolanaM.runEntry, SolanaM.fail, hne, entryCode, pairTag]
+
+theorem entryCode_runEntry_zero_error (s : SvmState) :
+    entryCode (.ctor pairTag [.scalar (SolanaM.runEntry (SolanaM.fail 0) s).1, .erased]) =
+      some Err.customBase := rfl
 
 /-! ## 3. Small-step semantics -/
 

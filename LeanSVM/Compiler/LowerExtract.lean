@@ -20,12 +20,25 @@ theorem witness_monoExt_precedence (env : Environment) (n : Name) (d1 : Decl .pu
   intro _baseResult _hBase
   unfold lookupMonoDecl?
   rw [hMono]
-/-- Constructor tag and number of erased type parameters, resolved from the source environment. -/
+/-- Encoded source constructor tag and number of erased type parameters. -/
 abbrev CtorLookup := Name → Option (Nat × Nat)
 def ctorInfoFromEnv (env : Environment) : CtorLookup := fun n =>
   match env.find? n with
-  | some (.ctorInfo ci) => some (ci.cidx, ci.numParams)
+  | some (.ctorInfo ci) => some (if n == ``Prod.mk then pairTag else ordinaryCtorTag ci.cidx, ci.numParams)
   | _ => none
+/-- Pair identity is independent of its ordinary constructor index (which is also zero). -/
+theorem ctorInfo_pair (env : Environment) (ci : ConstructorVal)
+    (h : env.find? ``Prod.mk = some (.ctorInfo ci)) :
+    ctorInfoFromEnv env ``Prod.mk = some (pairTag, ci.numParams) := by
+  simp [ctorInfoFromEnv, h]
+
+/-- Every other constructor is disjoint from the pair tag, including constructors indexed 2. -/
+theorem ctorInfo_nonpair (env : Environment) (fn : Name) (ci : ConstructorVal)
+    (h : env.find? fn = some (.ctorInfo ci)) (hne : fn ≠ ``Prod.mk) :
+    ctorInfoFromEnv env fn = some (ordinaryCtorTag ci.cidx, ci.numParams) ∧
+      ordinaryCtorTag ci.cidx ≠ pairTag := by
+  exact ⟨by simp [ctorInfoFromEnv, h, hne], ordinaryCtorTag_ne_pairTag _⟩
+
 abbrev VMap := List (FVarId × Nat)
 abbrev CSt := Nat × VMap
 private def bindFv (st : CSt) (fv : FVarId) : Nat × CSt :=
@@ -294,7 +307,7 @@ theorem witness_missing_decl_rejected (env : Environment) (entry : Name) (fuel :
   exact ⟨"missing declaration", rfl⟩
 private def witnessCtorInfo : CtorLookup := fun n =>
   if n == ``Option.some then some (1, 1)
-  else if n == `E.third then some (2, 0)
+  else if n == `E.third then some (ordinaryCtorTag 2, 0)
   else none
 /-- A return computes in the kernel, independently of constructor metadata. -/
 theorem witness_lower_return_kernel (ctorInfo? : CtorLookup) :
@@ -309,7 +322,7 @@ private def ctorAndCasesCode : Code .pure :=
 theorem witness_lower_ctor_and_cases_kernel :
     lowerCode witnessCtorInfo 3 (1, [(⟨`x⟩, 0)]) ctorAndCasesCode =
       .ok (.letBind 1 (.ctor 1 [.var 0])
-        (.cases 0 [(2, [], .ret 1)] (some (.ret 0)))) := rfl
+        (.cases 0 [(ordinaryCtorTag 2, [], .ret 1)] (some (.ret 0)))) := rfl
 /-- Unknown alternative names fail rather than acquiring a fabricated tag. -/
 theorem witness_unknown_ctor_rejected_kernel :
     lowerCode (fun _ => none) 2 (1, [(⟨`x⟩, 0)])
@@ -326,6 +339,32 @@ theorem witness_code_fuel_rejected_kernel :
     refsCode 0 (.return ⟨`v⟩) = .error "reference traversal fuel exhausted" ∧
       lowerCode witnessCtorInfo 0 (1, [(⟨`v⟩, 0)]) (.return ⟨`v⟩) =
         .error "lowering fuel exhausted" := ⟨rfl, rfl⟩
+
+private def entryCtorInfo : CtorLookup := fun fn =>
+  if fn == ``Prod.mk then some (pairTag, 2)
+  else if fn == ``LeanSVM.SvmStep.ok then some (0, 1)
+  else if fn == ``LeanSVM.SvmStep.err then some (1, 1)
+  else none
+
+/-- The same zero-indexed LCNF constructors extract to distinct source identities.
+    Type parameters are dropped, while the exit code and state operands stay in order. -/
+theorem witness_pair_identity :
+    lowerRhs entryCtorInfo [(⟨`code⟩, 0), (⟨`state⟩, 1)]
+      (.const ``Prod.mk [] #[.erased, .erased, .fvar ⟨`code⟩, .fvar ⟨`state⟩]) =
+        .ok (.ctor pairTag [.var 0, .var 1]) ∧
+    lowerRhs entryCtorInfo [(⟨`code⟩, 0), (⟨`state⟩, 1)]
+      (.const ``LeanSVM.SvmStep.ok [] #[.erased, .fvar ⟨`code⟩, .fvar ⟨`state⟩]) =
+        .ok (.ctor 0 [.var 0, .var 1]) ∧
+    lowerRhs entryCtorInfo [(⟨`code⟩, 0), (⟨`state⟩, 1)]
+      (.const ``LeanSVM.SvmStep.err [] #[.erased, .fvar ⟨`code⟩, .fvar ⟨`state⟩]) =
+        .ok (.ctor 1 [.var 0, .var 1]) := ⟨rfl, rfl, rfl⟩
+
+/-- Pair case alternatives use exactly the same tag as pair construction. -/
+theorem witness_pair_alternative :
+    lowerCode entryCtorInfo 2 (1, [(⟨`pair⟩, 0)])
+      (.cases (.mk ``Prod (.const ``Nat []) ⟨`pair⟩
+        #[.alt ``Prod.mk #[] (.return ⟨`pair⟩)])) =
+      .ok (.cases 0 [(pairTag, [], .ret 0)] none) := rfl
 
 /-- Supported syscall boundary: symbol, runtime arity, and whether it returns a scalar. -/
 def syscallModel? (fn : Name) : Option (String × Nat × Bool) :=

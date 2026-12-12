@@ -31,6 +31,19 @@ inductive MonoAtom where
   | erased
   deriving Repr, BEq, DecidableEq, Inhabited
 
+/-- Reserved source constructor tag for `Prod.mk`, distinct from `SvmStep.ok` and `SvmStep.err`.
+    Extraction shifts ordinary constructor indices at or above 2 to leave this slot free.
+    Constructor construction and case alternatives use the same encoding. -/
+def pairTag : Nat := 2
+
+/-- Encode a non-pair constructor index without colliding with `pairTag`. -/
+def ordinaryCtorTag (idx : Nat) : Nat := if idx < pairTag then idx else idx + 1
+
+theorem ordinaryCtorTag_ne_pairTag (idx : Nat) : ordinaryCtorTag idx ≠ pairTag := by
+  unfold ordinaryCtorTag pairTag
+  split
+  all_goals omega
+
 /-- Right-hand side of a `letBind` in LCNF Mono. -/
 inductive MonoRhs where
   | atom (a : MonoAtom)
