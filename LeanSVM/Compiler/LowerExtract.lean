@@ -221,10 +221,13 @@ private theorem materialize_spec (env : Environment) :
             | inr hmem =>
               exact ih ds heq d hmem
       · cases h
+/-- Default work budget for declaration closure extraction. -/
+def defaultClosureBudget : Nat := 8192
+
 /-- Entry plus transitively referenced local `.code` declarations.
     Missing entries, `.extern` entries, and programs `checkMonoProgram` rejects
-    return `.error`. `fuel` bounds the walk (default 256). -/
-def extractMono (env : Environment) (entry : Name) (fuel : Nat := 256) :
+    return `.error`. `fuel` bounds the walk (default `defaultClosureBudget`). -/
+def extractMono (env : Environment) (entry : Name) (fuel : Nat := defaultClosureBudget) :
     Except String MonoProgram :=
   match lookupMonoDecl? env entry with
   | none => .error "missing declaration"
@@ -338,10 +341,13 @@ def syscallModel? (fn : Name) : Option (String × Nat × Bool) :=
   else if fn == `LeanSVM.sysGetRent then some ("sol_get_rent_sysvar", 1, true)
   else if fn == `LeanSVM.sysSetReturnData then some ("sol_set_return_data", 2, false)
   else if fn == `LeanSVM.sysGetReturnData then some ("sol_get_return_data", 3, true)
+  else if fn == `LeanSVM.sysInvokeSignedC then some ("sol_invoke_signed_c", 5, true)
+  else if fn == `LeanSVM.sysTryFindProgramAddress then some ("sol_try_find_program_address", 5, true)
   else none
 
 /-- Implementations of modeled primitives must not enter the source declaration closure. -/
 def modeledPrimitive (fn : Name) : Bool :=
+  fn == `LeanSVM.rawStackAlloc ||
   (LowerSemantics.loadOps.lookup fn).isSome ||
   (LowerSemantics.storeOps.lookup fn).isSome ||
   (LowerSemantics.scalarBinOps.lookup fn).isSome ||
@@ -460,7 +466,7 @@ private theorem materializeForLower_bound (env : Environment) (entry : Name) :
 def extractForLower (env : Environment) (entry : Name) :
     Except String (MonoProgram × LowerSemantics.MonoRodata) :=
   if modeledPrimitive entry then .error "primitive entry"
-  else match closure env modeledPrimitive 256 [entry] [] [] with
+  else match closure env modeledPrimitive defaultClosureBudget [entry] [] [] with
   | .error msg => .error msg
   | .ok names =>
     match materializeForLower env entry names with
@@ -489,6 +495,55 @@ theorem extractForLower_bound (env : Environment) (entry : Name)
           cases h
           exact ⟨rfl, hcheck, rfl, materializeForLower_bound env entry names ds hm⟩
         · cases h
+
+/-- Both extraction entrypoints share the larger closure budget. -/
+theorem witness_default_closure_budget :
+    defaultClosureBudget = 8192 ∧ 256 < defaultClosureBudget := by
+  exact ⟨rfl, by decide⟩
+
+/-- Allocation uses the existing stack primitive semantics and retains its original binding. -/
+theorem witness_stack_alloc_binding (dst : MonoVar) (size state : MonoAtom) (body : MonoCode) :
+    modeledPrimitive `LeanSVM.rawStackAlloc = true ∧
+      syscallBinding dst (.app `LeanSVM.rawStackAlloc [size, state]) body =
+        .ok (.letBind dst (.app `LeanSVM.rawStackAlloc [size, state]) body) := by
+  exact ⟨rfl, rfl⟩
+
+/-- CPI and PDA search stop closure expansion at their scalar syscall boundary. -/
+theorem witness_descriptor_syscall_models :
+    syscallModel? `LeanSVM.sysInvokeSignedC = some ("sol_invoke_signed_c", 5, true) ∧
+      syscallModel? `LeanSVM.sysTryFindProgramAddress =
+        some ("sol_try_find_program_address", 5, true) ∧
+      modeledPrimitive `LeanSVM.sysInvokeSignedC = true ∧
+      modeledPrimitive `LeanSVM.sysTryFindProgramAddress = true := by
+  exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Modeled implementations are excluded even when their LCNF declarations are available. -/
+theorem witness_primitive_closure_stops (env : Environment) (fn : Name)
+    (h : modeledPrimitive fn = true) :
+    closure env modeledPrimitive 1 [fn] [] [] = .ok [] := by
+  simp [closure, h]
+
+/-- CPI forwards all five runtime operands, erases state, and wraps the scalar result. -/
+theorem witness_invoke_signed_binding (dst : MonoVar) (a b c d e state : MonoAtom)
+    (body : MonoCode) :
+    syscallBinding dst (.app `LeanSVM.sysInvokeSignedC [a, b, c, d, e, state]) body =
+      .ok (.letBind dst (.externCall "sol_invoke_signed_c" [a, b, c, d, e])
+        (.letBind dst (.ctor 0 [.var dst, .erased]) body)) := rfl
+
+/-- PDA search preserves the seed, program, address and bump operands in ABI order. -/
+theorem witness_try_find_address_binding (dst : MonoVar) (a b c d e state : MonoAtom)
+    (body : MonoCode) :
+    syscallBinding dst (.app `LeanSVM.sysTryFindProgramAddress [a, b, c, d, e, state]) body =
+      .ok (.letBind dst (.externCall "sol_try_find_program_address" [a, b, c, d, e])
+        (.letBind dst (.ctor 0 [.var dst, .erased]) body)) := rfl
+
+/-- Missing runtime operands are rejected for both descriptor syscalls. -/
+theorem witness_descriptor_syscall_arity_rejected (dst : MonoVar) (body : MonoCode) :
+    syscallBinding dst (.app `LeanSVM.sysInvokeSignedC []) body =
+      .error "syscall requires runtime arguments and state" ∧
+    syscallBinding dst (.app `LeanSVM.sysTryFindProgramAddress []) body =
+      .error "syscall requires runtime arguments and state" := by
+  exact ⟨rfl, rfl⟩
 
 end LeanSVM.Compiler.LowerExtract
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerExtract."
