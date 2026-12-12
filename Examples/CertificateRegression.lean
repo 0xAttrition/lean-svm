@@ -223,6 +223,40 @@ theorem legacy_policy_explicit :
       (ofResult Legacy.exampleResult).translationValid = false := by
   decide +kernel
 
+/-- Whole-program kernel acceptance for the six-node, two-constructor inline body. -/
+theorem multinode_inline_accepted :
+    let ctx := LowerInline.multiCtx
+    LowerEndToEnd.validateLowerProgram ctx.source ctx.rodata ctx.target ctx.cert = true := by
+  decide
+
+/-- Accepted multi-node inlining composes to source-to-IR refinement. -/
+theorem multinode_inline_refines :
+    LowerSemantics.LowerRefines LowerInline.multiSource [] LowerInline.multiTarget :=
+  LowerEndToEnd.validateLowerProgram_sound _ _ _ _ multinode_inline_accepted
+
+/-- The two constructors and the caller continuation execute successfully for every input. -/
+theorem multinode_inline_source_halts (x : LowerObservation.Input) :
+    LowerSemantics.MonoHalts LowerInline.multiSource [] x ⟨0, x.initMem, x.hostState⟩ := by
+  refine .step (.letCall rfl) ?_
+  refine .step (.letVal rfl) ?_
+  refine .step (.letVal rfl) ?_
+  refine .step (.retFrame rfl) ?_
+  refine .step (.letVal rfl) ?_
+  exact .step (.retTop rfl) (.refl _)
+
+/-- Non-vacuous source-to-IR execution through the complete multi-node inline body. -/
+theorem multinode_inline_end_to_end (x : LowerObservation.Input) :
+    ∃ z, LowerObservation.IRHalts LowerInline.multiTarget x z ∧
+      LowerObservation.ObsEq x ⟨0, x.initMem, x.hostState⟩ z :=
+  multinode_inline_refines x _ (multinode_inline_source_halts x)
+
+/-- The return-edge mutation retains valid links but fails independent node validation. -/
+theorem multinode_inline_mutation_rejected :
+    let ctx := LowerInline.multiBadCtx
+    LowerCertificate.checkNodeLinks ctx = true ∧
+      LowerEndToEnd.validateLowerProgram ctx.source ctx.rodata ctx.target ctx.cert = false := by
+  decide
+
 -- Re-export the universal compiler theorem alongside its production witnesses.
 export LeanSVM.Compiler (compileEntrypointCertified_deterministic)
 

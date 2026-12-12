@@ -363,27 +363,27 @@ theorem checkDirect_sound : RuleSound checkDirect := by
     next => contradiction
   next => contradiction
 
-def checkInline (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  n.rule == .inline && match n.srcCode, n.succs with
+/-- Enter an inline body, obtaining its resume site from the callee continuation.
+    Each body node, including the eventual return, is validated independently. -/
+def checkInlineBody (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.srcCode, n.succs with
   | .letBind dst (.app fn args) cont, [j] => Id.run do
     let some decl := findDecl ctx.source fn | return false
     let some s := ctx.cert.nodes[j]? | return false
-    let [jr] := s.succs | return false
+    let .direct (some (jr, retDst)) := s.kont | return false
     let some t := ctx.cert.nodes[jr]? | return false
     return decide (
-      s.srcCode = decl.body ∧ s.rule = .inline ∧
-      s.kont = .direct (some (jr, dst)) ∧ s.irLoc = n.irLoc ∧ s.jpMap = [] ∧
+      s.srcCode = decl.body ∧ retDst = dst ∧ s.irLoc = n.irLoc ∧ s.jpMap = [] ∧
       s.callDepth? = n.callDepth? ∧ decl.params.Nodup ∧
       (∀ p ∈ s.varMap, p.1 ∈ decl.params) ∧ t.srcCode = cont ∧ t.jpMap = [] ∧ Flow n t ∧
       (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ stable p.2 = true) ∧
       checkUnique s.varMap = true ∧ checkParams n.varMap s.varMap decl.params args = true ∧
-      checkDirect ctx s = true ∧ headNotCall ctx n = true)
+      headNotCall ctx n = true)
   | _, _ => false
 
-theorem checkInline_sound : RuleSound checkInline := by
+theorem checkInlineBody_sound : RuleSound checkInlineBody := by
   intro ctx n h
-  simp only [checkInline, Bool.and_eq_true] at h
-  obtain ⟨_, h⟩ := h
+  unfold checkInlineBody at h
   split at h
   next dst fn args cont j hcode hsucc =>
     dsimp only [Id.run, Bind.bind, Pure.pure] at h
@@ -395,12 +395,12 @@ theorem checkInline_sound : RuleSound checkInline := by
     rename_i s hs
     split at h
     all_goals try contradiction
-    rename_i jr hsr
+    rename_i jr retDst hmode
     split at h
     all_goals try contradiction
     rename_i t ht
-    obtain ⟨hbody, _, hmode, hloc, hsjp, hdep, hn, huns, hcont, htjp,
-      hflow, hsave, hu, hp, _, _⟩ := of_decide_eq_true h
+    obtain ⟨hbody, rfl, hloc, hsjp, hdep, hn, huns, hcont, htjp,
+      hflow, hsave, hu, hp, _⟩ := of_decide_eq_true h
     intro ks x ms ic cs hrel
     obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, hl,
       hmem, hen, hsp, hro, hv, hjp⟩ := hrel
@@ -430,6 +430,14 @@ theorem checkInline_sound : RuleSound checkInline := by
         · rw [hsjp]
           exact JpEnvRel.nil _ _ _
   next => contradiction
+
+/-- Only inline call nodes dispatch to the body-entry checker. -/
+def checkInline (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .inline && checkInlineBody ctx n
+
+theorem checkInline_sound : RuleSound checkInline := by
+  intro ctx n h
+  exact checkInlineBody_sound ctx n (Bool.and_eq_true_iff.mp h).2
 
 def checkTailParams (cm sm : VarMap) :
     List MonoVar → List MonoAtom → List VReg → List VReg → Bool
@@ -857,6 +865,71 @@ theorem inline_simulations : ∀ n ∈ inlineCtx.cert.nodes.toList, NodeSimulati
   · exact checkInlineRet_sound _ _ inline_checked.2.2.2.2.1
   · exact checkValue_sound _ _ inline_checked.2.2.2.2.2.1
   · exact LowerReturn.checkReturn_sound _ _ inline_checked.2.2.2.2.2.2
+
+/-- Noop-style helper: construct Unit, then Except.ok Unit, before returning. -/
+def multiBody : MonoCode :=
+  .letBind 3 (.ctor 0 []) (.letBind 4 (.ctor 0 [.var 3]) (.ret 4))
+
+def multiCont : MonoCode := .letBind 5 (.atom (.lit (.uint64 0))) (.ret 5)
+
+def multiSource : MonoProgram :=
+  ⟨`entry, [⟨`entry, [0], .letBind 1 (.app `noopRedArg [.var 0]) multiCont⟩,
+    ⟨`noopRedArg, [2], multiBody⟩]⟩
+
+/-- Six nodes, with the resume at node 4 rather than the callee entry's successor 2. -/
+def multiNodes : Array LowerNode := #[
+  { inlineNode0 with
+    srcCode := .letBind 1 (.app `noopRedArg [.var 0]) multiCont },
+  { inlineNode1 with
+    srcCode := multiBody, rule := .layout, succs := [2], kont := .direct (some (4, 1)) },
+  { inlineNode1 with
+    id := 2, srcCode := .letBind 4 (.ctor 0 [.var 3]) (.ret 4)
+    varMap := [(3, .ctorTag 0 [])], rule := .layout, succs := [3], kont := .direct (some (4, 1)) },
+  { inlineNode1 with
+    id := 3, srcCode := .ret 4, varMap := [(4, .ctorTag 0 [.ctorTag 0 []])]
+    succs := [4], kont := .direct (some (4, 1)) },
+  { inlineNode2 with
+    id := 4, srcCode := multiCont, varMap := [(1, .ctorTag 0 [.ctorTag 0 []])], succs := [5] },
+  { inlineNode3 with id := 5, srcCode := .ret 5, varMap := [(5, .reg 1)] }]
+
+def multiTarget : Program :=
+  { entry := { name := "noopInline", params := #[0]
+               blocks := #[{ id := 0, stmts := #[.constImm 1 0], term := .ret 1 }] }
+    rodata := ByteArray.empty }
+
+def multiCtx : LowerCtx := ⟨multiSource, [], multiTarget, ⟨multiNodes, 0, #[]⟩⟩
+
+/-- Kernel checks validate every node, including both constructors and the separate return. -/
+theorem multi_checked :
+    multiNodes.size = 6 ∧ checkMonoProgram multiSource = true ∧ checkProgramCFG multiTarget = true ∧
+      checkNodeLinks multiCtx = true ∧ checkInline multiCtx multiNodes[0] = true ∧
+      checkLayout multiCtx multiNodes[1] = true ∧ checkLayout multiCtx multiNodes[2] = true ∧
+      checkInlineRet multiCtx multiNodes[3] = true ∧ checkValue multiCtx multiNodes[4] = true ∧
+      LowerReturn.checkReturn multiCtx multiNodes[5] = true := by
+  decide
+
+/-- The entry is a layout binding and its immediate successor is not the resume node. -/
+theorem multi_entry_shape :
+    multiNodes[1].rule = .layout ∧ multiNodes[1].succs = [2] ∧
+      multiNodes[1].kont = .direct (some (4, 1)) ∧ checkDirect multiCtx multiNodes[1] = false := by
+  decide
+
+/-- Corrupt only the callee return edge, keeping the call and both constructors intact. -/
+def multiBadCtx : LowerCtx :=
+  { multiCtx with cert.nodes := multiNodes.modify 3 fun n => { n with succs := [5] } }
+
+/-- Entry acceptance does not bypass independent return validation. -/
+theorem multi_bad_return_rejected :
+    checkInline multiBadCtx multiNodes[0] = true ∧
+      checkInlineRet multiBadCtx (multiBadCtx.cert.nodes[3]'(by decide)) = false := by
+  decide
+
+/-- A continuation destination that disagrees with the caller is rejected at entry. -/
+theorem multi_bad_destination_rejected :
+    let ctx := { multiCtx with
+      cert.nodes := multiNodes.modify 1 fun n => { n with kont := .direct (some (4, 99)) } }
+    checkInline ctx multiNodes[0] = false := by
+  decide
 
 /-- A countdown with a real zero exit and a recursive back-edge. -/
 def tailCall : MonoCode := .letBind 1 (.app `loop [.var 2]) (.ret 1)
