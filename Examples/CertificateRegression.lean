@@ -1,3 +1,4 @@
+import Examples.Noop
 import Examples.CertifiedCounter
 import LeanSVM.Compiler.CertificateArtifact
 
@@ -256,6 +257,115 @@ theorem multinode_inline_mutation_rejected :
     LowerCertificate.checkNodeLinks ctx = true ∧
       LowerEndToEnd.validateLowerProgram ctx.source ctx.rodata ctx.target ctx.cert = false := by
   decide
+
+/-- Two real strict compilations of the production Noop entrypoint. -/
+def noopData : CertifiedCompileResult × CertifiedCompileResult :=
+  certificate_pair Examples.Noop.entrypoint
+
+def noopResult : CertifiedCompileResult := noopData.1
+
+def noopEvidence : LowerEvidence := noopResult.lowerEvidence?.getD checkedEvidence
+
+/-- The smallest production ELF has the six-node inline certificate, with strict evidence. -/
+theorem noop_shape :
+    noopResult.elfBytes.size = 352 ∧ noopEvidence.lowerCert.nodes.size = 6 ∧
+      noopResult.lowerEvidence? = some noopEvidence ∧ noopResult.translationValid = true := by
+  constructor
+  · decide +kernel
+  · constructor
+    · decide +kernel
+    · exact ⟨rfl, rfl⟩
+
+/-- Reified compiler data is accepted by each independent kernel checker. -/
+theorem noop_checks :
+    LowerEndToEnd.validateLowerProgram noopEvidence.monoProg noopEvidence.rodata
+      noopResult.rawProg noopEvidence.lowerCert = true ∧
+    OptimizeProofs.validateOptProgram noopResult.rawProg noopResult.optProg noopResult.optCert = true ∧
+    ProgramEndToEnd.validateMachineProgram noopResult.optProg noopResult.entryCert
+      noopResult.helperCerts = true ∧ CertifiedElf.checkCertifiedImage noopResult = true := by
+  constructor
+  · decide +kernel
+  · constructor
+    · decide +kernel
+    · constructor
+      · cbv
+      · decide +kernel
+
+/-- Symbolic execution of the actual extracted entry, including the local helper call. -/
+theorem noop_mono_halts (x : LowerObservation.Input) :
+    LowerSemantics.MonoHalts noopEvidence.monoProg noopEvidence.rodata x
+      ⟨0, x.initMem, x.hostState⟩ := by
+  refine .step (.letVal rfl) ?_
+  refine .step (.letCall rfl) ?_
+  refine .step (.letVal rfl) ?_
+  refine .step (.letVal rfl) ?_
+  refine .step (.retFrame rfl) ?_
+  exact .step (.retTop rfl) (.refl _)
+
+/-- The real Solana handler corresponds for arbitrary pointers and runtime snapshots. -/
+theorem noop_correspondence :
+    EntrypointSemantics.SourceCorrespondence Examples.Noop.entrypoint
+      noopEvidence.monoProg noopEvidence.rodata := by
+  intro x s hi code s' hr
+  rw [Examples.Noop.noop_always_succeeds] at hr
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj hr.symm
+  exact ⟨⟨0, x.initMem, x.hostState⟩, noop_mono_halts x,
+    EntrypointSemantics.OutputRep.of_exact rfl hi.2.2 hi.1⟩
+
+/-- Instantiate the public strict compiler theorem with concrete Noop source correspondence. -/
+theorem noop_compile_refines (env : Lean.Environment) (opts : CompileOptions)
+    (hc : compileEntrypointCertifiedStrict env ``Examples.Noop.entrypoint opts = .ok noopResult)
+    {x : LowerObservation.Input} {s : SvmState}
+    (ha : ProgramEndToEnd.MachineAdmissible noopResult.optProg noopResult.entryCert noopResult.helperCerts x)
+    (hi : EntrypointSemantics.InputRep x s) :
+    CertifiedElf.CertifiedImage noopResult.elfBytes noopResult.insns noopResult.optProg.rodata ∧
+      ∃ z, ProgramMachine.MachineHalts noopResult.insns noopResult.optProg.rodata x z ∧
+        EntrypointSemantics.OutputRep x z 0 s :=
+  compileEntrypointCertified_refines env _ opts noopResult hc noop_shape.2.2.1 noop_correspondence ha hi
+    (Examples.Noop.noop_always_succeeds x.ptr s)
+
+/-- Noop's exact production instruction sequence is the independently certified emission. -/
+theorem noop_emits :
+    noopResult.insns =
+      CertifiedEmission.certifiedInsns noopResult.optProg noopResult.entryCert noopResult.helperCerts := by
+  cbv
+
+/-- Refinement of the reified strict output does not require a compiler-success hypothesis. -/
+theorem noop_refines {x : LowerObservation.Input} {s : SvmState}
+    (ha : ProgramEndToEnd.MachineAdmissible noopResult.optProg noopResult.entryCert noopResult.helperCerts x)
+    (hi : EntrypointSemantics.InputRep x s) :
+    CertifiedElf.CertifiedImage noopResult.elfBytes noopResult.insns noopResult.optProg.rodata ∧
+      ∃ z, ProgramMachine.MachineHalts noopResult.insns noopResult.optProg.rodata x z ∧
+        EntrypointSemantics.OutputRep x z 0 s := by
+  rw [noop_emits]
+  exact CertifiedIR.entrypoint_to_certifiedImage_refines noop_correspondence
+    (LowerEndToEnd.validateLowerProgram_sound _ _ _ _ noop_checks.1)
+    noop_checks.2.1 noop_checks.2.2.1 noop_checks.2.2.2 rfl noop_emits rfl ha hi
+    (Examples.Noop.noop_always_succeeds x.ptr s)
+
+/-- Opposite diagnostic settings preserve the complete strict result after normalization. -/
+theorem noop_reproducible : noopData.2 = noopResult := rfl
+
+/-- Noop's canonical sidecar may be issued only with all compiler evidence accepted. -/
+theorem noop_accepted : canIssue noopResult = true := by
+  simp only [canIssue, noop_shape.2.2.2, ↓reduceIte, noop_shape.2.2.1, ofResult]
+  rw [noop_checks.1, noop_checks.2.1, noop_checks.2.2.1, noop_checks.2.2.2, ← noop_emits]
+  decide +kernel
+
+def noopSHA256 : ByteArray := certificate_digest Examples.Noop.entrypoint
+
+/-- Independently verify the digest of the exact 352-byte ELF in the kernel. -/
+theorem noop_sha256_verified : CertificateSHA256.sha256 noopResult.elfBytes = noopSHA256 := by
+  decide +kernel
+
+/-- Both real compilations reproduce the ELF, instructions, canonical sidecar and SHA-256. -/
+theorem noop_sidecar_reproducible :
+    noopData.1.elfBytes = noopData.2.elfBytes ∧ noopData.1.insns = noopData.2.insns ∧
+      certificateBytes noopData.1 = certificateBytes noopData.2 ∧
+      (mkManifest noopData.1).elfSHA256 = noopSHA256 ∧
+      checkCertificate noopData.2 (certificateBytes noopData.1) = true := by
+  rw [noop_reproducible]
+  exact ⟨rfl, rfl, rfl, noop_sha256_verified, checkCertificate_self _ noop_accepted⟩
 
 -- Re-export the universal compiler theorem alongside its production witnesses.
 export LeanSVM.Compiler (compileEntrypointCertified_deterministic)

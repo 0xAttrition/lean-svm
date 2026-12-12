@@ -79,32 +79,49 @@ private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
 
 private abbrev ReplayM := StateT (Array LowerNode) (Except String)
 
-private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule) : ReplayM Nat := do
-  let id := (← get).size
-  modify (·.push ⟨id, code, loc, vars, [], some 0, rule, [], .direct none⟩)
+private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule)
+    (kont : KontMode) (reuse : Option Nat := none) : ReplayM Nat := do
+  let id := reuse.getD (← get).size
+  let n : LowerNode := ⟨id, code, loc, vars, [], some 0, rule, [], kont⟩
+  modify fun ns => if reuse.isSome then ns.set! id n else ns.push n
   return id
 
 private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
   modify fun ns => ns.modify id (fun n => { n with succs })
 
-/-- Bounded tree replay. Each invocation owns its complete node array. Joins and helper
-    calls remain unsupported until their correspondence can be reconstructed. -/
-private def replay (p : Program) : Nat → MonoCode → IRLoc → VarMap → ReplayM Nat
-  | 0, _, _, _ => throw "replay fuel exhausted"
-  | fuel + 1, code, loc, vars => do
+/-- Bounded tree replay over the final IR, with explicit inline return sites.
+    Resume slots are reserved before replaying the callee and filled at its return. -/
+private def replay (source : MonoProgram) (p : Program) :
+    Nat → MonoCode → IRLoc → VarMap → KontMode → Option Nat → ReplayM Nat
+  | 0, _, _, _, _, _ => throw "replay fuel exhausted"
+  | fuel + 1, code, loc, vars, kont, reuse => do
     match code with
     | .letBind dst rhs body =>
+      if let .app fn args := rhs then
+        if !LowerExtract.modeledPrimitive fn then
+          if let some decl := findDecl source fn then
+            if decl.params.length != args.length then throw "replay inline arity"
+            let id ← node code loc vars .inline kont reuse
+            let saved := vars.filter (fun q => q.1 != dst && LowerInline.stable q.2)
+            let resumeId ← node body loc saved .ret kont
+            let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
+            let params := decl.params.zip reps
+            let callee ← replay source p fuel decl.body loc params (.direct (some (resumeId, dst))) none
+            link id [callee]
+            let resume ← requireSome "missing replay resume" (← get)[resumeId]?
+            let _ ← replay source p fuel body resume.irLoc resume.varMap kont (some resumeId)
+            return id
       let (rule, rep, next) ← binding p vars loc rhs body
-      let id ← node code loc vars rule
+      let id ← node code loc vars rule kont reuse
       let retained := vars.filter (fun q => q.1 != dst)
       let vars := match rule, rep with
         | .syscall, .erased => retained
         | _, _ => (dst, rep) :: retained
-      let succ ← replay p fuel body next vars
+      let succ ← replay source p fuel body next vars kont none
       link id [succ]
       return id
     | .cases discr alts dflt =>
-      let id ← node code loc vars .control
+      let id ← node code loc vars .control kont reuse
       match vars.lookup? discr with
       | some (.ctorTag tag fields) =>
         let (ps, body) ← match alts.find? (fun a => a.1 == tag) with
@@ -114,19 +131,28 @@ private def replay (p : Program) : Nat → MonoCode → IRLoc → VarMap → Rep
             pure ([], body)
         if ps.length != fields.length && !ps.isEmpty then throw "replay alternative arity"
         let vars := ps.zip fields ++ vars.filter (fun q => !ps.contains q.1)
-        let succ ← replay p fuel body loc vars
+        let succ ← replay source p fuel body loc vars kont none
         link id [succ]
         return id
       | some (.reg _) =>
         let blk ← blockAt p loc
         let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term
           | throw "unsupported replay branch"
-        let yesId ← replay p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars
-        let noId ← replay p fuel no ⟨loc.helperLabel?, e.1, 0⟩ vars
+        let yesId ← replay source p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars kont none
+        let noId ← replay source p fuel no ⟨loc.helperLabel?, e.1, 0⟩ vars kont none
         link id [yesId, noId]
         return id
       | _ => throw "unsupported replay discriminant"
-    | .ret _ => node code loc vars .ret
+    | .ret v =>
+      match kont with
+      | .direct (some (resumeId, dst)) =>
+        let rep ← requireSome "missing replay return value" (vars.lookup? v)
+        modify fun ns => ns.modify resumeId fun n =>
+          { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) }
+        let id ← node code loc vars .inline kont reuse
+        link id [resumeId]
+        return id
+      | _ => node code loc vars .ret kont reuse
     | _ => throw "unsupported replay control flow"
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.
@@ -140,7 +166,7 @@ def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except Str
     | some d =>
       match d.params with
       | [arg] =>
-        match (replay p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)]).run #[] with
+        match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] (.direct none) none).run #[] with
         | .error msg => .error msg
         | .ok (root, nodes) =>
           let cert : LowerCert := ⟨nodes, root, #[]⟩
