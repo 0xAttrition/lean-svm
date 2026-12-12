@@ -307,12 +307,40 @@ theorem KontRel.start {ctx : LowerCtx} {x : Input} {m : KontMode} {i : InlineSit
   | direct => exact h
   | loop => exact .lift h
 
+/-- Continuation protocol, including the current node and IR state. -/
+abbrev KontSpec :=
+  LowerCtx → LowerNode → Input → IRCursor →
+    MonoKont → List CallFrameRel → List IRCursor → Prop
+
+/-- The existing continuation protocol, including the node continuation mode. -/
+abbrev PlainK : KontSpec :=
+  fun ctx n x _ => KontRel ctx x n.kont
+
+/-- An empty source continuation has no saved IR callers. -/
+def EmptyOK (K : KontSpec) : Prop :=
+  ∀ {ctx n x ic ks cs}, K ctx n x ic [] ks cs → ks = [] ∧ cs = []
+
 /-- State correspondence at node `n`: the source runs exactly `n.srcCode` with continuation
     related to the call-frame stack `ks` / caller cursors `cs`, the IR cursor `ic` sits at
     `n.irLoc`, memory agrees outside the compiler-private region, host metadata and rodata image agree, the
     IR hardware call-frame pointer is exactly `initStackSp + 4096 * ks.length` (decoupled from the
     source-level `mc.sp`), every `varMap` entry matches, and the join points correspond. -/
-def StateRel (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
+def StateRelWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
+    (ms : MonoState) (ic : IRCursor) (cs : List IRCursor) : Prop :=
+  ∃ code env k mc, ms = .running code env k mc ∧ code = n.srcCode ∧
+    K ctx n x ic k ks cs ∧ (∀ d, n.callDepth? = some d → ks.length = d) ∧
+    n.irLoc.func? ctx.target = some ic.func ∧ ic.bid = n.irLoc.blockId ∧
+    (∃ blk, findBlock? ic.func.blocks.toList ic.bid = some blk ∧
+      ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) ∧
+    MemAgreeOutside x.privateRegion mc.mem ic.st.mem ∧ ic.env = mc.host ∧
+    ic.st.stackPtr = x.initStackSp + UInt64.ofNat (4096 * ks.length) ∧
+    ic.st.rodataBytes = ctx.target.rodata ∧
+    (∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic.st val) ∧
+    JpEnvRel ctx n.jpMap env.jps ic.st
+
+/-- Definitionally `StateRelWith PlainK`, with the body expanded so existing `rw` proofs
+    still see `n.kont` after destructing the state relation. -/
+abbrev StateRel (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
     (ms : MonoState) (ic : IRCursor) (cs : List IRCursor) : Prop :=
   ∃ code env k mc, ms = .running code env k mc ∧ code = n.srcCode ∧
     KontRel ctx x n.kont k ks cs ∧ (∀ d, n.callDepth? = some d → ks.length = d) ∧
@@ -324,6 +352,8 @@ def StateRel (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Inpu
     ic.st.rodataBytes = ctx.target.rodata ∧
     (∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic.st val) ∧
     JpEnvRel ctx n.jpMap env.jps ic.st
+
+theorem stateRel_plain : StateRel = StateRelWith PlainK := rfl
 
 /-! ## 4. Balanced IR stack execution -/
 
@@ -546,6 +576,21 @@ theorem JpEnvRel.jmp {ctx : LowerCtx} {jpMap : List (MonoVar × Nat)} {env : Mon
     step is only possible with an empty source continuation, which `StateRel` ties to an empty
     frame / caller stack (`StateRel.halt_nil`), a running step is matched by balanced IR stack
     steps (`push`/`pop` for `letCall`/`retFrame`) to a successor node with its own frame stack. -/
+def StepSimWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) : Prop :=
+  ∀ (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor),
+    StateRelWith K ctx n ks x ms ic cs →
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+        ObsEq x y z) ∧
+    (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith K ctx n' ks' x (.running code env k mc) ic' cs')
+
+/-- Per-step simulation with the existing continuation protocol. -/
+abbrev StepSim := StepSimWith PlainK
+
+/-- Definitionally `StepSim`, retaining the legacy head for `.toFor` field notation. -/
 def NodeSimulation (ctx : LowerCtx) (n : LowerNode) : Prop :=
   ∀ (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor),
     StateRel ctx n ks x ms ic cs →
@@ -557,25 +602,36 @@ def NodeSimulation (ctx : LowerCtx) (n : LowerNode) : Prop :=
         StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
         StateRel ctx n' ks' x (.running code env k mc) ic' cs')
 
+theorem nodeSimulation_plain : NodeSimulation = StepSim := rfl
+
 /-- Per-node simulation under an explicit source-state invariant. -/
-def NodeSimulationFor (P : Input → MonoState → Prop) (ctx : LowerCtx) (n : LowerNode) : Prop :=
+def NodeSimulationWith (K : KontSpec) (P : Input → MonoState → Prop) (ctx : LowerCtx) (n : LowerNode) : Prop :=
   ∀ (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor),
-    StateRel ctx n ks x ms ic cs → P x ms →
+    StateRelWith K ctx n ks x ms ic cs → P x ms →
     (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
       ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
         ObsEq x y z) ∧
     (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
       ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
         StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
-        StateRel ctx n' ks' x (.running code env k mc) ic' cs')
+        StateRelWith K ctx n' ks' x (.running code env k mc) ic' cs')
+
+/-- Backwards-compatible invariant-aware scalar simulation. -/
+abbrev NodeSimulationFor := NodeSimulationWith PlainK
 
 theorem NodeSimulation.toFor {ctx : LowerCtx} {n : LowerNode}
     (h : NodeSimulation ctx n) (P : Input → MonoState → Prop) : NodeSimulationFor P ctx n :=
   fun ks x ms ic cs hr _ => h ks x ms ic cs hr
 
 /-- A rule checker is sound when every node it accepts is simulated. -/
-def RuleSound (check : LowerCtx → LowerNode → Bool) : Prop :=
+def RuleSoundWith (K : KontSpec) (check : LowerCtx → LowerNode → Bool) : Prop :=
+  ∀ ctx n, check ctx n = true → StepSimWith K ctx n
+
+/-- Backwards-compatible rule soundness. -/
+abbrev RuleSound (check : LowerCtx → LowerNode → Bool) : Prop :=
   ∀ ctx n, check ctx n = true → NodeSimulation ctx n
+
+theorem ruleSound_plain : RuleSound = RuleSoundWith PlainK := rfl
 
 theorem KontRel.nil_left {ctx : LowerCtx} {x : Input}
     {ks : List CallFrameRel} {cs : List IRCursor} {m : KontMode}
@@ -585,6 +641,20 @@ theorem KontRel.nil_left {ctx : LowerCtx} {x : Input}
   | lift h =>
     cases h
     exact ⟨rfl, rfl⟩
+
+theorem plain_empty : EmptyOK PlainK :=
+  fun h => KontRel.nil_left h
+
+/-- Empty-stack consequence for any continuation protocol satisfying `EmptyOK`. -/
+theorem halt_nil_with {K : KontSpec} (h0 : EmptyOK K)
+    {ctx : LowerCtx} {n : LowerNode} {ks : List CallFrameRel} {x : Input}
+    {ms : MonoState} {ic : IRCursor} {cs : List IRCursor} {y : Output}
+    (hRel : StateRelWith K ctx n ks x ms ic cs)
+    (hStep : MonoStep ctx.source ctx.rodata ms (.halted y)) : ks = [] ∧ cs = [] := by
+  rcases hRel with ⟨code, env, k, mc, hms, _, hK, _⟩
+  subst hms
+  cases hStep
+  exact h0 hK
 
 /-- A related state that halts has an empty continuation, hence an empty frame and caller stack. -/
 theorem StateRel.halt_nil {ctx : LowerCtx} {n : LowerNode} {ks : List CallFrameRel} {x : Input}
@@ -712,12 +782,12 @@ theorem simulation_star (ctx : LowerCtx)
       exact ⟨ic'', z, (hBot ic cs ic' cs' rfl rfl).trans hS2, hRet, hObs⟩
 
 /-- Induction along the source run, threading its reachable-state invariant. -/
-theorem simulation_star_for (P : Input → MonoState → Prop) (ctx : LowerCtx)
-    (hSim : ∀ n ∈ ctx.cert.nodes.toList, NodeSimulationFor P ctx n) :
+theorem simulation_star_with {K : KontSpec} (h0 : EmptyOK K) (P : Input → MonoState → Prop) (ctx : LowerCtx)
+    (hSim : ∀ n ∈ ctx.cert.nodes.toList, NodeSimulationWith K P ctx n) :
     ∀ {ms t : MonoState}, MonoStepStar ctx.source ctx.rodata ms t →
       ∀ (y : Output), t = .halted y → ∀ (n : LowerNode) (ks : List CallFrameRel) (x : Input)
         (ic : IRCursor) (cs : List IRCursor),
-        n ∈ ctx.cert.nodes.toList → StateRel ctx n ks x ms ic cs →
+        n ∈ ctx.cert.nodes.toList → StateRelWith K ctx n ks x ms ic cs →
         StackGood ctx.target (ic :: cs) →
         (∀ s, MonoStepStar ctx.source ctx.rodata ms s → P x s) →
         ∃ ic' z, IRSegs ctx.target (bottom ic cs) ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
@@ -739,7 +809,7 @@ theorem simulation_star_for (P : Input → MonoState → Prop) (ctx : LowerCtx)
         | refl => injection hc
         | step h _ => cases h
       subst hEq
-      obtain ⟨_, hcs⟩ := hRel.halt_nil hStep
+      obtain ⟨_, hcs⟩ := halt_nil_with h0 hRel hStep
       subst hcs
       exact hN.1 o hStep
     | trapped =>
@@ -756,14 +826,29 @@ theorem simulation_star_for (P : Input → MonoState → Prop) (ctx : LowerCtx)
           (fun s hs => hInv s (.step hStep hs)) with ⟨ic'', z, hS2, hRet, hObs⟩
       exact ⟨ic'', z, (hBot ic cs ic' cs' rfl rfl).trans hS2, hRet, hObs⟩
 
+theorem simulation_star_for (P : Input → MonoState → Prop) (ctx : LowerCtx)
+    (hSim : ∀ n ∈ ctx.cert.nodes.toList, NodeSimulationFor P ctx n) :
+    ∀ {ms t : MonoState}, MonoStepStar ctx.source ctx.rodata ms t →
+      ∀ (y : Output), t = .halted y → ∀ (n : LowerNode) (ks : List CallFrameRel) (x : Input)
+        (ic : IRCursor) (cs : List IRCursor),
+        n ∈ ctx.cert.nodes.toList → StateRel ctx n ks x ms ic cs →
+        StackGood ctx.target (ic :: cs) →
+        (∀ s, MonoStepStar ctx.source ctx.rodata ms s → P x s) →
+        ∃ ic' z, IRSegs ctx.target (bottom ic cs) ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
+          ObsEq x y z := by
+  exact simulation_star_with plain_empty P ctx hSim
+
 /-- Entry correspondence: whenever the source starts running, the entry node relates the initial
     source state (empty continuation, empty frame stack) to the initial IR cursor (empty caller
     stack). -/
-def EntryRel (ctx : LowerCtx) : Prop :=
+def EntryRelWith (K : KontSpec) (ctx : LowerCtx) : Prop :=
   ∀ x code env k mc, MonoState.init ctx.source x = .running code env k mc →
     ∃ blk, findBlock? ctx.target.entry.blocks.toList 0 = some blk ∧
       ∃ n, ctx.cert.nodes[ctx.cert.entry]? = some n ∧
-        StateRel ctx n [] x (.running code env k mc) (initCursor ctx.target x blk) []
+        StateRelWith K ctx n [] x (.running code env k mc) (initCursor ctx.target x blk) []
+
+/-- Backwards-compatible scalar entry correspondence. -/
+abbrev EntryRel := EntryRelWith PlainK
 
 /-- Key theorem: a valid certificate whose entry relates the initial states and whose every node
     is simulated proves `LowerRefines`. -/
@@ -798,13 +883,13 @@ theorem simulation_compose (ctx : LowerCtx) (hLinks : checkNodeLinks ctx = true)
     exact ⟨z, (irRun_iff_evalIRProg ctx.target x z).mp ⟨blk, hBlk, ic', hS, hRet⟩, hObs⟩
 
 /-- Composition with an invariant at every reachable source state. -/
-theorem simulation_compose_for (P : Input → MonoState → Prop) (ctx : LowerCtx) (hLinks : checkNodeLinks ctx = true)
-    (hEntry : EntryRel ctx)
-    (hSim : ∀ n ∈ ctx.cert.nodes.toList, NodeSimulationFor P ctx n) :
+theorem simulation_compose_with
+    {K : KontSpec} (h0 : EmptyOK K) (P : Input → MonoState → Prop) (ctx : LowerCtx)
+    (hEntry : EntryRelWith K ctx)
+    (hSim : ∀ n ∈ ctx.cert.nodes.toList, NodeSimulationWith K P ctx n) :
     ∀ x y, MonoHalts ctx.source ctx.rodata x y →
       (∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s → P x s) →
       ∃ z, IRHalts ctx.target x z ∧ ObsEq x y z := by
-  have _hValid := checkNodeLinks_sound ctx hLinks
   intro x y hHalts hInv
   unfold MonoHalts at hHalts
   have hNotHalted : ∀ o, MonoState.init ctx.source x ≠ .halted o := by
@@ -826,9 +911,18 @@ theorem simulation_compose_for (P : Input → MonoState → Prop) (ctx : LowerCt
     have hMem : n ∈ ctx.cert.nodes.toList := by
       rw [Array.mem_toList_iff]
       exact Array.mem_of_getElem? hn
-    rcases simulation_star_for P ctx hSim hHalts y rfl n [] x _ [] hMem hRel True.intro hInv with
+    rcases simulation_star_with h0 P ctx hSim hHalts y rfl n [] x _ [] hMem hRel True.intro hInv with
       ⟨ic', z, hS, hRet, hObs⟩
     exact ⟨z, (irRun_iff_evalIRProg ctx.target x z).mp ⟨blk, hBlk, ic', hS, hRet⟩, hObs⟩
+
+theorem simulation_compose_for (P : Input → MonoState → Prop) (ctx : LowerCtx) (hLinks : checkNodeLinks ctx = true)
+    (hEntry : EntryRel ctx)
+    (hSim : ∀ n ∈ ctx.cert.nodes.toList, NodeSimulationFor P ctx n) :
+    ∀ x y, MonoHalts ctx.source ctx.rodata x y →
+      (∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s → P x s) →
+      ∃ z, IRHalts ctx.target x z ∧ ObsEq x y z := by
+  have _hValid := checkNodeLinks_sound ctx hLinks
+  exact simulation_compose_with plain_empty P ctx hEntry hSim
 
 /-! ## 8. End-to-end non-vacuity witness -/
 
