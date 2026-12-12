@@ -39,7 +39,8 @@ private def advance (loc : IRLoc) (count : Nat) : IRLoc :=
 /-- Bindings are replayed using actual emitted destinations. Static error literals stay
     static so the return rule consumes their ABI materialization. -/
 private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
-    (body : MonoCode) : Except String (LowerRule × VarRep × IRLoc) := do
+    (body : MonoCode) (jpMap : List (MonoVar × Nat)) (kont : KontMode) (depth : Option Nat) :
+    Except String (LowerRule × VarRep × IRLoc) := do
   let blk ← blockAt p loc
   let ss := blk.stmts.toList.drop loc.stmtIdx
   match rhs with
@@ -63,7 +64,7 @@ private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
     return (.layout, rep, loc)
   | .app fn args =>
     let ctx : LowerCtx := ⟨⟨.anonymous, []⟩, [], p, ⟨#[], 0, #[]⟩⟩
-    let n : LowerNode := ⟨0, .unreach, loc, vars, [], some 0, .mem, [], .direct none⟩
+    let n : LowerNode := ⟨0, .unreach, loc, vars, jpMap, depth, .mem, [], kont⟩
     if let some a := LowerMemory.access? ctx n then
       if fn == a.name then return (.mem, a.rep, advance loc 1)
     let some (sh, _, _) := LowerScalar.plan true vars fn args <|> LowerScalar.plan false vars fn args
@@ -77,51 +78,90 @@ private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
       return (.syscall, dst.map VarRep.reg |>.getD .erased, advance loc 1)
     | _ => throw "missing replay syscall"
 
-private abbrev ReplayM := StateT (Array LowerNode) (Except String)
+attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
+
+/-- All semantic replay inputs, excluding the search budget and the node's eventual rule. -/
+private structure ReplayKey where
+  code : MonoCode
+  loc : IRLoc
+  vars : VarMap
+  jpMap : List (MonoVar × Nat)
+  kont : KontMode
+  depth : Option Nat
+  deriving DecidableEq
+
+private structure ReplayState where
+  nodes : Array LowerNode := #[]
+  memo : List (ReplayKey × Nat) := []
+
+private abbrev ReplayM := StateT ReplayState (Except String)
+
+/-- Each unsuccessful block choice rolls back both reservations and memo entries. -/
+private def chooseBlock (attempt : Block → ReplayM Nat) : List Block → ReplayM Nat
+  | [] => throw "no checked replay join block"
+  | b :: bs => fun st =>
+    match (attempt b).run st with
+    | .ok result => .ok result
+    | .error _ => (chooseBlock attempt bs).run st
+
+private def context (source : MonoProgram) (p : Program) : ReplayM LowerCtx := do
+  return ⟨source, [], p, ⟨(← get).nodes, 0, #[]⟩⟩
 
 private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule)
-    (kont : KontMode) (reuse : Option Nat := none) : ReplayM Nat := do
-  let id := reuse.getD (← get).size
-  let n : LowerNode := ⟨id, code, loc, vars, [], some 0, rule, [], kont⟩
-  modify fun ns => if reuse.isSome then ns.set! id n else ns.push n
+    (kont : KontMode) (jpMap : List (MonoVar × Nat)) (depth : Option Nat)
+    (reuse : Option Nat := none) : ReplayM Nat := do
+  let id := reuse.getD (← get).nodes.size
+  let n : LowerNode := ⟨id, code, loc, vars, jpMap, depth, rule, [], kont⟩
+  modify fun st => { st with nodes := if reuse.isSome then st.nodes.set! id n else st.nodes.push n }
   return id
 
 private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
-  modify fun ns => ns.modify id (fun n => { n with succs })
+  modify fun st => { st with nodes := st.nodes.modify id (fun n => { n with succs }) }
 
-/-- Bounded tree replay over the final IR, with explicit inline return sites.
-    Resume slots are reserved before replaying the callee and filled at its return. -/
+/-- Reserve before descending and memoize the complete semantic key. A repeated key can
+    close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
 private def replay (source : MonoProgram) (p : Program) :
-    Nat → MonoCode → IRLoc → VarMap → KontMode → Option Nat → ReplayM Nat
-  | 0, _, _, _, _, _ => throw "replay fuel exhausted"
-  | fuel + 1, code, loc, vars, kont, reuse => do
+    Nat → MonoCode → IRLoc → VarMap → List (MonoVar × Nat) → KontMode → Option Nat →
+      Option Nat → ReplayM Nat
+  | fuel, code, loc, vars, jpMap, kont, depth, reuse => do
+    let key : ReplayKey := ⟨code, loc, vars, jpMap, kont, depth⟩
+    if let some (_, id) := (← get).memo.find? (fun q => decide (q.1 = key)) then
+      if let some slot := reuse then
+        let hit ← requireSome "missing replay memo node" (← get).nodes[id]?
+        modify fun st => { st with nodes := st.nodes.set! slot { hit with id := slot } }
+        return slot
+      return id
+    let fuel + 1 := fuel | throw "replay fuel exhausted"
+    let reserved ← node code loc vars .control kont jpMap depth reuse
+    modify fun st => { st with memo := (key, reserved) :: st.memo }
+    let reuse := some reserved
     match code with
     | .letBind dst rhs body =>
       if let .app fn args := rhs then
         if !LowerExtract.modeledPrimitive fn then
           if let some decl := findDecl source fn then
             if decl.params.length != args.length then throw "replay inline arity"
-            let id ← node code loc vars .inline kont reuse
+            let id ← node code loc vars .inline kont jpMap depth reuse
             let saved := vars.filter (fun q => q.1 != dst && LowerInline.stable q.2)
-            let resumeId ← node body loc saved .ret kont
+            let resumeId ← node body loc saved .ret kont [] depth
             let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
             let params := decl.params.zip reps
-            let callee ← replay source p fuel decl.body loc params (.direct (some (resumeId, dst))) none
+            let callee ← replay source p fuel decl.body loc params [] (.direct (some (resumeId, dst))) depth none
             link id [callee]
-            let resume ← requireSome "missing replay resume" (← get)[resumeId]?
-            let _ ← replay source p fuel body resume.irLoc resume.varMap kont (some resumeId)
+            let resume ← requireSome "missing replay resume" (← get).nodes[resumeId]?
+            let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
             return id
-      let (rule, rep, next) ← binding p vars loc rhs body
-      let id ← node code loc vars rule kont reuse
+      let (rule, rep, next) ← binding p vars loc rhs body jpMap kont depth
+      let id ← node code loc vars rule kont jpMap depth reuse
       let retained := vars.filter (fun q => q.1 != dst)
       let vars := match rule, rep with
         | .syscall, .erased => retained
         | _, _ => (dst, rep) :: retained
-      let succ ← replay source p fuel body next vars kont none
+      let succ ← replay source p fuel body next vars jpMap kont depth none
       link id [succ]
       return id
     | .cases discr alts dflt =>
-      let id ← node code loc vars .control kont reuse
+      let id ← node code loc vars .control kont jpMap depth reuse
       match vars.lookup? discr with
       | some (.ctorTag tag fields) =>
         let (ps, body) ← match alts.find? (fun a => a.1 == tag) with
@@ -131,28 +171,54 @@ private def replay (source : MonoProgram) (p : Program) :
             pure ([], body)
         if ps.length != fields.length && !ps.isEmpty then throw "replay alternative arity"
         let vars := ps.zip fields ++ vars.filter (fun q => !ps.contains q.1)
-        let succ ← replay source p fuel body loc vars kont none
+        let succ ← replay source p fuel body loc vars jpMap kont depth none
         link id [succ]
         return id
       | some (.reg _) =>
         let blk ← blockAt p loc
         let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term
           | throw "unsupported replay branch"
-        let yesId ← replay source p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars kont none
-        let noId ← replay source p fuel no ⟨loc.helperLabel?, e.1, 0⟩ vars kont none
+        let yesId ← replay source p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars jpMap kont depth none
+        let noId ← replay source p fuel no ⟨loc.helperLabel?, e.1, 0⟩ vars jpMap kont depth none
         link id [yesId, noId]
         return id
       | _ => throw "unsupported replay discriminant"
+    | .jp j ps jb body =>
+      let id := reserved
+      let f ← requireSome "missing replay join function" (loc.func? p)
+      chooseBlock (fun blk => do
+        if blk.params.size != ps.length then throw "replay join arity"
+        let captured := vars.filter (fun q => !ps.contains q.1)
+        let entryVars := ps.zip (blk.params.toList.map VarRep.reg) ++ captured
+        let entryLoc : IRLoc := ⟨loc.helperLabel?, blk.id, 0⟩
+        let key : ReplayKey := ⟨jb, entryLoc, entryVars, jpMap, kont, depth⟩
+        let entry ← match (← get).memo.find? (fun q => decide (q.1 = key)) with
+          | some (_, entry) => pure entry
+          | none => node jb entryLoc entryVars .control kont jpMap depth
+        let succ ← replay source p fuel body loc vars ((j, entry) :: jpMap.filter (fun q => q.1 != j)) kont depth none
+        let _ ← replay source p fuel jb entryLoc entryVars jpMap kont depth (some entry)
+        link id [succ]
+        let ctx ← context source p
+        let n ← requireSome "missing replay join node" ctx.cert.nodes[id]?
+        unless LowerControl.checkJp ctx n j ps jb body do throw "replay join rejected"
+        return id) f.blocks.toList
+    | .jmp j args =>
+      let some (_, entry) := jpMap.find? (fun q => q.1 == j) | throw "missing replay join"
+      link reserved [entry]
+      let ctx ← context source p
+      let n ← requireSome "missing replay jump node" ctx.cert.nodes[reserved]?
+      unless LowerControl.checkJmp ctx n j args do throw "replay jump rejected"
+      return reserved
     | .ret v =>
       match kont with
       | .direct (some (resumeId, dst)) =>
         let rep ← requireSome "missing replay return value" (vars.lookup? v)
-        modify fun ns => ns.modify resumeId fun n =>
-          { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) }
-        let id ← node code loc vars .inline kont reuse
+        modify fun st => { st with nodes := st.nodes.modify resumeId fun n =>
+          { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) } }
+        let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
         return id
-      | _ => node code loc vars .ret kont reuse
+      | _ => node code loc vars .ret kont jpMap depth reuse
     | _ => throw "unsupported replay control flow"
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.
@@ -166,10 +232,10 @@ def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except Str
     | some d =>
       match d.params with
       | [arg] =>
-        match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] (.direct none) none).run #[] with
+        match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] [] (.direct none) (some 0) none).run {} with
         | .error msg => .error msg
         | .ok (root, nodes) =>
-          let cert : LowerCert := ⟨nodes, root, #[]⟩
+          let cert : LowerCert := ⟨nodes.nodes, root, #[]⟩
           if validateLowerProgram m ro p cert then .ok ⟨m, ro, cert⟩
           else .error "replayed lowering certificate rejected"
       | _ => .error "replay entry must be unary"
@@ -344,6 +410,181 @@ def returnInputResult : Program × LowerEvidence := return_input_result
 theorem returnInput_accepted :
     validateLowerProgram returnInputResult.2.monoProg returnInputResult.2.rodata
       returnInputResult.1 returnInputResult.2.lowerCert = true := by
+  decide
+
+/-- A join body uses two ordered parameters and the captured entry pointer. -/
+def capturedJoinBody : MonoCode :=
+  .letBind 4 (.app ``UInt64.add [.var 2, .var 3])
+    (.letBind 5 (.externCall "sol_set_return_data" [.var 0, .var 4])
+      (.letBind 6 (.ctor 0 []) (.ret 6)))
+
+def capturedJoinJump : MonoCode := .jmp 10 [.var 0, .var 1]
+
+/-- Both branch edges share the same IR cursor and source continuation. -/
+def capturedJoinCode : MonoCode :=
+  .letBind 1 (.atom (.lit (.uint64 7)))
+    (.jp 10 [2, 3] capturedJoinBody
+      (.cases 0 [(0, [], capturedJoinJump), (1, [], capturedJoinJump)] none))
+
+def capturedJoinSource : MonoProgram :=
+  ⟨`capturedJoin, [⟨`capturedJoin, [0], capturedJoinCode⟩]⟩
+
+def capturedJoinTarget : Program :=
+  { entry := { name := "capturedJoin", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 1 7], term := .br 0 1 #[] 1 #[] },
+      { id := 1, term := .jmp 2 #[0, 1] },
+      { id := 2, params := #[2, 3], stmts := #[
+          .binOp .add64 4 2 3, .syscall none "sol_set_return_data" #[0, 4], .constImm 6 0],
+        term := .ret 6 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "captured_join_certificate" : term => do
+  let result := replay capturedJoinSource capturedJoinTarget 32 capturedJoinCode
+    ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none
+  match result.run {} with
+  | .error msg => throwError "captured join replay: {msg}"
+  | .ok (root, st) => return toExpr (LowerCert.mk st.nodes root #[])
+
+/-- The graph is emitted by replay, rather than supplied as a handwritten certificate. -/
+def capturedJoinCert : LowerCert := captured_join_certificate
+
+/-- The entire emitted captured-variable join graph passes the independent kernel checker. -/
+theorem capturedJoin_accepted :
+    validateLowerProgram capturedJoinSource [] capturedJoinTarget capturedJoinCert = true := by
+  decide
+
+/-- The two branch edges have one successor node, and the join body retains the entry pointer. -/
+theorem capturedJoin_shared :
+    capturedJoinCert.nodes.size = 8 ∧
+      capturedJoinCert.nodes[3]?.map (·.succs) = some [4, 4] ∧
+      capturedJoinCert.nodes[2]?.map (fun n => n.varMap.lookup? 0) = some (some (.reg 0)) := by
+  decide
+
+/-- Permute block parameters without changing the source, statements or emitted certificate. -/
+def capturedJoinPermuted : Program :=
+  { capturedJoinTarget with entry.blocks := capturedJoinTarget.entry.blocks.modify 2 fun b =>
+      { b with params := #[3, 2] } }
+
+theorem capturedJoin_permutation_cfg : checkProgramCFG capturedJoinPermuted = true := by
+  decide
+
+/-- Ordered parameter validation rejects the mutation even though its CFG is well formed. -/
+theorem capturedJoin_permutation_rejected :
+    validateLowerProgram capturedJoinSource [] capturedJoinPermuted capturedJoinCert = false := by
+  decide
+
+theorem capturedJoin_refines : LowerRefines capturedJoinSource [] capturedJoinTarget :=
+  validateLowerProgram_sound _ _ _ _ capturedJoin_accepted
+
+
+/-- A reserved graph header can be revisited with no remaining expansion budget. -/
+private def memoBackEdge : ReplayM Nat := do
+  let code : MonoCode := .jmp 10 []
+  let loc : IRLoc := ⟨none, 0, 0⟩
+  let jps := [(10, 0)]
+  let id ← node code loc [] .control (.direct none) jps (some 0)
+  let key : ReplayKey := ⟨code, loc, [], jps, .direct none, some 0⟩
+  modify fun st => { st with memo := [(key, id)] }
+  let back ← replay capturedJoinSource capturedJoinTarget 0 code loc [] jps (.direct none) (some 0) none
+  link id [back]
+  return id
+
+/-- Graph construction closes a finite back-edge without allocating a duplicate header. -/
+theorem replay_reserved_backEdge :
+    (memoBackEdge.run {}).toOption.map (fun (root, st) =>
+      (root, st.nodes.size, st.nodes[0]?.map (·.succs))) = some (0, 1, some [0]) := by
+  simp only [memoBackEdge, replay]
+  cbv
+
+private def replayKeyProbe : ReplayM Nat := do
+  let code : MonoCode := .ret 0
+  let loc : IRLoc := ⟨none, 0, 0⟩
+  let vars : VarMap := [(0, .reg 0)]
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 0 code loc vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 (.ret 1) loc vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code ⟨none, 1, 0⟩ vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc [] [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [(10, 0)] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.loop none [1]) (some 0) none
+  replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.direct none) none none
+
+/-- Equality reuses a node at zero fuel. Changing any of the six key fields reserves a new node. -/
+theorem replay_key_fields :
+    (replayKeyProbe.run {}).toOption.map (fun (last, st) => (last, st.nodes.size)) = some (6, 7) := by
+  simp only [replayKeyProbe, replay]
+  cbv
+
+private def replayFlowProbe : ReplayM Nat :=
+  replay capturedJoinSource capturedJoinTarget 2
+    (.letBind 1 (.atom (.lit (.uint64 7))) (.ret 1)) ⟨none, 0, 0⟩ [(0, .reg 0)]
+    [(10, 7)] (.loop none [8]) (some 3) none
+
+/-- Nonzero depth, join maps and nontrivial continuation modes survive an ordinary binding. -/
+theorem replay_flow_fields :
+    (replayFlowProbe.run {}).toOption.map (fun (_, st) =>
+      st.nodes.toList.map (fun n => (n.jpMap, n.kont, n.callDepth?))) =
+        some [([(10, 7)], .loop none [8], some 3), ([(10, 7)], .loop none [8], some 3)] := by
+  cbv
+
+/-- Distinct callees resume at the same non-return continuation and IR cursor. -/
+def sharedInlineCont : MonoCode := .letBind 2 (.atom (.var 1)) (.ret 2)
+
+def sharedInlineCode : MonoCode :=
+  .cases 0 [(0, [], .letBind 1 (.app `inlineFirst [.var 0]) sharedInlineCont),
+    (1, [], .letBind 1 (.app `inlineSecond [.var 0]) sharedInlineCont)] none
+
+def sharedInlineSource : MonoProgram :=
+  ⟨`sharedInline, [⟨`sharedInline, [0], sharedInlineCode⟩,
+    ⟨`inlineFirst, [3], .ret 3⟩, ⟨`inlineSecond, [3], .ret 3⟩]⟩
+
+def sharedInlineTarget : Program :=
+  { entry := { name := "sharedInline", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .br 0 1 #[] 1 #[] }, { id := 1, term := .ret 0 }] }
+    rodata := ByteArray.empty }
+
+/-- The same calls also run while a join binding is in scope. -/
+def joinInlineCode : MonoCode := .jp 10 [3] (.ret 0) sharedInlineCode
+
+def joinInlineSource : MonoProgram :=
+  { sharedInlineSource with decls :=
+      ⟨`sharedInline, [0], joinInlineCode⟩ :: sharedInlineSource.decls.tail }
+
+def joinInlineTarget : Program :=
+  { sharedInlineTarget with entry.blocks := sharedInlineTarget.entry.blocks.push (
+      { id := 2, params := #[3], term := .ret 0 }) }
+
+open Lean Elab Term in
+elab "inline_regression_cert" scopeName:ident : term => do
+  let inJoin := scopeName.getId == `join
+  let source := if inJoin then joinInlineSource else sharedInlineSource
+  let code := if inJoin then joinInlineCode else sharedInlineCode
+  let target := if inJoin then joinInlineTarget else sharedInlineTarget
+  let result := replay source target 32 code
+    ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none
+  match result.run {} with
+  | .error msg => throwError "inline regression replay: {msg}"
+  | .ok (root, st) => return toExpr (LowerCert.mk st.nodes root #[])
+
+def sharedInlineCert : LowerCert := inline_regression_cert shared
+def joinInlineCert : LowerCert := inline_regression_cert join
+
+/-- Both distinct inline calls, including the copied resume slot, pass every node checker. -/
+theorem sharedInline_accepted :
+    validateLowerProgram sharedInlineSource [] sharedInlineTarget sharedInlineCert = true := by
+  decide
+
+/-- Inline resumes have empty join maps even when their callers have a join in scope. -/
+theorem joinInline_accepted :
+    validateLowerProgram joinInlineSource [] joinInlineTarget joinInlineCert = true := by
+  decide
+
+/-- The second reserved resume is filled and shares the first resume's successor. -/
+theorem sharedInline_resumes :
+    sharedInlineCert.nodes.size = 8 ∧
+      sharedInlineCert.nodes[2]?.map (fun n => (n.rule, n.succs)) = some (.val, [4]) ∧
+      sharedInlineCert.nodes[6]?.map (fun n => (n.id, n.rule, n.succs)) = some (6, .val, [4]) := by
   decide
 
 end LowerTrace
