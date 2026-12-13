@@ -77,6 +77,16 @@ theorem joined_bool_bind_params_pair (pTag pPay aTag aPay : VReg) (hne : pTag �
     | nat _ => simp [VarRep.Matches] at hb'
     | erased => simp [VarRep.Matches] at hb'
 
+theorem bool_reg_of_isBit_matches (fs : List RegFact) (r : VReg) (st : IRState) (w : UInt64)
+    (hb : RegFact.isBit r ∈ fs) (hf : FactsHold fs st) (hm : (VarRep.reg r).Matches st (.scalar w)) :
+    (VarRep.boolReg r).Matches st (.scalar w) := by
+  have hbit := hf _ hb
+  show st.vregs r = w ∧ (w = 0 ∨ w = 1)
+  have hw : w = 0 ∨ w = 1 := by
+    rw [← hm]
+    exact hbit
+  exact ⟨hm, hw⟩
+
 end LeanSVM.Compiler.LowerBoolMaterialize
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerBoolMaterialize."
@@ -85,3 +95,4 @@ end LeanSVM.Compiler.LowerBoolMaterialize
 #print axioms LeanSVM.Compiler.LowerBoolMaterialize.bool_constImm_step
 #print axioms LeanSVM.Compiler.LowerBoolMaterialize.joined_bool_param_matches
 #print axioms LeanSVM.Compiler.LowerBoolMaterialize.joined_bool_bind_params_pair
+#print axioms LeanSVM.Compiler.LowerBoolMaterialize.bool_reg_of_isBit_matches

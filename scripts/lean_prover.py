@@ -187,7 +187,9 @@ def style_check(code: str) -> str | None:
         return "REJECTED: do not write `import`; all imports are in the frozen header."
     bad = FORBIDDEN.search(code)
     if bad:
-        return f"REJECTED: forbidden token `{bad.group(0)}`"
+        tok = bad.group(0)
+        extra = " (use `eval_lean` to inspect intermediate goal types with sorry)" if tok == "sorry" else ""
+        return f"REJECTED: forbidden token `{tok}`{extra}"
     for idx, line in enumerate(code.splitlines(), 1):
         if not CFG.allow_semicolon and (";" in line):
             return f"REJECTED: line {idx} contains `;` (use newlines / `all_goals`): {line[:100]}"
@@ -198,18 +200,22 @@ def style_check(code: str) -> str | None:
     return None
 
 
+def strip_trailing(text: str) -> str:
+    return "\n".join(l.rstrip() for l in text.splitlines())
+
+
 def assemble_theorem(task: dict, helpers: str, proof: str) -> str:
-    body = "\n".join("  " + l if l.strip() else l for l in proof.strip("\n").splitlines())
-    parts = [task["header"].rstrip()]
+    body = "\n".join("  " + l.rstrip() if l.strip() else "" for l in proof.strip("\n").splitlines())
+    parts = [task["header"]]
     if helpers.strip():
-        parts.append(helpers.strip())
-    parts.append(f"{task['statement'].rstrip()} := by\n{body}\n")
+        parts.append(strip_trailing(helpers.strip()))
+    parts.append(f"{task['statement']} := by\n{body}\n")
     return "\n\n".join(parts)
 
 
 def assemble_module(task: dict, body: str) -> str:
-    footer = task.get("footer", "").strip()
-    parts = [task["header"].rstrip(), body.strip()]
+    footer = task.get("footer", "")
+    parts = [task["header"], strip_trailing(body.strip())]
     if footer:
         parts.append(footer)
     return "\n\n".join(parts) + "\n"
@@ -283,15 +289,15 @@ async def t_eval_lean(task: dict, code: str, workdir: pathlib.Path, slots: async
 async def gate(task: dict, args: dict, workdir: pathlib.Path, slots: asyncio.Semaphore):
     mode = task.get("mode", "theorem")
     if mode == "module":
-        body = args.get("body", "")
+        body = strip_trailing(args.get("body", ""))
         err = style_check(body)
         if err:
             return False, err
         text = assemble_module(task, body)
         axiom_names = task.get("check_axioms", [])
     else:
-        helpers = args.get("helpers", "")
-        proof = args.get("proof", "")
+        helpers = strip_trailing(args.get("helpers", ""))
+        proof = strip_trailing(args.get("proof", ""))
         err = style_check(helpers + "\n" + proof)
         if err:
             return False, err
@@ -350,17 +356,18 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
     mode = task.get("mode", "theorem")
     sys_prompt = SYSTEM_MODULE if mode == "module" else SYSTEM_THEOREM
     tools = TOOLS_MODULE if mode == "module" else TOOLS_THEOREM
+    hint_text = task.get("hint") or task.get("hints") or ""
     if mode == "module":
         user = (
             f"FROZEN HEADER:\n```lean\n{task['header'][-50000:]}\n```\n\n"
-            f"TASK:\n{task.get('hint', '')}\n\n"
+            f"TASK:\n{hint_text}\n\n"
             + (f"FROZEN FOOTER:\n```lean\n{task['footer']}\n```\n" if task.get("footer") else "")
         )
     else:
         user = (
             f"HEADER (frozen):\n```lean\n{task['header'][-50000:]}\n```\n\n"
             f"THEOREM TO PROVE (frozen):\n```lean\n{task['statement']} := by\n  <your proof>\n```\n\n"
-            f"Hint:\n{task.get('hint', '(none)')}"
+            f"Hint:\n{hint_text or '(none)'}"
         )
         b = BEST.get(task["name"])
         if b and att > 0 and att % 2 == 0 and b.get("nerr", 999) <= 4:
