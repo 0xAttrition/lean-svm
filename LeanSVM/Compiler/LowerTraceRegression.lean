@@ -1,13 +1,13 @@
 import LeanSVM.Compiler.LowerTrace
 
 /-!
-Step 91 records the production prefixes before changing replay. The suffixes are small,
-closed stand-ins for the handlers' remaining logic. No production lowering runs here.
+Step 91 freezes the original production-prefix failures. Step 92 certifies helper zero stores.
+The suffixes are small, closed stand-ins for the remaining logic. No production lowering runs here.
 The frozen error predicates contain literal messages, independently of future replay changes.
 -/
 namespace LeanSVM.Compiler.LowerTraceRegression
 
-open LeanSVM LowerSource LowerCertificate
+open LeanSVM LowerSource LowerCertificate LowerIRBridge
 
 def skipDone : MonoCode := .letBind 8 (.ctor 0 [.var 0, .var 2]) (.ret 8)
 
@@ -142,19 +142,14 @@ theorem frozen_rejections :
 open Lean Meta Elab Tactic in
 elab "kernel_refl_before" : tactic => do
   let goal ← getMainGoal
-  let some (_, _, rhs) := (← goal.getType).eq? | throwError "expected equality"
+  let type ← instantiateMVars (← goal.getType)
+  let some (_, _, rhs) := type.eq? | throwError "expected equality"
   goal.assign (← mkEqRefl rhs)
   replaceMainGoal []
 
 theorem evil_loop_entry_rejected_before :
     EvilRejectedBefore (LowerTrace.emitRaw evilSource.entry evilTarget evilSource []) := by
   unfold EvilRejectedBefore
-  kernel_refl_before
-
-theorem governance_zero_prefix_rejected_before :
-    GovernanceRejectedBefore
-      (LowerTrace.emitRaw governanceSource.entry governanceTarget governanceSource []) := by
-  unfold GovernanceRejectedBefore
   kernel_refl_before
 
 def scalarVars : VarMap := [(0, .reg 5), (1, .reg 6), (2, .erased), (3, .reg 9)]
@@ -210,6 +205,112 @@ def memoryContext : LowerCtx :=
 theorem rawLoadU64_erased_state_accepted :
     LowerMemory.checkMemory memoryContext memoryNode = true := by
   decide
+
+/-- Independent binding and call checks use the body cursor after both zero stores. -/
+def governancePrefixContext : LowerCtx :=
+  ⟨governanceSource, [], governanceTarget,
+    ⟨#[⟨0, governanceSource.decls[0]!.body, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0,
+          .helperCall, [1, 3], .direct none⟩,
+       { memoryNode with id := 1, succs := [2] },
+       { memoryNext with id := 2 },
+       ⟨3, .ret 1, ⟨none, 0, 1⟩, [(1, .reg 1), (0, .reg 0)], [], some 0, .ret, [], .direct none⟩],
+      0, #[⟨`Percolator.GovernanceModule.dispatch, "fn_0_", 1⟩]⟩⟩
+
+theorem governance_prefix_and_load_checked :
+    LowerHelperABI.checkPackedHelper governancePrefixContext
+      ⟨`Percolator.GovernanceModule.dispatch, "fn_0_", 1⟩ = true ∧
+    LowerABIEndToEnd.checkScalarHelperCallABI governancePrefixContext
+      (governancePrefixContext.cert.nodes[0]'(by decide)) = true ∧
+    LowerMemory.checkMemory governancePrefixContext (governancePrefixContext.cert.nodes[1]'(by decide)) = true := by
+  decide
+
+/-- The former zero-prefix rejection now reaches the next skipAccounts loop-entry shape.
+    The dispatch load is checked at bb0:2, and the remaining failure is its callee's comparison. -/
+theorem governance_zero_prefix_rejected_before :
+    (LowerTrace.emitRaw governanceSource.entry governanceTarget governanceSource [] =
+      .error evilErrorBefore) ∧
+    zeroPrefix? governanceTarget.helpers[0]!
+      governanceTarget.helpers[0]!.blocks[0]!.stmts.toList = some [-16, -8] ∧
+    LowerMemory.checkMemory governancePrefixContext (governancePrefixContext.cert.nodes[1]'(by decide)) = true := by
+  constructor
+  · kernel_refl_before
+  · decide
+
+/-- The two private stores execute before the accepted rawLoadU64 statement. -/
+theorem governance_zero_prefix_runs (ic : IRCursor)
+    (hf : ic.func = governanceTarget.helpers[0]!)
+    (hs : ic.stmts = (governanceTarget.helpers[0]!.blocks[0]!).stmts.toList) :
+    LowerIRBridge.IRSegs governanceTarget ic (LowerHelperABI.zeroCursor ic [-16, -8]) := by
+  apply LowerHelperABI.zeroPrefix_run
+  rw [hf, hs]
+  rfl
+
+/-- Mutations retain the rest of the production prefix and its allocated sixteen-byte frame. -/
+def governanceMutation (stmt : Stmt) : LowerCtx :=
+  { governancePrefixContext with target :=
+      { governanceTarget with helpers := governanceTarget.helpers.modify 0 fun f =>
+          { f with blocks := f.blocks.modify 0 fun b => { b with stmts := b.stmts.set! 0 stmt } } } }
+
+def rejectedPrefix (ctx : LowerCtx) : Bool :=
+  !(LowerHelperABI.checkPackedHelper ctx ⟨`Percolator.GovernanceModule.dispatch, "fn_0_", 1⟩) &&
+    (match ctx.cert.nodes[0]? with
+    | some n => !(LowerABIEndToEnd.checkScalarHelperCallABI ctx n)
+    | none => true)
+
+theorem nonzero_init_rejected :
+    rejectedPrefix (governanceMutation (.storeStackImm .b8 (-16) 1)) = true := by decide
+
+theorem wrong_zero_width_rejected :
+    rejectedPrefix (governanceMutation (.storeStackImm .b4 (-16) 0)) = true := by decide
+
+theorem unaligned_zero_rejected :
+    rejectedPrefix (governanceMutation (.storeStackImm .b8 (-12) 0)) = true := by decide
+
+theorem out_of_frame_zero_rejected :
+    rejectedPrefix (governanceMutation (.storeStackImm .b8 (-24) 0)) = true := by decide
+
+def governanceWrongLength (idx : Nat) : LowerCtx :=
+  { governancePrefixContext with cert :=
+      { governancePrefixContext.cert with nodes := governancePrefixContext.cert.nodes.modify 1 fun n =>
+          { n with irLoc := { n.irLoc with stmtIdx := idx } } } }
+
+theorem wrong_prefix_length_rejected :
+    rejectedPrefix (governanceWrongLength 0) = true ∧
+    rejectedPrefix (governanceWrongLength 1) = true ∧
+    rejectedPrefix (governanceWrongLength 3) = true := by decide
+
+/-- Zero initialization also precedes packed and tagged helper entry loads. -/
+def prependZero (f : Func) : Func :=
+  { f with stackAllocBytes := 16
+           blocks := f.blocks.modify 0 fun b =>
+             { b with stmts := #[.storeStackImm .b8 (-16) 0, .storeStackImm .b8 (-8) 0] ++ b.stmts } }
+
+def packedZeroContext : LowerCtx :=
+  let ctx := LowerHelperABI.Examples.sixCtx (-8)
+  { ctx with
+    target := { ctx.target with helpers := ctx.target.helpers.map prependZero }
+    cert := { ctx.cert with nodes := ctx.cert.nodes.modify 6 fun n =>
+      { n with irLoc := { n.irLoc with stmtIdx := 4 } } } }
+
+def fallibleZeroContext (tag : Nat) : LowerCtx :=
+  let ctx := LowerHelperABI.Examples.fallCtx tag (-8)
+  { ctx with
+    target := { ctx.target with helpers := ctx.target.helpers.map prependZero }
+    cert := { ctx.cert with nodes := ctx.cert.nodes.map fun n =>
+      if n.irLoc.helperLabel? = some "fall" then
+        { n with irLoc := { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 2 } } else n } }
+
+theorem packed_zero_prefix_checked :
+    LowerHelperABI.checkArgPack packedZeroContext (packedZeroContext.cert.nodes[5]'(by decide)) = true ∧
+    LowerHelperABI.checkNodeLinksABI packedZeroContext = true := by decide +kernel
+
+theorem fallible_zero_prefix_checked :
+    LowerHelperABI.checkFallibleCall (fallibleZeroContext 0)
+      ((fallibleZeroContext 0).cert.nodes[0]'(by decide +kernel)) = true ∧
+    LowerHelperABI.checkFallibleCall (fallibleZeroContext 1)
+      ((fallibleZeroContext 1).cert.nodes[0]'(by decide +kernel)) = true ∧
+    LowerHelperABI.checkNodeLinksABI (fallibleZeroContext 0) = true ∧
+    LowerHelperABI.checkNodeLinksABI (fallibleZeroContext 1) = true := by decide +kernel
 
 end LeanSVM.Compiler.LowerTraceRegression
 

@@ -650,9 +650,40 @@ private theorem returnProtected_sound {m rd} (h : returnProtected m rd = true) :
   subst rd
   exact of_decide_eq_true h
 
+/-- Scalar helper calls independently check the maximal zero-store prefix. -/
+def checkScalarHelperPrefix (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .helperCall && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) _, [jc, jr] => Id.run do
+    let some decl := findDecl ctx.source fn | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let .call rd lbl regs :: _ := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let some hf := findHelper? ctx.target.helpers.toList lbl | return false
+    let some cb := findBlock? hf.blocks.toList 0 | return false
+    let some zeros := zeroPrefix? hf cb.stmts.toList | return false
+    let some c := ctx.cert.nodes[jc]? | return false
+    let some s := ctx.cert.nodes[jr]? | return false
+    let some rs := argumentReps n.varMap args regs.toList | return false
+    let some sm := bindReps [] decl.params rs | return false
+    let some im := bindReps [] hf.params.toList (regs.toList.map VarRep.reg) | return false
+    return ctx.cert.helpers.toList.any (fun hb =>
+      decide (hb.declName = fn ∧ hb.helperLabel = lbl ∧ hb.entryNode = jc)) &&
+      decide (hf.isEntry = false ∧ decl.params.length = args.length ∧ regs.size = hf.params.size ∧
+      c.srcCode = decl.body ∧ c.irLoc = ⟨some lbl, 0, zeros.length⟩ ∧
+      (c.callDepth? = none ∨ c.callDepth? = n.callDepth?.map (· + 1)) ∧
+      c.jpMap = [] ∧ c.kont.site = none ∧ Flow n s ∧ resumeSafe ctx n s dst rd ∧
+      (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∧
+      (∀ p ∈ n.varMap, p.1 ≠ dst → p ∈ s.varMap) ∧ n.jpMap = s.jpMap) &&
+      c.varMap.all (fun p => match p.2 with
+        | .reg r => decide (sm.lookup? p.1 = some ((im.lookup? r).getD (.constScalar 0)) ∧
+            (im.lookup? r).getD (.constScalar 0) ≠ .erased)
+        | .erased => decide (sm.lookup? p.1 = some .erased)
+        | _ => false)
+  | _, _ => false
+
 /-- Scalar calls protect a fallible parent's output register from their return destination. -/
 def checkScalarHelperCallABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  LowerHelpers.checkHelperCall ctx n &&
+  checkScalarHelperPrefix ctx n &&
     match n.succs, n.irLoc.func? ctx.target with
     | jc :: _, some f =>
       match ctx.cert.nodes[jc]?, findBlock? f.blocks.toList n.irLoc.blockId with
@@ -665,10 +696,11 @@ def checkScalarHelperCallABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
     | _, _ => false
 
 theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
+    (hn : n ∈ ctx.cert.nodes.toList)
     (hABI : checkScalarHelperCallABI ctx n = true) : CoreSimulationABI ctx n := by
   obtain ⟨h, hextra⟩ := Bool.and_eq_true_iff.mp hABI
-  simp only [checkHelperCall, Bool.and_eq_true] at h
-  obtain ⟨_, h⟩ := h
+  simp only [checkScalarHelperPrefix, Bool.and_eq_true] at h
+  obtain ⟨hrule, h⟩ := h
   split at h
   all_goals try contradiction
   next dst fn args body jc jr hcode hsucc =>
@@ -693,6 +725,9 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
     rename_i cb hcb
     split at h
     all_goals try contradiction
+    rename_i zeros hzeros
+    split at h
+    all_goals try contradiction
     rename_i c hc
     split at h
     all_goals try contradiction
@@ -714,7 +749,7 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
           returnProtected (modeOf ctx n.irLoc.helperLabel?) rd = true := by
         simpa [hsucc, hf, hblk, hc, hcall, Bool.and_eq_true] using hextra
       exact ⟨he.1, returnProtected_sound he.2⟩
-    intro ks x ms ic cs hrel _
+    intro ks x ms ic cs hrel hscratch
     obtain ⟨code, env, k, mc, hms, he, hk, hd, hfunc, hb,
       ⟨blk, hblock, hstmts⟩, hm, hh, hsp, hro, hvars, hjps⟩ := hrel
     have hff : f = ic.func := Option.some.inj (hf.symm.trans hfunc)
@@ -756,7 +791,25 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
       · intro r hr
         have hr' : rd = some r := hr
         exact hresume.2.2.2.2.2.2 r (by simp [hr'])
-    have hk' : LowerHelperABI.abiK ctx c x (calleeInit ic callee cb regs) (.call dst body env :: k)
+    let call : CallSyntax := ⟨rd, lbl, regs, none, zeroReservations ctx lbl⟩
+    have hsyntax : callSyntax? ctx n = some call := by
+      simp [callSyntax?, hfunc, ← hb, hblock, hcall, call]
+    have hsite : siteMode? ctx n = some none := by
+      have hrule' : n.rule = .helperCall := by simpa using hrule
+      simp [siteMode?, hsyntax, hsucc, hrule']
+    have hprivate := scratch_at_node (n := n) (by simpa only [hms, he] using hscratch.1)
+      hn hd (Frames.length hk) hsp hsyntax hsite (by simp [bufferSafe, hfunc, call])
+    have hzpriv := scratch_zero_words hhelper hcb hzeros (show call.zeros = zeroReservations ctx call.label from rfl)
+      hprivate
+    let ci := calleeInit ic callee cb regs
+    let ce := zeroCursor ci zeros
+    have hzrun : IRSegs ctx.target ci ce := zeroPrefix_run _ _ _ (by
+      simpa [ci, calleeInit] using hzeros)
+    have hzmem : MemAgreeOutside x.privateRegion mc.mem ce.st.mem :=
+      zeroPrefix_preserves_outside_private (st := ci.st)
+        (by simpa [ci, calleeInit, initFuncIRState] using hm) zeros (by
+          simpa [ci, calleeInit, initFuncIRState] using hzpriv)
+    have hk' : LowerHelperABI.abiK ctx c x ce (.call dst body env :: k)
         (⟨jr, rd⟩ :: ks) (ic :: cs) := by
       change Frames ctx x (modeOf ctx c.irLoc.helperLabel?) _ _ _ _
       rw [hextra'.1]
@@ -772,8 +825,8 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
       | letCall heq =>
         cases happ.symm.trans heq
         refine ⟨jc, by simp [hsucc], c, ⟨jr, rd⟩ :: ks,
-          calleeInit ic callee cb regs, ic :: cs, hc,
-          .step (.push hcall' hhelper (by simpa using hsize) hcb) (.refl _), ?_⟩
+          ce, ic :: cs, hc,
+          .step (.push hcall' hhelper (by simpa using hsize) hcb) (StackSegs.of_segs hzrun _), ?_⟩
         refine ⟨_, _, _, _, rfl, hbody.symm, hk', ?_, ?_, ?_,
           ⟨cb, hcb, ?_⟩, ?_, hh, ?_, ?_, ?_, ?_⟩
         · intro d heq
@@ -785,12 +838,12 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
               simp only [hn, Option.map_some] at hz
               have hdd := Option.some.inj (hz.symm.trans heq)
               simp [List.length_cons, hd depth hn, hdd]
-        · simpa [hloc, IRLoc.func?, calleeInit] using hhelper
-        · simp [hloc, calleeInit]
-        · simp [hloc, calleeInit]
-        · simpa [calleeInit, initFuncIRState] using hm
-        · simpa [List.length_cons] using calleeInit_depth ic callee cb regs x ks.length hsp
-        · simpa [calleeInit, initFuncIRState] using hro
+        · simpa [hloc, IRLoc.func?, ce, zeroCursor, ci, calleeInit] using hhelper
+        · simp [hloc, ce, zeroCursor, ci, calleeInit]
+        · simp [hloc, ce, zeroCursor, ci, calleeInit]
+        · exact hzmem
+        · simpa [ce, zeroCursor, ci, List.length_cons] using calleeInit_depth ic callee cb regs x ks.length hsp
+        · simpa [ce, zeroCursor, zeroState, ci, calleeInit, initFuncIRState] using hro
         · intro p hp
           have hvp := hv p hp
           cases hr : p.2 with
@@ -807,7 +860,7 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
                 (rs := regs.toList.map VarRep.reg) (by
                   intro reg
                   rfl) him r
-              simpa [calleeInit, initFuncIRState, VarRep.Matches,
+              simpa [ce, zeroCursor, zeroState, ci, calleeInit, initFuncIRState, VarRep.Matches,
                 List.map_map, Function.comp_def, word] using hi
           | erased =>
             simp only [hr, decide_eq_true_eq] at hvp
@@ -3281,7 +3334,7 @@ def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | .zeroFold => LowerFold.checkZeroFold ctx n
   | .inline => LowerInline.checkInline ctx n || LowerInline.checkTailCall ctx n ||
       LowerInline.checkInlineRet ctx n
-  | .helperCall => LowerHelpers.checkHelperCall ctx n || checkFallibleCall ctx n
+  | .helperCall => checkScalarHelperPrefix ctx n || checkFallibleCall ctx n
   | .helperRet => LowerHelpers.checkHelperReturn ctx n
   | .argPack => checkArgPack ctx n
   | .fallibleRet => checkFallibleReturn ctx n
@@ -3330,7 +3383,7 @@ theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
     obtain ⟨hg, hc⟩ := Bool.and_eq_true_iff.mp hc
     apply base_simulation hg
     obtain hs | hf := Bool.or_eq_true_iff.mp hc
-    · exact checkScalarHelperCallABI_sound ctx n hs
+    · exact checkScalarHelperCallABI_sound ctx n hn hs
     · exact scratch_simulation (checkFallibleCall_sound ctx n hn hf)
   | helperRet =>
     have hc : checkBaseABI ctx n && checkHelperReturnABI ctx n = true := by

@@ -117,6 +117,53 @@ theorem packMemory_private {x : Input} {sm mem : UInt64 → UInt8} {sp : UInt64}
     intro u hu
     exact hp u (List.mem_cons_of_mem w hu)
 
+/-- Zeroing changes only memory and consumes exactly the parsed number of statements. -/
+def zeroState (st : IRState) (offsets : List Int16) : IRState :=
+  st.setMem (packMemory st.mem st.stackPtr (offsets.map (fun off => (off, 0))))
+
+def zeroCursor (ic : IRCursor) (offsets : List Int16) : IRCursor :=
+  { ic with stmts := ic.stmts.drop offsets.length, st := zeroState ic.st offsets }
+
+/-- All registers, including ABI arguments and the hidden output pointer, survive zeroing. -/
+@[simp] theorem zeroPrefix_preserves_regs (st : IRState) (offsets : List Int16) :
+    (zeroState st offsets).vregs = st.vregs := rfl
+
+@[simp] theorem zeroState_stackPtr (st : IRState) (offsets : List Int16) :
+    (zeroState st offsets).stackPtr = st.stackPtr := rfl
+
+@[simp] theorem zeroState_rodataBytes (st : IRState) (offsets : List Int16) :
+    (zeroState st offsets).rodataBytes = st.rodataBytes := rfl
+
+/-- The memory footprint is exactly private words, even for dirty, reused hardware frames. -/
+theorem zeroPrefix_preserves_outside_private {x : Input} {sm : UInt64 → UInt8} {st : IRState}
+    (hm : MemAgreeOutside x.privateRegion sm st.mem) (offsets : List Int16)
+    (hp : ∀ off ∈ offsets, PrivateWord x st.stackPtr off) :
+    MemAgreeOutside x.privateRegion sm (zeroState st offsets).mem := by
+  apply packMemory_private hm
+  intro w hw
+  obtain ⟨off, ho, rfl⟩ := List.mem_map.mp hw
+  exact hp off ho
+
+private theorem zeroStores_run (p : Program) (ic : IRCursor) (offsets : List Int16) (rest : List Stmt)
+    (h : ic.stmts = zeroPrefix offsets ++ rest) :
+    IRSegs p ic { ic with stmts := rest, st := zeroState ic.st offsets } := by
+  induction offsets generalizing ic with
+  | nil =>
+    have he : ic.stmts = rest := h
+    simpa only [zeroState, List.map_nil, packMemory, IRState.setMem, ← he] using (IRSegs.refl (p := p) ic)
+  | cons off offsets ih =>
+    let next : IRCursor :=
+      { ic with stmts := zeroPrefix offsets ++ rest
+                st := ic.st.setMem (storeBytes ic.st.mem (ic.st.stackPtr + signExt16 off) .b8 0) }
+    have hs : IRStep p ic next := .plain h rfl rfl
+    refine .step hs ?_
+    simpa only [next, zeroState, IRState.setMem, List.map_cons, packMemory] using ih next rfl
+
+/-- A parsed helper entry executes cleanly from bb0:0 to bb0:offsets.length. -/
+theorem zeroPrefix_run (p : Program) (ic : IRCursor) (offsets : List Int16)
+    (hp : zeroPrefix? ic.func ic.stmts = some offsets) : IRSegs p ic (zeroCursor ic offsets) := by
+  exact zeroStores_run p ic offsets _ (zeroPrefix_shape hp).1
+
 /-- Stores to all the other pack words preserve the selected word. -/
 theorem packMemory_preserves (mem : UInt64 → UInt8) (sp : UInt64) (off : Int16)
     (words : List (Int16 × UInt64)) (h : ∀ w ∈ words, separated off w.1) :
@@ -181,11 +228,12 @@ structure CallSyntax where
   label : String
   args : Array VReg
   pack : Option Pack
+  zeros : List Int16 := []
   deriving DecidableEq
 
 /-- Collect only consecutive compiler stack stores followed by the actual helper call. -/
 def storesCall? : List Stmt → Option (List (Int16 × VReg) × CallSyntax)
-  | .call dst lbl args :: _ => some ([], ⟨dst, lbl, args, none⟩)
+  | .call dst lbl args :: _ => some ([], ⟨dst, lbl, args, none, []⟩)
   | .storeStack .b8 off r :: rest => do
     let (stores, call) ← storesCall? rest
     pure ((off, r) :: stores, call)
@@ -243,16 +291,48 @@ theorem stackStores_run (p : Program) (ic : IRCursor) (stores : List (Int16 × V
     refine .step hs ?_
     simpa only [next, IRState.setMem, List.map_cons, packMemory] using ht
 
+/-- Callee private words expressed as displacements from the caller's stack pointer. -/
+def zeroReservations (ctx : LowerCtx) (label : String) : List Int16 :=
+  ((do
+    let f ← findHelper? ctx.target.helpers.toList label
+    let b ← findBlock? f.blocks.toList 0
+    zeroPrefix? f b.stmts.toList).getD []).map (fun (off : Int16) => Int16.ofInt (4096 + off.toInt))
+
 /-- Recognize direct calls and the real stack-address/store/call prefix. -/
 def callSyntax? (ctx : LowerCtx) (n : LowerNode) : Option CallSyntax := do
   let f ← n.irLoc.func? ctx.target
   let b ← findBlock? f.blocks.toList n.irLoc.blockId
   match b.stmts.toList.drop n.irLoc.stmtIdx with
-  | .call dst lbl args :: _ => pure ⟨dst, lbl, args, none⟩
+  | .call dst lbl args :: _ => pure ⟨dst, lbl, args, none, zeroReservations ctx lbl⟩
   | .stackAddr ptr base :: rest => do
     let (stores, call) ← storesCall? rest
-    pure { call with pack := some ⟨ptr, base, stores⟩ }
+    pure { call with pack := some ⟨ptr, base, stores⟩, zeros := zeroReservations ctx call.label }
   | _ => none
+
+/-- Every parsed call reserves the zero words of its resolved callee. -/
+theorem callSyntax_zeros {ctx : LowerCtx} {n : LowerNode} {call : CallSyntax}
+    (h : callSyntax? ctx n = some call) : call.zeros = zeroReservations ctx call.label := by
+  unfold callSyntax? at h
+  cases hf : n.irLoc.func? ctx.target with
+  | none => simp [hf] at h
+  | some f =>
+    simp only [hf, Bind.bind, Option.bind] at h
+    cases hb : findBlock? f.blocks.toList n.irLoc.blockId with
+    | none => simp [hb] at h
+    | some b =>
+      simp only [hb] at h
+      split at h
+      next => cases h
+              rfl
+      next ptr base rest hstmts =>
+        cases hs : storesCall? rest with
+        | none => simp [hs] at h
+        | some pair =>
+          obtain ⟨stores, c⟩ := pair
+          simp only [hs, Pure.pure, Option.some.injEq] at h
+          subst call
+          rfl
+      next => contradiction
 
 /-- The source destination, both resume nodes, and the erased-success convention. -/
 def fallibleArms? (ctx : LowerCtx) (n : LowerNode) : Option (LowerNode × LowerNode × Bool) := do
@@ -493,13 +573,17 @@ theorem Frames.transport {ctx x m st st' k ks cs}
     exact ⟨ptr, hptr, (hs sg hm).symm.trans hv⟩
 
 /-- Bytes reserved by a call-site prefix and its optional output pair. -/
-def reservedOffsets (call : CallSyntax) (mode : Mode) : List Int16 :=
+def bufferOffsets (call : CallSyntax) (mode : Mode) : List Int16 :=
   match call.pack with
   | none => []
   | some p => p.stores.map Prod.fst ++ match mode with
     | none => []
     | some sg => [Int16.ofInt (p.base.toInt + resultOffset sg false),
         Int16.ofInt (p.base.toInt + resultOffset sg true)]
+
+/-- Caller buffers and callee initialization words are both explicit scratch reservations. -/
+def reservedOffsets (call : CallSyntax) (mode : Mode) : List Int16 :=
+  bufferOffsets call mode ++ call.zeros
 
 /-- Finite buffer checks precede using signed machine displacements in the invariant. -/
 def bufferSafe (ctx : LowerCtx) (n : LowerNode) (call : CallSyntax) (mode : Mode) : Bool :=
@@ -508,11 +592,12 @@ def bufferSafe (ctx : LowerCtx) (n : LowerNode) (call : CallSyntax) (mode : Mode
     decide (p.base.toInt % 8 = 0) &&
     (p.stores.zipIdx).all (fun (slot, i) =>
       decide (slot.1.toInt = p.base.toInt + Int.ofNat (8 * i))) &&
-    (reservedOffsets call mode).all (fun off => decide (slotInFrame f off)) &&
+    (bufferOffsets call mode).all (fun off => decide (slotInFrame f off)) &&
     (match mode with
     | none => true
     | some sg => exactOffset (p.base.toInt + resultOffset sg false) &&
         exactOffset (p.base.toInt + resultOffset sg true))
+  | some _, none => true
   | _, _ => false
 
 /-- Only compiler-reserved buffers at the current source code and continuation depth are private. -/
@@ -677,6 +762,94 @@ private theorem bindParallelVals_append (st : IRState) (a b : List (VReg × UInt
   | nil => rfl
   | cons w a ih => exact ih (st.setVReg w.1 w.2)
 
+/-- Shift a callee-frame displacement into the caller's frame without signed overflow. -/
+theorem zeroShift_exact {f : Func} {off : Int16} (h : zeroSlot f off) :
+    (Int16.ofInt (4096 + off.toInt)).toInt = 4096 + off.toInt := by
+  have hb : 0 ≤ 4096 + off.toInt ∧ 4096 + off.toInt < 32768 := by
+    obtain ⟨_, _, _, _⟩ := h
+    omega
+  rw [Int16.toInt_ofInt]
+  change (4096 + off.toInt).bmod 65536 = _
+  rw [Int.bmod_eq_emod, Int.emod_eq_of_lt hb.1 (by omega)]
+  simp [show ¬ ((32768 : Int) ≤ 4096 + off.toInt) by omega]
+
+/-- The frame shift agrees with modular machine addresses. -/
+theorem zeroShift_addr (sp : UInt64) {f : Func} {off : Int16} (h : zeroSlot f off) :
+    sp + signExt16 (Int16.ofInt (4096 + off.toInt)) = sp + 4096 + signExt16 off := by
+  rw [signExt16_ofInt, zeroShift_exact h, UInt64.ofInt_add, signExt16_ofInt]
+  exact (UInt64.add_assoc _ _ _).symm
+
+/-- Zeroing a callee frame leaves every word in the caller frame intact. -/
+theorem zeroState_preserves_caller (st : IRState) (f : Func) (offsets : List Int16) (sp : UInt64)
+    (hsp : st.stackPtr = sp + 4096) (hp : ∀ off ∈ offsets, zeroSlot f off)
+    (off : Int16) (ho : off.toInt + 8 ≤ 0) :
+    loadBytes (zeroState st offsets).mem (sp + signExt16 off) .b8 =
+      loadBytes st.mem (sp + signExt16 off) .b8 := by
+  unfold zeroState
+  change loadBytes (packMemory st.mem st.stackPtr (offsets.map (fun a => (a, 0)))) _ _ = _
+  induction offsets generalizing st with
+  | nil => rfl
+  | cons a offsets ih =>
+    rw [List.map_cons, packMemory]
+    have ha := hp a List.mem_cons_self
+    let shifted := Int16.ofInt (4096 + a.toInt)
+    have he : sp + signExt16 shifted = st.stackPtr + signExt16 a := by
+      rw [hsp]
+      exact zeroShift_addr sp ha
+    have hs : separated off shifted := by
+      unfold separated shifted
+      rw [zeroShift_exact ha]
+      have hnonneg : 0 ≤ 4096 + a.toInt := by
+        have hlo := ha.2.2.1
+        omega
+      omega
+    have ht := ih (st.setMem (storeBytes st.mem (st.stackPtr + signExt16 a) .b8 0)) hsp
+      (fun a ha => hp a (List.mem_cons_of_mem _ ha))
+    simp only [IRState.setMem] at ht
+    rw [ht, ← he]
+    exact pack_store_preserves _ sp off shifted 0 hs
+
+/-- Reachable scratch ownership includes every byte initialized in the new hardware frame. -/
+theorem scratch_zero_words {ctx : LowerCtx} {call : CallSyntax} {f : Func} {blk : Block}
+    {zeros : List Int16} {x : Input} {sp : UInt64} {m : Mode}
+    (hf : findHelper? ctx.target.helpers.toList call.label = some f)
+    (hb : findBlock? f.blocks.toList 0 = some blk)
+    (hz : zeroPrefix? f blk.stmts.toList = some zeros)
+    (hc : call.zeros = zeroReservations ctx call.label)
+    (hp : ∀ off ∈ reservedOffsets call m, PrivateWord x sp off) :
+    ∀ off ∈ zeros, PrivateWord x (sp + 4096) off := by
+  intro off ho i hi
+  have hs := (zeroPrefix_shape hz).2 off ho
+  have hm : Int16.ofInt (4096 + off.toInt) ∈ call.zeros := by
+    rw [hc]
+    simp only [zeroReservations, hf, hb, hz, Bind.bind, Option.bind, Option.getD_some]
+    exact List.mem_map.mpr ⟨off, ho, rfl⟩
+  have hw := hp _ (List.mem_append_right _ hm) i hi
+  rw [zeroShift_addr sp hs] at hw
+  exact hw
+
+/-- A checked prologue preserves the outside-memory relation and runs both prefixes in order. -/
+theorem checkHelperPrefix_sound (p : Program) (ic : IRCursor) (zeros : List Int16)
+    (ptr : VReg) (count : Nat) (regs : List VReg) (values : List UInt64) (x : Input)
+    (sm : UInt64 → UInt8) (hz : zeroPrefix? ic.func ic.stmts = some zeros)
+    (hu : unpackPrefix? ptr count 0 (ic.stmts.drop zeros.length) = some regs)
+    (hlen : values.length = count)
+    (hm : MemAgreeOutside x.privateRegion sm ic.st.mem)
+    (hp : ∀ off ∈ zeros, PrivateWord x ic.st.stackPtr off)
+    (hr : ∀ i (hi : i < values.length), ∀ off : Int16, off.toInt = Int.ofNat (8 * i) →
+      loadBytes (zeroState ic.st zeros).mem (ic.st.vregs ptr + signExt16 off) .b8 = values[i]'hi) :
+    IRSegs p ic { ic with
+      stmts := ic.stmts.drop (zeros.length + count)
+      st := bindParallelVals (zeroState ic.st zeros) (regs.zip values) } ∧
+    MemAgreeOutside x.privateRegion sm
+      (bindParallelVals (zeroState ic.st zeros) (regs.zip values)).mem := by
+  constructor
+  · have hzero := zeroPrefix_run p ic zeros hz
+    have hload := unpackPrefix_run p (zeroCursor ic zeros) ptr count 0 regs values hu hlen
+      (by simpa only [Nat.zero_add, zeroCursor, zeroPrefix_preserves_regs] using hr)
+    exact hzero.trans (by simpa [zeroCursor, List.drop_drop] using hload)
+  · simpa only [bindParallelVals_mem] using zeroPrefix_preserves_outside_private hm zeros hp
+
 /-- The last ABI parameter receives the caller's last argument, including the hidden pointer. -/
 theorem calleeInit_last (caller : IRCursor) (f : Func) (blk : Block) (args : Array VReg)
     (ptr arg : VReg) (hp : f.params.toList.getLast? = some ptr)
@@ -696,7 +869,10 @@ theorem calleeInit_last (caller : IRCursor) (f : Func) (blk : Block) (args : Arr
 
 /-- Execute the entire caller prefix, push the helper, and run its checked load prologue. -/
 theorem packedCall_run (ctx : LowerCtx) (ic : IRCursor) (call : CallSyntax) (pack : Pack)
-    (rest : List Stmt) (f : Func) (blk : Block) (ptr : VReg) (regs : List VReg) (cs : List IRCursor)
+    (rest : List Stmt) (f : Func) (blk : Block) (zeros : List Int16)
+    (ptr : VReg) (regs : List VReg) (cs : List IRCursor)
+    (hz : zeroPrefix? f blk.stmts.toList = some zeros)
+    (hslots : ∀ w ∈ pack.stores, w.1.toInt + 8 ≤ 0)
     (ht : ic.stmts = .stackAddr pack.ptr pack.base ::
       (pack.stores.map (fun w => .storeStack .b8 w.1 w.2) ++
         .call call.dst call.label call.args :: rest))
@@ -706,7 +882,7 @@ theorem packedCall_run (ctx : LowerCtx) (ic : IRCursor) (call : CallSyntax) (pac
     (hp : f.params.toList.getLast? = some ptr)
     (ha : call.args.toList.getLast? = some pack.ptr)
     (hlen : call.args.size = f.params.size)
-    (hu : unpackPrefix? ptr pack.stores.length 0 blk.stmts.toList = some regs)
+    (hu : unpackPrefix? ptr pack.stores.length 0 (blk.stmts.toList.drop zeros.length) = some regs)
     (hs : pack.stores.Pairwise (fun a b => separated a.1 b.1))
     (ho : ∀ i (hi : i < pack.stores.length),
       (pack.stores[i]'hi).1.toInt = pack.base.toInt + Int.ofNat (8 * i)) :
@@ -716,8 +892,8 @@ theorem packedCall_run (ctx : LowerCtx) (ic : IRCursor) (call : CallSyntax) (pac
         (packMemory ic.st.mem ic.st.stackPtr (pack.stores.map (fun w => (w.1, ic.st.vregs w.2)))) }
     let ci := calleeInit caller f blk call.args
     let ce : IRCursor := { ci with
-      stmts := blk.stmts.toList.drop pack.stores.length
-      st := bindParallelVals ci.st (regs.zip (pack.stores.map (fun w => ic.st.vregs w.2))) }
+      stmts := blk.stmts.toList.drop (zeros.length + pack.stores.length)
+      st := bindParallelVals (zeroState ci.st zeros) (regs.zip (pack.stores.map (fun w => ic.st.vregs w.2))) }
     StackSegs ctx.target (ic :: cs) (ce :: caller :: cs) := by
   dsimp only
   let caller : IRCursor := { ic with
@@ -729,43 +905,62 @@ theorem packedCall_run (ctx : LowerCtx) (ic : IRCursor) (call : CallSyntax) (pac
     rw [show ci = calleeInit caller f blk call.args from rfl,
       calleeInit_last caller f blk call.args ptr pack.ptr hp ha hlen]
     simp [caller, IRState.setVReg, IRState.setMem]
-  have hl := unpackLoads_run ctx.target ci ptr pack.base ic.st.mem ic.st.stackPtr
-    (pack.stores.map (fun w => (w.1, ic.st.vregs w.2))) regs (by simpa [ci, calleeInit] using hu)
-    (by simp [ci, caller, calleeInit, initFuncIRState]) hv
-    (by simpa only [List.pairwise_map] using hs) (by
-      intro i hi
-      simpa using ho i (by simpa using hi))
+  have hzrun := zeroPrefix_run ctx.target ci zeros (by simpa [ci, calleeInit] using hz)
+  have hl := unpackPrefix_run ctx.target (zeroCursor ci zeros) ptr pack.stores.length 0 regs
+    (pack.stores.map (fun w => ic.st.vregs w.2)) hu (by simp) (by
+      intro i hi off hoff
+      have hi' : i < pack.stores.length := by simpa using hi
+      have hslot := hslots (pack.stores[i]'hi') (List.getElem_mem hi')
+      have he : (pack.stores[i]'hi').1.toInt = pack.base.toInt + off.toInt := by
+        simpa only [Nat.zero_add, hoff] using ho i hi'
+      rw [show (zeroCursor ci zeros).st.vregs ptr = ic.st.stackPtr + signExt16 pack.base from hv,
+        offset_add _ _ _ _ he]
+      change loadBytes (zeroState ci.st zeros).mem _ .b8 = _
+      rw [zeroState_preserves_caller ci.st f zeros ic.st.stackPtr
+        (by simp [ci, caller, calleeInit, initFuncIRState, IRState.setMem, IRState.setVReg])
+        (zeroPrefix_shape hz).2 _ hslot]
+      simpa only [ci, caller, calleeInit, initFuncIRState, IRState.setVReg_mem, IRState.setMem_mem,
+        bindParallelVals_mem,
+        List.getElem_map] using
+        packMemory_reads ic.st.mem ic.st.stackPtr (pack.stores.map (fun w => (w.1, ic.st.vregs w.2)))
+          (by simpa only [List.pairwise_map] using hs)
+          _ (List.mem_map.mpr ⟨pack.stores[i]'hi', List.getElem_mem hi', rfl⟩))
   have hpre := packPrefix_run ctx.target ic pack call rest ht hn
   have hpush : StackSegs ctx.target (caller :: cs) (ci :: caller :: cs) :=
     .step (.push rfl hf (by simpa using hlen) hb) (.refl _)
   exact (StackSegs.of_segs hpre cs).trans (hpush.trans (by
-    simpa only [List.length_map, List.map_map, Function.comp_def, ci, calleeInit] using
-      StackSegs.of_segs hl (caller :: cs)))
+    simpa only [List.length_map, List.map_map, Function.comp_def, zeroCursor, List.drop_drop, ci, calleeInit] using
+      StackSegs.of_segs (hzrun.trans hl) (caller :: cs)))
 
-/-- A packed helper binding resolves its complete load prefix and source-body location. -/
+/-- Check zero initialization before the optional argument-unpack prefix. -/
 def checkPackedHelper (ctx : LowerCtx) (hb : HelperBinding) : Bool := Id.run do
   let some decl := findDecl ctx.source hb.declName | return false
   let some f := findHelper? ctx.target.helpers.toList hb.helperLabel | return false
   let some blk := findBlock? f.blocks.toList 0 | return false
   let some n := ctx.cert.nodes[hb.entryNode]? | return false
-  let some ptr := f.params.toList.getLast? | return false
-  let extra := n.irLoc.stmtIdx
-  let some regs := unpackPrefix? ptr extra 0 blk.stmts.toList | return false
-  return decide (f.isEntry = false ∧ f.params.size = 5 ∧ extra > 0 ∧
-    n.irLoc = ⟨some hb.helperLabel, 0, extra⟩ ∧ n.srcCode = decl.body ∧
+  let some zeros := zeroPrefix? f blk.stmts.toList | return false
+  let extra := n.irLoc.stmtIdx - zeros.length
+  let regs? := if extra = 0 then some [] else do
+    let ptr ← f.params.toList.getLast?
+    unpackPrefix? ptr extra 0 (blk.stmts.toList.drop zeros.length)
+  let some regs := regs? | return false
+  return decide (f.isEntry = false ∧ (extra = 0 ∨ f.params.size = 5) ∧
+    n.irLoc = ⟨some hb.helperLabel, 0, zeros.length + extra⟩ ∧ n.srcCode = decl.body ∧
     (f.params.toList ++ regs).Nodup)
 
-/-- A packed helper link certifies the full prefix, rather than assuming statement-zero entry. -/
+/-- Independent helper bindings certify both prefixes and the exact source-body cursor. -/
 def PackedHelperValid (ctx : LowerCtx) (hb : HelperBinding) : Prop :=
-  ∃ decl f blk n ptr regs,
+  ∃ decl f blk n zeros regs,
     findDecl ctx.source hb.declName = some decl ∧
     findHelper? ctx.target.helpers.toList hb.helperLabel = some f ∧
     findBlock? f.blocks.toList 0 = some blk ∧ ctx.cert.nodes[hb.entryNode]? = some n ∧
-    f.params.toList.getLast? = some ptr ∧
-    unpackPrefix? ptr n.irLoc.stmtIdx 0 blk.stmts.toList = some regs ∧
-    f.isEntry = false ∧ f.params.size = 5 ∧ n.irLoc.stmtIdx > 0 ∧
-    n.irLoc = ⟨some hb.helperLabel, 0, n.irLoc.stmtIdx⟩ ∧ n.srcCode = decl.body ∧
-    (f.params.toList ++ regs).Nodup
+    zeroPrefix? f blk.stmts.toList = some zeros ∧
+    (if n.irLoc.stmtIdx - zeros.length = 0 then some [] else do
+      let ptr ← f.params.toList.getLast?
+      unpackPrefix? ptr (n.irLoc.stmtIdx - zeros.length) 0 (blk.stmts.toList.drop zeros.length)) = some regs ∧
+    f.isEntry = false ∧ (n.irLoc.stmtIdx - zeros.length = 0 ∨ f.params.size = 5) ∧
+    n.irLoc = ⟨some hb.helperLabel, 0, zeros.length + (n.irLoc.stmtIdx - zeros.length)⟩ ∧
+    n.srcCode = decl.body ∧ (f.params.toList ++ regs).Nodup
 
 theorem checkPackedHelper_sound (ctx : LowerCtx) (hb : HelperBinding)
     (h : checkPackedHelper ctx hb = true) : PackedHelperValid ctx hb := by
@@ -785,11 +980,11 @@ theorem checkPackedHelper_sound (ctx : LowerCtx) (hb : HelperBinding)
   rename_i n hn
   split at h
   all_goals try contradiction
-  rename_i ptr hptr
+  rename_i zeros hz
   split at h
   all_goals try contradiction
   rename_i regs hregs
-  exact ⟨decl, f, blk, n, ptr, regs, hdecl, hf, hblk, hn, hptr, hregs, of_decide_eq_true h⟩
+  exact ⟨decl, f, blk, n, zeros, regs, hdecl, hf, hblk, hn, hz, hregs, of_decide_eq_true h⟩
 
 /-- A syntactically reconstructed argument list and the callee's unpack destinations. -/
 structure PackedArgs where
@@ -811,14 +1006,15 @@ def packedArgs? (ctx : LowerCtx) (n : LowerNode) : Option PackedArgs := do
   let cb ← findBlock? hf.blocks.toList 0
   let c ← ctx.cert.nodes[jc]?
   let ptr ← hf.params.toList.getLast?
-  let regs ← unpackPrefix? ptr pack.stores.length 0 cb.stmts.toList
+  let zeros ← zeroPrefix? hf cb.stmts.toList
+  let regs ← unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length)
   let full := call.args.toList.take 4 ++ pack.stores.map Prod.snd
   let _reps ← argumentReps n.varMap args full
   let slots := totalPassSlots full.length m.isSome
   if n.rule ≠ .argPack ∨ slots ≤ 5 ∨ call.args.size ≠ 5 ∨
       call.args.toList.getLast? ≠ some pack.ptr ∨ hf.params.size ≠ 5 ∨
       hf.isEntry ≠ false ∨ decl.params.length ≠ args.length ∨
-      c.srcCode ≠ decl.body ∨ c.irLoc ≠ ⟨some call.label, 0, pack.stores.length⟩ ∨
+      c.srcCode ≠ decl.body ∨ c.irLoc ≠ ⟨some call.label, 0, zeros.length + pack.stores.length⟩ ∨
       ¬ (hf.params.toList ++ regs).Nodup then none else do
     if !(ctx.cert.helpers.toList.any (fun hb =>
         decide (hb.declName = fn ∧ hb.helperLabel = call.label ∧ hb.entryNode = jc))) ∨
@@ -828,7 +1024,7 @@ def packedArgs? (ctx : LowerCtx) (n : LowerNode) : Option PackedArgs := do
 /-- Generalized helper links preserve all the original non-helper graph checks. -/
 def checkNodeLinksABI (ctx : LowerCtx) : Bool :=
   checkNodeLinks { ctx with cert := { ctx.cert with helpers := #[] } } &&
-    ctx.cert.helpers.toList.all (fun b => checkHelper ctx b || checkPackedHelper ctx b)
+    ctx.cert.helpers.toList.all (checkPackedHelper ctx)
 
 /-- ABI link checking retains ordinary entry, successor, join, location, and rodata checks. -/
 theorem checkNodeLinksABI_graph (ctx : LowerCtx) (h : checkNodeLinksABI ctx = true) :
@@ -840,9 +1036,7 @@ theorem checkNodeLinksABI_helpers (ctx : LowerCtx) (h : checkNodeLinksABI ctx = 
     (b : HelperBinding) (hb : b ∈ ctx.cert.helpers.toList) :
     checkHelper ctx b = true ∨ PackedHelperValid ctx b := by
   have hh := (List.all_eq_true.mp (Bool.and_eq_true_iff.mp h).2) b hb
-  rcases Bool.or_eq_true_iff.mp hh with hs | hp
-  · exact Or.inl hs
-  · exact Or.inr (checkPackedHelper_sound ctx b hp)
+  exact Or.inr (checkPackedHelper_sound ctx b hh)
 
 /-- Composition keeps the structural checker premise at the ABI-facing boundary. -/
 theorem simulation_compose_abi (ctx : LowerCtx) (hLinks : checkNodeLinksABI ctx = true)
@@ -1037,7 +1231,8 @@ def checkedCall? (ctx : LowerCtx) (n : LowerNode) : Option PackedArgs := do
   let jc :: jr :: _ := n.succs | none
   let decl ← findDecl ctx.source fn
   let f ← findHelper? ctx.target.helpers.toList call.label
-  let _cb ← findBlock? f.blocks.toList 0
+  let cb ← findBlock? f.blocks.toList 0
+  let zeros ← zeroPrefix? f cb.stmts.toList
   let c ← ctx.cert.nodes[jc]?
   let s ← ctx.cert.nodes[jr]?
   let parsed ← callArgs? ctx n call pack mode f
@@ -1047,7 +1242,7 @@ def checkedCall? (ctx : LowerCtx) (n : LowerNode) : Option PackedArgs := do
   if parsed.call ≠ call ∨ parsed.mode ≠ mode ∨
       classification? ctx call.label ≠ some mode ∨ modeOf ctx c.irLoc.helperLabel? ≠ mode ∨
       f.isEntry ≠ false ∨ decl.params.length ≠ args.length ∨ call.args.size ≠ f.params.size ∨
-      c.srcCode ≠ decl.body ∨ c.irLoc ≠ ⟨some call.label, 0, pack.stores.length⟩ ∨
+      c.srcCode ≠ decl.body ∨ c.irLoc ≠ ⟨some call.label, 0, zeros.length + pack.stores.length⟩ ∨
       ¬ (c.callDepth? = none ∨ c.callDepth? = n.callDepth?.map (· + 1)) ∨ c.jpMap ≠ [] ∨
       ¬ f.params.toList.Nodup ∨ ¬ parsed.calleeRegs.Nodup ∨
       pack.ptr ∈ parsed.sourceRegs ∨
@@ -1057,7 +1252,7 @@ def checkedCall? (ctx : LowerCtx) (n : LowerNode) : Option PackedArgs := do
       !(ctx.cert.helpers.toList.any (fun hb =>
         decide (hb.declName = fn ∧ hb.helperLabel = call.label ∧ hb.entryNode = jc))) ∨
       !(bufferSafe ctx n call mode) ∨
-      ¬ (reservedOffsets call mode).Pairwise separated then none else do
+      ¬ (bufferOffsets call mode).Pairwise separated then none else do
     if !(c.varMap.all (fun p => match p.2 with
       | .reg r => decide (sm.lookup? p.1 = some ((im.lookup? r).getD (.constScalar 0)) ∧
           (im.lookup? r).getD (.constScalar 0) ≠ .erased)
@@ -1191,14 +1386,15 @@ private theorem bind_regs_of_values (st base ce : IRState) {ps rs : List VReg} {
       rfl) h r
 
 private theorem packedArgs_shape {ctx : LowerCtx} {n : LowerNode} {parsed : PackedArgs}
-    {call : CallSyntax} {pack : Pack} {f : Func} {cb : Block}
+    {call : CallSyntax} {pack : Pack} {f : Func} {cb : Block} {zeros : List Int16}
+    (hz : zeroPrefix? f cb.stmts.toList = some zeros)
     (h : packedArgs? ctx n = some parsed) (hc : callSyntax? ctx n = some call)
     (hp : call.pack = some pack)
     (hf : findHelper? ctx.target.helpers.toList call.label = some f)
     (hb : findBlock? f.blocks.toList 0 = some cb) :
     ∃ ptr regs, f.params.toList.getLast? = some ptr ∧
       call.args.toList.getLast? = some pack.ptr ∧
-      unpackPrefix? ptr pack.stores.length 0 cb.stmts.toList = some regs ∧
+      unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length) = some regs ∧
       (f.params.toList ++ regs).Nodup ∧
       parsed.sourceRegs = call.args.toList.dropLast ++ pack.stores.map Prod.snd ∧
       parsed.calleeRegs = f.params.toList.dropLast ++ regs := by
@@ -1224,7 +1420,7 @@ private theorem packedArgs_shape {ctx : LowerCtx} {n : LowerNode} {parsed : Pack
     split at h
     all_goals try contradiction
     rename_i ptr hptr
-    try dsimp only [Bind.bind, Option.bind] at h
+    simp only [hz] at h
     split at h
     all_goals try contradiction
     rename_i regs hregs
@@ -1253,20 +1449,21 @@ private theorem packedArgs_shape {ctx : LowerCtx} {n : LowerNode} {parsed : Pack
           simp [hfsize]
 
 private theorem callArgs_shape {ctx : LowerCtx} {n : LowerNode} {parsed : PackedArgs}
-    {call : CallSyntax} {pack : Pack} {mode : Mode} {f : Func} {cb : Block}
+    {call : CallSyntax} {pack : Pack} {mode : Mode} {f : Func} {cb : Block} {zeros : List Int16}
+    (hz : zeroPrefix? f cb.stmts.toList = some zeros)
     (h : callArgs? ctx n call pack mode f = some parsed)
     (hc : callSyntax? ctx n = some call) (hp : call.pack = some pack)
     (hf : findHelper? ctx.target.helpers.toList call.label = some f)
     (hb : findBlock? f.blocks.toList 0 = some cb) (hn : f.params.toList.Nodup) :
     ∃ ptr regs, f.params.toList.getLast? = some ptr ∧
       call.args.toList.getLast? = some pack.ptr ∧
-      unpackPrefix? ptr pack.stores.length 0 cb.stmts.toList = some regs ∧
+      unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length) = some regs ∧
       (f.params.toList ++ regs).Nodup ∧
       parsed.sourceRegs = call.args.toList.dropLast ++ pack.stores.map Prod.snd ∧
       parsed.calleeRegs = f.params.toList.dropLast ++ regs := by
   unfold callArgs? at h
   split at h
-  · exact packedArgs_shape h hc hp hf hb
+  · exact packedArgs_shape hz h hc hp hf hb
   · split at h
     next hgood =>
       cases h
@@ -1392,7 +1589,7 @@ private theorem bufferSafe_sound {ctx : LowerCtx} {n : LowerNode} {call : CallSy
     pack.base.toInt % 8 = 0 ∧
     (∀ i (hi : i < pack.stores.length),
       (pack.stores[i]'hi).1.toInt = pack.base.toInt + Int.ofNat (8 * i)) ∧
-    (∀ off ∈ reservedOffsets call m, slotInFrame f off) ∧
+    (∀ off ∈ bufferOffsets call m, slotInFrame f off) ∧
     (∀ sg, m = some sg →
       exactOffset (pack.base.toInt + resultOffset sg false) = true ∧
       exactOffset (pack.base.toInt + resultOffset sg true) = true) := by
@@ -1431,7 +1628,7 @@ private theorem checkFallibleResumes_wait {ctx : LowerCtx} {n s : LowerNode}
     (hv : ∀ p ∈ n.varMap, ∃ v, env.vars p.1 = some v ∧ p.2.Matches caller.st v)
     (hj : JpEnvRel ctx n.jpMap env.jps caller.st)
     (hbuffer : bufferSafe ctx n call (some sg) = true)
-    (hsep : (reservedOffsets call (some sg)).Pairwise separated)
+    (hsep : (bufferOffsets call (some sg)).Pairwise separated)
     (hprivate : ∀ off ∈ reservedOffsets call (some sg), PrivateWord x caller.st.stackPtr off)
     (hok : exactOffset (resultOffset sg false) = true)
     (herr : exactOffset (resultOffset sg true) = true) :
@@ -1467,11 +1664,11 @@ private theorem checkFallibleResumes_wait {ctx : LowerCtx} {n s : LowerNode}
           of_decide_eq_true (hbuf.2.2.2 sg rfl).1
         have herreq : errOff.toInt = pack.base.toInt + resultOffset sg true :=
           of_decide_eq_true (hbuf.2.2.2 sg rfl).2
-        have hokmem : okOff ∈ reservedOffsets call (some sg) := by simp [reservedOffsets, hpack, okOff]
-        have herrmem : errOff ∈ reservedOffsets call (some sg) := by simp [reservedOffsets, hpack, errOff]
+        have hokmem : okOff ∈ bufferOffsets call (some sg) := by simp [bufferOffsets, hpack, okOff]
+        have herrmem : errOff ∈ bufferOffsets call (some sg) := by simp [bufferOffsets, hpack, errOff]
         have hsepair : separated okOff errOff := by
           have hh := (List.pairwise_append.mp (by
-            simpa only [reservedOffsets, hpack] using hsep)).2.1
+            simpa only [bufferOffsets, hpack] using hsep)).2.1
           exact (List.pairwise_cons.mp hh).1 errOff List.mem_cons_self
         have hparent : (IRLoc.mk n.irLoc.helperLabel? caller.bid 0).func? ctx.target = some caller.func := by
           simpa only [IRLoc.func?] using hfunc
@@ -1502,7 +1699,8 @@ private theorem checkFallibleResumes_wait {ctx : LowerCtx} {n s : LowerNode}
             by simpa only [htag] using hstmts, htag, hlast, hptr, hclass, hsp, hro,
             hparent, hs, he, hblock, hrest, hbranch, hokblk, herrblk, hokparams, herrparams,
             hokeq, herreq, hok, herr, hbuf.2.2.1 _ hokmem, hbuf.2.2.1 _ herrmem, hsepair,
-            hprivate _ hokmem, hprivate _ herrmem, hgood, herrload, herridx,
+            hprivate _ (List.mem_append_left _ hokmem), hprivate _ (List.mem_append_left _ herrmem),
+            hgood, herrload, herridx,
             resumeArmSafe_wait herrsafe hfunc hd hv hj⟩
         split at h
         next hunit =>
@@ -1559,6 +1757,10 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
   try dsimp only [Bind.bind, Option.bind] at h
   split at h
   all_goals try contradiction
+  rename_i zeros hzeros
+  try dsimp only [Bind.bind, Option.bind] at h
+  split at h
+  all_goals try contradiction
   rename_i c hc
   try dsimp only [Bind.bind, Option.bind] at h
   split at h
@@ -1598,7 +1800,7 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
       next hresume =>
         cases h
         obtain ⟨ptr, regs, hlast, halast, hunpack, hnodup, hsource, hcallee⟩ :=
-          callArgs_shape hplan hcall hpack hf hcb hparams
+          callArgs_shape hzeros hplan hcall hpack hf hcb hparams
         intro ks x ms ic cs hrel hscratch
         obtain ⟨code, env, k, mc, hms, he, hk, hd, hfunc, hb,
           ⟨blk, hblock, hstmts⟩, hm, hh, hsp, hro, hvarsrel, hjps⟩ := hrel
@@ -1613,12 +1815,13 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
         have hstorepriv : ∀ w ∈ pack.stores, PrivateWord x ic.st.stackPtr w.1 := by
           intro w hw
           apply hprivate
-          simp only [reservedOffsets, hpack]
+          apply List.mem_append_left
+          simp only [bufferOffsets, hpack]
           apply List.mem_append_left
           exact List.mem_map.mpr ⟨w, hw, rfl⟩
         have hstoresep : pack.stores.Pairwise (fun a b => separated a.1 b.1) := by
           have hh : (pack.stores.map Prod.fst).Pairwise separated :=
-            (List.pairwise_append.mp (by simpa only [reservedOffsets, hpack] using hsep)).1
+            (List.pairwise_append.mp (by simpa only [bufferOffsets, hpack] using hsep)).1
           simpa only [List.pairwise_map] using hh
         have hstoreptr : ∀ w ∈ pack.stores, w.2 ≠ pack.ptr := by
           intro w hw heq
@@ -1632,10 +1835,13 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
               (pack.stores.map (fun w => (w.1, ic.st.vregs w.2)))) }
         let ci := calleeInit caller f cb call.args
         let ce : IRCursor := { ci with
-          stmts := cb.stmts.toList.drop pack.stores.length
-          st := bindParallelVals ci.st (regs.zip (pack.stores.map (fun w => ic.st.vregs w.2))) }
+          stmts := cb.stmts.toList.drop (zeros.length + pack.stores.length)
+          st := bindParallelVals (zeroState ci.st zeros) (regs.zip (pack.stores.map (fun w => ic.st.vregs w.2))) }
         have hrun : StackSegs ctx.target (ic :: cs) (ce :: caller :: cs) :=
-          packedCall_run ctx ic call pack rest f cb ptr regs cs hprefix hstoreptr hf hcb
+          packedCall_run ctx ic call pack rest f cb zeros ptr regs cs hzeros
+            (fun w hw => (hbuf.2.2.1 w.1 (by
+              simp only [bufferOffsets, hpack]
+              exact List.mem_append_left _ (List.mem_map.mpr ⟨w, hw, rfl⟩))).2.2.2) hprefix hstoreptr hf hcb
             hlast halast hsize hunpack hstoresep hbuf.2.1
         have hmem : MemAgreeOutside x.privateRegion mc.mem caller.st.mem := by
           exact packMemory_private hm _ (by
@@ -1667,7 +1873,10 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
         have hbound := bind_regs_of_values ic.st
           { vregs := fun _ => 0, mem := caller.st.mem, stackPtr := caller.st.stackPtr + 4096,
             rodataBase := caller.st.rodataBase, rodataBytes := caller.st.rodataBytes }
-          ce.st him (by simpa only [hsource, hcallee] using hvalues)
+          ce.st him (by
+            rw [hcallee, hsource]
+            intro r hr
+            exact (bindParallelVals_congr_at (zeroState ci.st zeros) ci.st _ r rfl).trans (hvalues r hr))
         have hev := arguments_sound hvarsrel hrs
         have hbind := bind_source ic.st hsm
         change bindAll MonoEnv.empty decl.params (rs.map (value ic.st)) =
@@ -1748,7 +1957,7 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
                 p ≠ sg.out := by
               intro p u hp heq
               exact hnreg (heq ▸ (List.of_mem_zip hp).1)
-            change (bindParallelVals ci.st _).vregs sg.out = _
+            change (bindParallelVals (zeroState ci.st zeros) _).vregs sg.out = _
             rw [bindParallelVals_vregs_not_mem _ _ _ hkeep]
             exact calleeInit_last caller f cb call.args sg.out pack.ptr hlast halast hsize
         rw [hcode]
@@ -1776,10 +1985,15 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
             · simpa [hloc, IRLoc.func?, ce, ci, calleeInit] using hf
             · simp [hloc, ce, ci, calleeInit]
             · simp [hloc, ce]
-            · simpa [ce, ci, calleeInit, initFuncIRState] using hmem
-            · simpa [ce, ci, List.length_cons] using
+            · have hzpriv := scratch_zero_words hf hcb hzeros (callSyntax_zeros hcall) hprivate
+              have hciMem : MemAgreeOutside x.privateRegion mc.mem ci.st.mem := by
+                simpa [ci, calleeInit, initFuncIRState] using hmem
+              have hzmem := zeroPrefix_preserves_outside_private hciMem zeros (by
+                simpa [ci, calleeInit, initFuncIRState, caller, IRState.setVReg, IRState.setMem] using hzpriv)
+              simpa [ce] using hzmem
+            · simpa [ce, zeroState, ci, List.length_cons] using
                 calleeInit_depth caller f cb call.args x ks.length hcallerSp
-            · simpa [ce, ci, calleeInit, initFuncIRState] using hcallerRo
+            · simpa [ce, zeroState, ci, calleeInit, initFuncIRState] using hcallerRo
             · simp only [Bool.not_eq_true, Bool.not_eq_false'] at hvars
               intro p hp
               have hvp := List.all_eq_true.mp hvars p hp
@@ -2573,7 +2787,7 @@ private theorem six_scratch (x : Input) (env : MonoEnv) (k : MonoKont) (mc : Mon
     (by intro d hd
         have hd' : d = 0 := Option.some.inj hd.symm
         simpa [hd'] using hk)
-    ⟨some 7, "six", #[0, 1, 2, 3, 6], some ⟨6, -16, [(-16, 4), (-8, 5)]⟩⟩
+    ⟨some 7, "six", #[0, 1, 2, 3, 6], some ⟨6, -16, [(-16, 4), (-8, 5)]⟩, []⟩
     none (by rfl) (by rfl) (by decide)
   constructor
   · simpa [hk] using hp (-16) (by decide)

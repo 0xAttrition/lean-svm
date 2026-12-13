@@ -217,9 +217,10 @@ private def replay (source : MonoProgram) (p : Program) :
                 let hf ← requireSome "missing replay ABI helper"
                   (ProgramRefinement.findHelper? p.helpers.toList call.label)
                 let cb ← blockAt p ⟨some call.label, 0, 0⟩
+                let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
                 let ptr ← requireSome "missing replay pack parameter" hf.params.toList.getLast?
                 let unpacked ← requireSome "invalid replay unpack prefix"
-                  (LowerHelperABI.unpackPrefix? ptr pack.stores.length 0 cb.stmts.toList)
+                  (LowerHelperABI.unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length))
                 let packed := !pack.stores.isEmpty
                 let fallible := fallibleCall p loc blk call pack hf ptr
                 let payloadOff := pack.base.toInt + Int.ofNat (8 * pack.stores.length)
@@ -259,11 +260,11 @@ private def replay (source : MonoProgram) (p : Program) :
                   let ri ← node body (advance loc (pack.stores.length + 2))
                     ((dst, .reg rd) :: saved) .control kont jpMap depth
                   resumes := [ri]
-                let callee ← node decl.body ⟨some call.label, 0, pack.stores.length⟩ cm .control
+                let callee ← node decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm .control
                   (.direct none) [] (depth.map (· + 1))
                 link id (callee :: resumes)
                 modify fun st => { st with helpers := st.helpers.push ⟨fn, call.label, callee⟩ }
-                let _ ← replay source p fuel decl.body ⟨some call.label, 0, pack.stores.length⟩ cm []
+                let _ ← replay source p fuel decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm []
                   (.direct none) (depth.map (· + 1)) (some callee)
                 for ri in resumes do
                   let rn ← requireSome "missing replay ABI resume" (← get).nodes[ri]?
@@ -271,6 +272,8 @@ private def replay (source : MonoProgram) (p : Program) :
                 return id
             if let some (.call rd lbl regs) := blk.stmts[loc.stmtIdx]? then
               let hf ← requireSome "missing replay helper" (ProgramRefinement.findHelper? p.helpers.toList lbl)
+              let cb ← blockAt p ⟨some lbl, 0, 0⟩
+              let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
               let rs ← requireSome "replay helper arguments"
                 (LowerHelpers.Support.argumentReps vars args regs.toList)
               let sm ← requireSome "replay helper parameters" (LowerHelpers.Support.bindReps [] decl.params rs)
@@ -279,7 +282,7 @@ private def replay (source : MonoProgram) (p : Program) :
               let cm := sm.filter (fun q => q.2 == .erased) ++
                 (live.zip hf.params.toList).map (fun (q, r) => (q.1, VarRep.reg r))
               let id ← node code loc vars .helperCall kont jpMap depth reuse
-              let callee ← replay source p fuel decl.body ⟨some lbl, 0, 0⟩ cm []
+              let callee ← replay source p fuel decl.body ⟨some lbl, 0, zeros.length⟩ cm []
                 (.direct none) (depth.map (· + 1)) none
               modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
               let rd ← requireSome "replay scalar helper destination" rd

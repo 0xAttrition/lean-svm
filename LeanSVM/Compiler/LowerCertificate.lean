@@ -702,6 +702,62 @@ theorem StateRel.halt_nil {ctx : LowerCtx} {n : LowerNode} {ks : List CallFrameR
 
 /-! ## 6. Link checker -/
 
+/-- Only full, aligned words inside the allocated hardware frame can be initialized. -/
+def zeroSlot (f : Func) (off : Int16) : Prop :=
+  off.toInt % 8 = 0 ∧ -(Int.ofNat f.stackAllocBytes) ≤ off.toInt ∧
+    -4096 ≤ off.toInt ∧ off.toInt + 8 ≤ 0
+
+instance (f : Func) (off : Int16) : Decidable (zeroSlot f off) := by
+  unfold zeroSlot
+  infer_instance
+
+/-- Parse the maximal initial zero-store prefix. Malformed immediate stores fail closed. -/
+def zeroPrefix? (f : Func) : List Stmt → Option (List Int16)
+  | .storeStackImm width off value :: rest => do
+    if width ≠ .b8 ∨ value ≠ 0 ∨ ¬ zeroSlot f off then none else do
+      let tail ← zeroPrefix? f rest
+      pure (off :: tail)
+  | _ => some []
+
+/-- The exact instruction sequence certified by the prefix parser. -/
+def zeroPrefix (offsets : List Int16) : List Stmt :=
+  offsets.map (fun off => .storeStackImm .b8 off 0)
+
+/-- Parsing certifies both the instruction sequence and every signed frame bound. -/
+theorem zeroPrefix_shape {f : Func} {stmts : List Stmt} {offsets : List Int16}
+    (h : zeroPrefix? f stmts = some offsets) :
+    stmts = zeroPrefix offsets ++ stmts.drop offsets.length ∧ ∀ off ∈ offsets, zeroSlot f off := by
+  induction stmts generalizing offsets with
+  | nil =>
+    cases h
+    exact ⟨rfl, by simp⟩
+  | cons stmt rest ih =>
+    cases stmt
+    all_goals try
+      solve
+      | simp only [zeroPrefix?, Option.some.injEq] at h
+        subst offsets
+        exact ⟨rfl, by simp⟩
+    case storeStackImm width off value =>
+      simp only [zeroPrefix?] at h
+      split at h
+      next => contradiction
+      next hg =>
+        simp only [not_or, ne_eq, Decidable.not_not] at hg
+        obtain ⟨rfl, rfl, hslot⟩ := hg
+        cases ht : zeroPrefix? f rest with
+        | none => simp [ht] at h
+        | some tail =>
+          simp only [ht, Bind.bind, Option.bind, Pure.pure, Option.some.injEq] at h
+          subst offsets
+          obtain ⟨hs, hp⟩ := ih ht
+          constructor
+          · simpa [zeroPrefix] using congrArg (List.cons (.storeStackImm .b8 off 0)) hs
+          · intro a ha
+            rcases List.mem_cons.mp ha with rfl | ha
+            · exact hslot
+            · exact hp a ha
+
 /-- Executable check of one helper binding: the declaration exists, the label resolves through
     `findHelper?`, and the entry node sits at block `0`, statement `0` of that helper. -/
 def checkHelper (ctx : LowerCtx) (b : HelperBinding) : Bool :=
