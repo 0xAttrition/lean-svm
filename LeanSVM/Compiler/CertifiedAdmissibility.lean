@@ -26,6 +26,35 @@ open ProgramRefinement ProgramMachine ProgramEndToEnd ProgramBlockRefinement
 open ProgramCallRefinement LowerProofs CompileProofs Proofs CertifiedEmission
 open LowerScratchObs CertifiedElf
 
+/-- Runtime output observations with only the internal allocation cursor normalized. -/
+def CursorOutputRep (x : Input) (machine : Output) (code : UInt64) (post : SvmState) : Prop :=
+  CursorObsEq x ⟨code, post.mem, post.toMeta⟩ machine
+
+/-- Checked cursor-aware lowering reaches the machine with the actual runtime return code,
+all non-cursor host effects, and every byte outside the declared private region preserved. -/
+theorem validated_stackAlloc_runtime_observations
+    {t : LowerEvidence} {f : Entrypoint} {raw opt : Program} {oc : OptimizeProofs.OptProgramCert}
+    {ec : FuncCert} {hs : List FuncCert} {x : Input} {s post : SvmState} {code : UInt64}
+    {spillPriv : Input → Ptr → Prop}
+    (hsource : SourceCorrespondence f t.monoProg t.rodata)
+    (hlower : CertifiedEndToEnd.LowerEvidence.CursorRefinementConditions t raw x)
+    (hopt : OptimizeProofs.validateOptProgram raw opt oc = true)
+    (hmac : validateMachineProgram opt ec hs = true)
+    (hadm : MachineAdmissible opt ec hs { x with privateRegion := spillPriv x })
+    (hspill : ∀ a, spillPriv x a → x.privateRegion a)
+    (hi : InputRep x s) (hr : SolanaM.runEntry (f x.ptr) s = (code, post)) :
+    ∃ machine, MachineHalts (certifiedInsns opt ec hs) opt.rodata x machine ∧
+      CursorOutputRep x machine code post := by
+  obtain ⟨source, hs, hrep⟩ := hsource x s hi code post hr
+  obtain ⟨machine, hm, ho⟩ := CertifiedEndToEnd.validated_stackAlloc_refines_machine
+    hlower hopt hmac hadm hs
+  have hsourceObs : ObsEq x ⟨code, post.mem, post.toMeta⟩ source :=
+    ⟨hrep.1.symm, hrep.2.1.symm, MemAgreeOutside.symm hrep.2.2⟩
+  refine ⟨machine, hm, hsourceObs.cursor.trans ?_⟩
+  refine ⟨ho.1, ho.2.1, ?_⟩
+  intro a ha
+  exact ho.2.2 a (fun h => h.elim (fun hf => hf) (fun hp => ha (hspill a hp)))
+
 /-- A deterministic pair-return model can be reused across source wrappers and dispatchers.
 The Mono premise is about actual execution, with exact memory and host observations.
 In particular its return code is already normalized by `runEntry`.
@@ -853,3 +882,5 @@ end LeanSVM.Compiler.CertifiedAdmissibility
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifiedAdmissibility."
 
+
+#print axioms LeanSVM.Compiler.CertifiedAdmissibility.validated_stackAlloc_runtime_observations

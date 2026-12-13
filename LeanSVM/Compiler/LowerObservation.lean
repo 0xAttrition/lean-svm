@@ -141,6 +141,43 @@ theorem ObsEq.weaken_private {x : Input} {P2 : UInt64 → Prop} {a b : Output}
     ObsEq { x with privateRegion := P2 } a b :=
   ⟨h.1, h.2.1, MemAgreeOutside.mono h.2.2 hSub⟩
 
+/-- Exact host comparison remains the default for all existing compiler interfaces. -/
+inductive ObservationPolicy where
+  | exactHost
+  | allocationCursor
+  deriving DecidableEq
+
+/-- Observe every host field except the internal allocation cursor. -/
+def observeHost (h : SvmMeta) : SvmMeta := { h with stackSp := 0 }
+
+/-- Terminal user observation. This is not a license to normalize intermediate syscall states. -/
+def observe (o : Output) : Output := { o with finalHost := observeHost o.finalHost }
+
+/-- Cursor-aware terminal equality retains return codes, visible bytes and all other host fields. -/
+def CursorObsEq (x : Input) (a b : Output) : Prop := ObsEq x (observe a) (observe b)
+
+theorem ObsEq.cursor {x : Input} {a b : Output} (h : ObsEq x a b) : CursorObsEq x a b :=
+  ⟨h.1, congrArg observeHost h.2.1, h.2.2⟩
+
+theorem CursorObsEq.refl (x : Input) (a : Output) : CursorObsEq x a a := ObsEq.refl _ _
+
+theorem CursorObsEq.symm {x : Input} {a b : Output} (h : CursorObsEq x a b) :
+    CursorObsEq x b a := ObsEq.symm h
+
+theorem CursorObsEq.trans {x : Input} {a b c : Output}
+    (h : CursorObsEq x a b) (h' : CursorObsEq x b c) : CursorObsEq x a c := ObsEq.trans h h'
+
+/-- Exact cursor equality recovers the legacy policy, so no exact theorem needs weakening. -/
+theorem CursorObsEq.exact {x : Input} {a b : Output} (h : CursorObsEq x a b)
+    (hsp : a.finalHost.stackSp = b.finalHost.stackSp) : ObsEq x a b := by
+  refine ⟨h.1, ?_, h.2.2⟩
+  have hh := congrArg (fun host => { host with stackSp := a.finalHost.stackSp }) h.2.1
+  change { a.finalHost with stackSp := a.finalHost.stackSp } =
+    { b.finalHost with stackSp := a.finalHost.stackSp } at hh
+  calc
+    a.finalHost = { b.finalHost with stackSp := a.finalHost.stackSp } := hh
+    _ = b.finalHost := by rw [hsp]
+
 /-! ## 3. Concrete Non-Vacuity Witnesses -/
 
 /-- Concrete observation input at `ptr = 0x100000000` with an 8-byte private stack spill
@@ -270,3 +307,5 @@ theorem witness_observable_write_distinguished :
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerObservation."
 
 end LeanSVM.Compiler.LowerObservation
+
+#print axioms LeanSVM.Compiler.LowerObservation.CursorObsEq.exact

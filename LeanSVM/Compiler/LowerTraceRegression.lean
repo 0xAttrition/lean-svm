@@ -1033,6 +1033,83 @@ theorem allocation_wrong_size_replay_rejected :
 
 end Step96
 
+namespace Step96b
+
+open LowerStackAlloc
+
+/-- The complete 40-byte clock fixture uses the production unary entry ABI. -/
+def clockTarget : Program :=
+  { witnessProgram with entry := { witnessFunc with params := #[0] } }
+
+open Lean Elab Term in
+elab "clock_cursor_evidence" : term => do
+  match LowerTrace.emitRaw witnessMonoProgram.entry clockTarget witnessMonoProgram witnessRodata with
+  | .error msg => throwError "clock cursor replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def clockEvidence : LowerEvidence := clock_cursor_evidence
+
+theorem clock_emitRaw :
+    LowerTrace.emitRaw witnessMonoProgram.entry clockTarget witnessMonoProgram witnessRodata =
+      .ok clockEvidence := by
+  kernel_refl_before
+
+/-- Select cursor observations explicitly. The legacy exact-host checker keeps its default. -/
+theorem clock_whole_program_accepted :
+    LowerABIEndToEnd.validateLowerProgramABI witnessMonoProgram witnessRodata clockTarget
+      clockEvidence.lowerCert .allocationCursor = true := by
+  kernel_refl_before
+
+theorem clock_allocation_cursor_core_accepted :
+    LowerABIEndToEnd.checkABICore clockAllocCtx clockAllocNode .allocationCursor = true := by
+  decide
+
+/-- Mutating the allocation instruction invalidates the complete checked certificate. -/
+theorem clock_wrong_offset_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI witnessMonoProgram witnessRodata
+      { clockTarget with entry := { clockTarget.entry with blocks := #[{
+        id := 0
+        stmts := #[.stackAddr 1 (-48), .syscall (some 2) "sol_get_clock_sysvar" #[1],
+          .load .b8 3 1 0, .load .b8 4 1 32]
+        term := .ret 4 }] } } clockEvidence.lowerCert .allocationCursor = false := by
+  kernel_refl_before
+
+theorem clock_wrong_timestamp_offset_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI witnessMonoProgram witnessRodata
+      { clockTarget with entry := { clockTarget.entry with blocks := #[{
+        id := 0
+        stmts := #[.stackAddr 1 (-40), .syscall (some 2) "sol_get_clock_sysvar" #[1],
+          .load .b8 3 1 0, .load .b8 4 1 24]
+        term := .ret 4 }] } } clockEvidence.lowerCert .allocationCursor = false := by
+  kernel_refl_before
+
+/-- Keep the real clock suffix when mutating its allocation prefix. -/
+def clockMutate (allocStmts : Array Stmt) : Program :=
+  { clockTarget with entry := { clockTarget.entry with blocks := #[{
+    id := 0
+    stmts := allocStmts ++ #[.syscall (some 2) "sol_get_clock_sysvar" #[1],
+      .load .b8 3 1 0, .load .b8 4 1 32]
+    term := .ret 4 }] } }
+
+theorem clock_cursor_negative_mutations :
+    LowerABIEndToEnd.validateLowerProgramABI witnessMonoProgram witnessRodata
+      (clockMutate #[.stackAddr 1 (-40), .storeStackImm .b8 (-8) 0])
+      clockEvidence.lowerCert .allocationCursor = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI witnessMonoProgram witnessRodata
+      (clockMutate #[.stackAddr 1 (-40), .stackAddr 1 (-40)])
+      clockEvidence.lowerCert .allocationCursor = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI witnessMonoProgram witnessRodata
+      (clockMutate #[.stackAddr 0 (-40)]) clockEvidence.lowerCert .allocationCursor = false ∧
+    LowerABIEndToEnd.checkABICore clockAllocCtx
+      { clockAllocNode with srcCode := match witnessMonoBody with
+        | .letBind dst _ body =>
+          .letBind dst (.app `LeanSVM.rawStackAlloc [.lit (.uint64 32), .erased]) body
+        | code => code } .allocationCursor = false := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  all_goals kernel_refl_before
+
+end Step96b
+
 open LowerSemantics LowerObservation CompileProofs
 
 /-- Real log64 calls preserve the explicit cursor relation. The framing theorem is
@@ -1070,3 +1147,6 @@ end LeanSVM.Compiler.LowerTraceRegression
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step96.allocation_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceRegression.log64_preserves_allocation_cursor
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step96b.clock_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step96b.clock_whole_program_accepted

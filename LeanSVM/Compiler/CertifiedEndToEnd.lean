@@ -94,6 +94,29 @@ theorem compileEntrypointCertified_refines
   · apply hrep.transport
     exact ⟨hobs.1, hobs.2.1, fun addr hv => hobs.2.2 addr (hsep addr hv)⟩
 
+/-- Cursor-aware evidence has a checked program and an operational allocation-frontier obligation. -/
+def LowerEvidence.CursorRefinementConditions (t : LowerEvidence) (raw : Program) (x : Input) : Prop :=
+  LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata raw t.lowerCert .allocationCursor = true ∧
+    LowerABIEndToEnd.Cursor.ReachableFrontierAt ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x
+
+/-- Compose checked allocation-aware lowering, optimization and machine certificates.
+The IR observes its allocation buffers, while machine spills alone are private to machine execution. -/
+theorem validated_stackAlloc_refines_machine
+    {t : LowerEvidence} {raw opt : Program} {oc : OptimizeProofs.OptProgramCert}
+    {ec : FuncCert} {hs : List FuncCert} {x : Input} {source : Output}
+    {spillPriv : Input → Ptr → Prop}
+    (hlower : LowerEvidence.CursorRefinementConditions t raw x)
+    (hopt : OptimizeProofs.validateOptProgram raw opt oc = true)
+    (hmac : validateMachineProgram opt ec hs = true)
+    (hadm : MachineAdmissible opt ec hs { x with privateRegion := spillPriv x })
+    (hsource : LowerSemantics.MonoHalts t.monoProg t.rodata x source) :
+    ∃ machine, MachineHalts (certifiedInsns opt ec hs) opt.rodata x machine ∧
+      LowerScratchObs.CursorObsEqOutside
+        (LowerScratchObs.CombinedPrivate LowerScratchObs.EmptyPrivate spillPriv) x source machine := by
+  have hl := LowerABIEndToEnd.validateLowerProgramABI_stackAlloc_sound_at
+    t.monoProg t.rodata raw t.lowerCert x hlower.1 hlower.2
+  exact LowerScratchObs.compose_validated_lower_and_machine_cursor_obs hl hopt hmac hadm hsource
+
 /-! Data reification runs the production compiler. Only checker acceptance enters proofs. -/
 private instance : Lean.ToExpr ByteArray where
   toTypeExpr := .const ``ByteArray []
@@ -539,3 +562,5 @@ theorem constant_success_image (ptr : Ptr) (s : SvmState) (hsp : 4096 ≤ s.stac
 end LeanSVM.Compiler.CertifiedEndToEnd
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertifiedEndToEnd."
+
+#print axioms LeanSVM.Compiler.CertifiedEndToEnd.validated_stackAlloc_refines_machine

@@ -1,5 +1,5 @@
 import LeanSVM.Compiler.LowerEffects
-import LeanSVM.Compiler.LowerScratchObs
+import LeanSVM.Compiler.LowerScratchCore
 
 /-!
 Syscall buffer framing for roadmap Steps 74, 75, 77 and 78.

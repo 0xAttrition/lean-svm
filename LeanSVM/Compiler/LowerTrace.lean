@@ -257,6 +257,10 @@ private def replay (source : MonoProgram) (p : Program) :
             return id
     match code with
     | .letBind dst rhs body =>
+      let foldedCtx ← context source p
+      let foldedNode : LowerNode := ⟨0, code, loc, vars, jpMap, depth, .mem, [], kont⟩
+      if LowerABIEndToEnd.Cursor.checkFoldedReturn foldedCtx foldedNode then
+        return ← node code loc vars .mem kont jpMap depth reuse
       if let .atom _ := rhs then
         let blk ← blockAt p loc
         if loc.stmtIdx == blk.stmts.size then

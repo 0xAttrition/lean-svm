@@ -68,6 +68,44 @@ theorem compose_validated_lower_and_machine_obs
       { x with privateRegion := spillPriv x } y hmac hadm hy
     exact ⟨z, hz, hobs⟩
 
+/-- Cursor-aware lowering composes with an optimizer preserving exact IR outputs and
+machine execution retaining exact host observations. Only the terminal source cursor is hidden. -/
+theorem compose_lower_and_machine_cursor_obs
+    {lowerPriv spillPriv : Input → Ptr → Prop}
+    {m : MonoProgram} {ro : MonoRodata} {raw opt : Program}
+    {insns : Array SBPF.Insn} {x : Input} {source : Output}
+    (hlower : LowerRefinesCursorAt lowerPriv m ro raw x)
+    (hopt : ∀ y, IRHalts raw x y → IRHalts opt x y)
+    (hmachine : ∀ y, IRHalts opt x y →
+      ∃ z, MachineHalts insns opt.rodata x z ∧ ObsEqOutside spillPriv x y z)
+    (hsource : MonoHalts m ro x source) :
+    ∃ machine, MachineHalts insns opt.rodata x machine ∧
+      CursorObsEqOutside (CombinedPrivate lowerPriv spillPriv) x source machine := by
+  obtain ⟨ir, hir, hl⟩ := hlower source hsource
+  obtain ⟨machine, hm, hs⟩ := hmachine ir (hopt ir hir)
+  exact ⟨machine, hm, hl.trans_union hs.cursor⟩
+
+/-- Checked machine admissibility still uses spill privacy alone. Allocation buffers remain
+readable by the IR and are hidden only at the terminal source observation boundary. -/
+theorem compose_validated_lower_and_machine_cursor_obs
+    {lowerPriv spillPriv : Input → Ptr → Prop}
+    {m : MonoProgram} {ro : MonoRodata} {raw opt : Program} {cert : OptProgramCert}
+    {ec : FuncCert} {hs : List FuncCert} {x : Input} {source : Output}
+    (hlower : LowerRefinesCursorAt lowerPriv m ro raw x)
+    (hopt : validateOptProgram raw opt cert = true)
+    (hmac : validateMachineProgram opt ec hs = true)
+    (hadm : MachineAdmissible opt ec hs { x with privateRegion := spillPriv x })
+    (hsource : MonoHalts m ro x source) :
+    ∃ machine, MachineHalts (certifiedInsns opt ec hs) opt.rodata x machine ∧
+      CursorObsEqOutside (CombinedPrivate lowerPriv spillPriv) x source machine := by
+  apply compose_lower_and_machine_cursor_obs hlower ?_ ?_ hsource
+  · intro y hy
+    exact (CertifiedIR.IRHalts.opt_of_raw hopt hy).1
+  · intro y hy
+    obtain ⟨z, hz, ho⟩ := validateMachineProgram_sound opt ec hs
+      { x with privateRegion := spillPriv x } y hmac hadm hy
+    exact ⟨z, hz, ho⟩
+
 /-! Concrete caller frame: one packed word, a 16-byte result pair, and backend spills.
 The interval definitions use natural addresses to make absence of wrapping explicit.
 -/
@@ -203,3 +241,5 @@ theorem caller_scratch_and_spill_stores (mem : Ptr → UInt8) (host : Host)
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerScratchObs."
 
 end LeanSVM.Compiler.LowerScratchObs
+
+#print axioms LeanSVM.Compiler.LowerScratchObs.compose_validated_lower_and_machine_cursor_obs

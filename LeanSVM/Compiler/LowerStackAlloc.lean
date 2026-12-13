@@ -2,6 +2,7 @@ import LeanSVM.Compiler.LowerMemory
 import LeanSVM.Compiler.LowerEffects
 import LeanSVM.Compiler.LowerScratchCore
 import LeanSVM.Verify.Memory
+import LeanSVM.Compiler.LowerSyscallFraming
 
 /-!
 Steps 70–72: local static allocation correspondence and clock-buffer framing.
@@ -337,7 +338,7 @@ def scratch (f : Func) (r10 : Ptr) (_ : Input) (a : Ptr) : Prop :=
 
 /-- Canonicalize only the internal allocation cursor, retaining every other host field. -/
 def observe (o : Output) : Output :=
-  { o with finalHost := { o.finalHost with stackSp := 0 } }
+  LowerObservation.observe o
 
 def UserObsEq (f : Func) (r10 : Ptr) (x : Input) (a b : Output) : Prop :=
   ObsEqOutside (scratch f r10) x (observe a) (observe b)
@@ -1097,6 +1098,193 @@ theorem clock_node_repeated_rejected :
 theorem clock_node_clobber_rejected :
     checkStackAllocNode (clockAllocMutate #[.stackAddr 0 (-40)]) clockAllocNode = false := by
   decide
+
+namespace Cursor
+open LeanSVM LeanSVM.Compiler LowerSource LowerSemantics LowerObservation LowerCertificate
+open CompileProofs LowerIRBridge
+
+def rebaseMach (sp : UInt64) (mc : MonoMach) : MonoMach :=
+  { mc with host := { mc.host with stackSp := sp } }
+
+def rebaseRhs (sp : UInt64) : RhsOut → RhsOut
+  | .val v mc => .val v (rebaseMach sp mc)
+  | .call b e => .call b e
+  | .trap => .trap
+
+theorem mem_rebase (ro : MonoRodata) (fn : Lean.Name) (vs : List MonoVal) (mc : MonoMach)
+    (sp : UInt64) (hne : fn ≠ `LeanSVM.rawStackAlloc) :
+    evalMemPrim ro fn vs (rebaseMach sp mc) = rebaseRhs sp (evalMemPrim ro fn vs mc) := by
+  unfold evalMemPrim
+  split
+  · split
+    all_goals rfl
+  · split
+    · split
+      all_goals rfl
+    · split
+      · split
+        · split
+          all_goals rfl
+        · rfl
+      · simp only [beq_false_of_ne hne, Bool.false_eq_true, ite_false, rebaseRhs]
+
+theorem prim_rebase (ro : MonoRodata) (fn : Lean.Name) (vs : List MonoVal) (mc : MonoMach)
+    (sp : UInt64) (hne : fn ≠ `LeanSVM.rawStackAlloc) :
+    evalPrim ro fn vs (rebaseMach sp mc) = rebaseRhs sp (evalPrim ro fn vs mc) := by
+  unfold evalPrim
+  split
+  all_goals first
+    | (split
+       all_goals first
+         | rfl
+         | exact mem_rebase ro fn _ mc sp hne
+         | (split
+            all_goals first
+              | rfl
+              | exact mem_rebase ro fn _ mc sp hne))
+    | exact mem_rebase ro fn _ mc sp hne
+
+def rebaseCall (sp : UInt64) (r : Option (UInt64 × (UInt64 → UInt8) × SvmMeta)) :=
+  r.map fun (v, mem, host) => (v, mem, { host with stackSp := sp })
+
+def SafeSyscall (sym : String) : Prop :=
+  sym = "sol_log_64_" ∨ sym = "sol_get_clock_sysvar"
+
+theorem clock_meta (p : UInt64) (s : SvmState) : (clockWrite p s).toMeta = s.toMeta := rfl
+
+theorem clock_call (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (mem : UInt64 → UInt8) (host : SvmMeta) :
+    solanaSyscallSem.call "sol_get_clock_sysvar" args mem host =
+      if args.1 == 0 then some (1, mem, host)
+      else if args.1.toNat ≥ ACC_MEM_LO.toNat || args.1.toNat % 8 != 0 then none
+      else some (0, (clockWrite args.1 (SvmState.ofMemMeta mem host)).mem, host) := by
+  unfold solanaSyscallSem sysGetClock
+  by_cases hz : (args.1 == 0) = true
+  · simp only [hz, ite_true]
+    rfl
+  · simp only [hz, Bool.false_eq_true, ite_false]
+    by_cases hg : (decide (args.1.toNat ≥ ACC_MEM_LO.toNat) || args.1.toNat % 8 != 0) = true
+    · simp only [hg, ite_true]
+    · simp only [hg, Bool.false_eq_true, ite_false]
+      change some (0, (clockWrite args.1 (SvmState.ofMemMeta mem host)).mem,
+        (clockWrite args.1 (SvmState.ofMemMeta mem host)).toMeta) = _
+      rw [clock_meta, SvmState.toMeta_ofMemMeta]
+
+theorem syscall_rebase (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (mem : UInt64 → UInt8) (host : SvmMeta) (sp : UInt64) (hs : SafeSyscall sym) :
+    solanaSyscallSem.call sym args mem { host with stackSp := sp } =
+      rebaseCall sp (solanaSyscallSem.call sym args mem host) := by
+  rcases hs with rfl | rfl
+  · rw [LowerSyscallFraming.log64_exact, LowerSyscallFraming.log64_exact]
+    rfl
+  · rw [clock_call, clock_call]
+    split
+    · rfl
+    · split
+      · rfl
+      · change some (0, (clockWrite args.1
+          { SvmState.ofMemMeta mem host with stackSp := sp }).mem, _) = _
+        rw [clock_memory_bump]
+        rfl
+
+def SafeRhs : MonoRhs → Prop
+  | .app fn _ => fn ≠ `LeanSVM.rawStackAlloc
+  | .externCall sym _ => SafeSyscall sym
+  | _ => True
+
+instance (rhs : MonoRhs) : Decidable (SafeRhs rhs) := by
+  cases rhs
+  all_goals simp only [SafeRhs, SafeSyscall]
+  all_goals infer_instance
+
+def SafeCode : MonoCode → Prop
+  | .letBind _ rhs _ => SafeRhs rhs
+  | _ => True
+
+instance (code : MonoCode) : Decidable (SafeCode code) := by
+  cases code
+  all_goals simp only [SafeCode]
+  all_goals infer_instance
+
+theorem rhs_rebase (m : MonoProgram) (ro : MonoRodata) (env : MonoEnv) (mc : MonoMach)
+    (sp : UInt64) (rhs : MonoRhs) (hs : SafeRhs rhs) :
+    evalRhs m ro env (rebaseMach sp mc) rhs = rebaseRhs sp (evalRhs m ro env mc rhs) := by
+  cases rhs with
+  | atom a =>
+    simp only [evalRhs]
+    split
+    all_goals rfl
+  | ctor tag args =>
+    simp only [evalRhs]
+    split
+    all_goals rfl
+  | proj idx src =>
+    simp only [evalRhs]
+    split
+    · split
+      all_goals rfl
+    · rfl
+  | app fn args =>
+    simp only [evalRhs]
+    split
+    · rfl
+    · split
+      · split
+        all_goals rfl
+      · exact prim_rebase ro fn _ mc sp hs
+  | externCall sym args =>
+    simp only [evalRhs]
+    split
+    · rfl
+    · split
+      · rfl
+      · rw [show (rebaseMach sp mc).mem = mc.mem from rfl,
+          show (rebaseMach sp mc).host = { mc.host with stackSp := sp } from rfl,
+          syscall_rebase sym _ mc.mem mc.host sp hs]
+        cases hc : solanaSyscallSem.call sym _ mc.mem mc.host with
+        | none => rfl
+        | some result =>
+          rcases result with ⟨rv, mem, host⟩
+          rfl
+
+def rebaseOutput (sp : UInt64) (o : Output) : Output :=
+  { o with finalHost := { o.finalHost with stackSp := sp } }
+
+def rebaseState (sp : UInt64) : MonoState → MonoState
+  | .running code env k mc => .running code env k (rebaseMach sp mc)
+  | .halted o => .halted (rebaseOutput sp o)
+  | .trapped => .trapped
+
+theorem step_rebase {m : MonoProgram} {ro : MonoRodata} {code : MonoCode}
+    {env : MonoEnv} {k : MonoKont} {mc : MonoMach} {t : MonoState}
+    (sp : UInt64) (hs : SafeCode code)
+    (h : MonoStep m ro (.running code env k mc) t) :
+    MonoStep m ro (.running code env k (rebaseMach sp mc)) (rebaseState sp t) := by
+  cases h with
+  | letVal he =>
+    apply MonoStep.letVal
+    rw [rhs_rebase _ _ _ _ _ _ hs, he]
+    rfl
+  | letCall he =>
+    apply MonoStep.letCall
+    rw [rhs_rebase _ _ _ _ _ _ hs, he]
+    rfl
+  | letTrap he =>
+    apply MonoStep.letTrap
+    rw [rhs_rebase _ _ _ _ _ _ hs, he]
+    rfl
+  | jpDef => exact .jpDef
+  | jmp he => exact .jmp he
+  | jmpTrap he => exact .jmpTrap he
+  | casesTake he => exact .casesTake he
+  | casesTrap he => exact .casesTrap he
+  | retTop he => exact .retTop he
+  | retTopBad he => exact .retTopBad he
+  | retFrame he => exact .retFrame he
+  | retFrameBad he => exact .retFrameBad he
+  | unreach => exact .unreach
+
+end Cursor
 
 #print axioms checkStackAllocNode_sound
 #print axioms stackAlloc_preserves_live_values

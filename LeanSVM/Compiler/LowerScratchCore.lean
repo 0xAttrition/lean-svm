@@ -9,6 +9,15 @@ def ObsEqOutside (priv : Input → Ptr → Prop) (x : Input) (a b : Output) : Pr
   a.retCode = b.retCode ∧ a.finalHost = b.finalHost ∧
     MemAgreeOutside (priv x) a.finalMem b.finalMem
 
+/-- Input-dependent memory privacy together with the terminal allocation-cursor policy. -/
+def CursorObsEqOutside (priv : Input → Ptr → Prop) (x : Input) (a b : Output) : Prop :=
+  ObsEqOutside priv x (LowerObservation.observe a) (LowerObservation.observe b)
+
+/-- Source-to-IR refinement with explicit terminal cursor and memory observations. -/
+def LowerRefinesCursorAt (priv : Input → Ptr → Prop)
+    (m : MonoProgram) (ro : MonoRodata) (p : Program) (x : Input) : Prop :=
+  ∀ y, MonoHalts m ro x y → ∃ z, IRHalts p x z ∧ CursorObsEqOutside priv x y z
+
 /-- Lowering ABI scratch and backend spill bytes have distinct owners. -/
 def CombinedPrivate (lowerPriv spillPriv : Input → Ptr → Prop) (x : Input) (a : Ptr) : Prop :=
   lowerPriv x a ∨ spillPriv x a
@@ -68,6 +77,14 @@ theorem obsEq_empty_combined (P Q : Input → Ptr → Prop) {x : Input} {a b : O
     (h : ObsEq { x with privateRegion := fun _ => False } a b) :
     ObsEqOutside (CombinedPrivate P Q) x a b :=
   obsEq_empty_weaken _ h
+
+theorem ObsEqOutside.cursor {P : Input → Ptr → Prop} {x : Input} {a b : Output}
+    (h : ObsEqOutside P x a b) : CursorObsEqOutside P x a b :=
+  ⟨h.1, congrArg observeHost h.2.1, h.2.2⟩
+
+theorem CursorObsEqOutside.trans_union {P Q : Input → Ptr → Prop} {x : Input} {a b c : Output}
+    (h : CursorObsEqOutside P x a b) (h' : CursorObsEqOutside Q x b c) :
+    CursorObsEqOutside (CombinedPrivate P Q) x a c := ObsEqOutside.trans_union h h'
 
 /-- Every byte outside both private regions is preserved, whether user memory or otherwise. -/
 theorem ObsEqOutside.byte_eq {P Q : Input → Ptr → Prop} {x : Input} {a b : Output}
