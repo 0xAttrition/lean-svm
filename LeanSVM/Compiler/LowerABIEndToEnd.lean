@@ -1,5 +1,6 @@
 import LeanSVM.Compiler.LowerEndToEnd
 import LeanSVM.Compiler.LowerScratchCore
+import LeanSVM.Compiler.LowerStackAlloc
 
 /-!
 ABI whole-program composition with explicit reachable scratch ownership.
@@ -4628,7 +4629,7 @@ def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | .layout => LowerLayout.checkLayout ctx n || checkLayoutABI ctx n
   | .scalar => LowerScalar.checkScalar ctx n
   | .arith => false
-  | .mem => LowerMemory.checkMemory ctx n
+  | .mem => LowerMemory.checkMemory ctx n || LowerStackAlloc.checkStackAllocNode ctx n
   | .syscall => LowerEffects.checkSyscall ctx n
   | .rodata => LowerRodata.checkRodataGet ctx n
   | .control => LowerControl.checkControl ctx n

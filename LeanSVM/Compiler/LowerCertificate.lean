@@ -377,6 +377,19 @@ def StateRelWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) (ks : List Call
     (∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic.st val) ∧
     JpEnvRel ctx n.jpMap env.jps ic.st
 
+/-- Allocation state is separate from the fixed hardware frame pointer. Source allocation
+updates its frontier and host cursor, while `stackAddr` leaves the host cursor unchanged. -/
+structure AllocationCursor where
+  sourceFrontier : UInt64
+  sourceHostCursor : UInt64
+  hostCursor : UInt64
+
+/-- Every cursor component is tied to the operational state. All other host fields agree
+exactly, so cursor normalization alone cannot justify a syscall simulation. -/
+def AllocationCursor.Rel (c : AllocationCursor) (mc : MonoMach) (ic : IRCursor) : Prop :=
+  c.sourceFrontier = mc.sp ∧ c.sourceHostCursor = mc.host.stackSp ∧
+  c.hostCursor = ic.env.stackSp ∧ { mc.host with stackSp := c.hostCursor } = ic.env
+
 /-- Definitionally `StateRelWith PlainK`, with the body expanded so existing `rw` proofs
     still see `n.kont` after destructing the state relation. -/
 abbrev StateRel (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)

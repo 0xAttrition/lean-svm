@@ -4,6 +4,7 @@
 -/
 import LeanSVM.Compiler.Lower
 import LeanSVM.Compiler.LowerExtract
+import LeanSVM.Compiler.LowerStackAlloc
 import LeanSVM.Compiler.LowerABIEndToEnd
 import LeanSVM.Compiler.LowerHelperABI
 import LeanSVM.Compiler.Driver
@@ -64,6 +65,11 @@ private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
     let rep ← requireSome "missing replay field" fs[idx]?
     return (.layout, rep, loc)
   | .app fn args =>
+    if fn == `LeanSVM.rawStackAlloc then
+      match args, ss with
+      | [.lit (.uint64 _), .erased], .stackAddr dst _ :: _ =>
+        return (.mem, .ctorTag 0 [.reg dst, .erased], advance loc 1)
+      | _, _ => throw "unsupported replay stack allocation"
     let ctx : LowerCtx := ⟨⟨.anonymous, []⟩, [], p, ⟨#[], 0, #[]⟩⟩
     let n : LowerNode := ⟨0, .unreach, loc, vars, jpMap, depth, .mem, [], kont⟩
     if let some a := LowerMemory.access? ctx n then
@@ -421,6 +427,10 @@ private def replay (source : MonoProgram) (p : Program) :
         | _, _ => (dst, rep) :: retained
       let succ ← replay source p fuel body next vars jpMap kont depth none
       link id [succ]
+      if let .app `LeanSVM.rawStackAlloc _ := rhs then
+        let ctx ← context source p
+        let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
+        unless LowerStackAlloc.checkStackAllocNode ctx n do throw "replay stack allocation rejected"
       return id
     | .cases discr alts dflt =>
       let id ← node code loc vars .control kont jpMap depth reuse

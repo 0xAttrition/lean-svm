@@ -1,4 +1,5 @@
 import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.LowerSyscallFraming
 
 /-!
 Step 91 freezes the original production-prefix failures. Step 92 certifies helper zero stores.
@@ -964,6 +965,93 @@ theorem distinct_branches_fresh_replay_discriminates :
 
 end Step95b
 
+namespace Step96
+
+open LowerStackAlloc
+
+/-- Isolate the allocation prefix of the existing clock example, retaining its projection. -/
+def allocationSource : MonoProgram :=
+  ⟨`clock, [⟨`clock, [0], .letBind 1
+    (.app `LeanSVM.rawStackAlloc [.lit (.uint64 40), .erased])
+      (.letBind 2 (.proj 0 1) (.ret 2))⟩]⟩
+
+def allocationTarget : Program :=
+  { witnessProgram with entry := { witnessFunc with
+      params := #[0]
+      blocks := #[{ id := 0, stmts := #[.stackAddr 1 (-40)], term := .ret 1 }] } }
+
+open Lean Meta Elab Term in
+elab "allocation_prefix_evidence" : term => do
+  match LowerTrace.emitRaw allocationSource.entry allocationTarget allocationSource witnessRodata with
+  | .error msg => throwError "allocation prefix replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def allocationEvidence : LowerEvidence := allocation_prefix_evidence
+
+theorem allocation_emitRaw :
+    LowerTrace.emitRaw allocationSource.entry allocationTarget allocationSource witnessRodata =
+      .ok allocationEvidence := by
+  kernel_refl_before
+
+theorem clock_allocation_syntax_accepted :
+    LowerABIEndToEnd.validateLowerNodeABI clockAllocCtx clockAllocNode = true := by
+  decide
+
+/-- The exact-host composition remains closed until a cursor-aware composition is provided. -/
+theorem clock_allocation_needs_cursor_composition :
+    LowerABIEndToEnd.checkABICore clockAllocCtx clockAllocNode = false := by
+  decide
+
+theorem allocation_wrong_address_replay_rejected :
+    LowerTrace.emitRaw allocationSource.entry (clockAllocMutate #[.stackAddr 1 (-48)]).target
+      allocationSource witnessRodata = .error "replay stack allocation rejected" := by
+  kernel_refl_before
+
+theorem allocation_overlapping_replay_rejected :
+    LowerTrace.emitRaw allocationSource.entry
+      (clockAllocMutate #[.stackAddr 1 (-40), .storeStackImm .b8 (-8) 0]).target
+      allocationSource witnessRodata = .error "replay stack allocation rejected" := by
+  kernel_refl_before
+
+theorem allocation_repeated_replay_rejected :
+    LowerTrace.emitRaw allocationSource.entry
+      (clockAllocMutate #[.stackAddr 1 (-40), .stackAddr 1 (-40)]).target
+      allocationSource witnessRodata = .error "replay stack allocation rejected" := by
+  kernel_refl_before
+
+def wrongSizeSource : MonoProgram :=
+  { allocationSource with decls := allocationSource.decls.map fun d =>
+    { d with body := match d.body with
+      | .letBind dst _ body =>
+        .letBind dst (.app `LeanSVM.rawStackAlloc [.lit (.uint64 32), .erased]) body
+      | code => code } }
+
+theorem allocation_wrong_size_replay_rejected :
+    LowerTrace.emitRaw wrongSizeSource.entry allocationTarget wrongSizeSource witnessRodata =
+      .error "replay stack allocation rejected" := by
+  kernel_refl_before
+
+end Step96
+
+open LowerSemantics LowerObservation CompileProofs
+
+/-- Real log64 calls preserve the explicit cursor relation. The framing theorem is
+applied to each operational host, retaining all five syscall-visible argument words. -/
+theorem log64_preserves_allocation_cursor (cursor : AllocationCursor) (mc : MonoMach)
+    (ic : IRCursor) (hr : cursor.Rel mc ic) (a b c d e : UInt64) :
+    let sourceHost := LowerSyscallFraming.logHost mc.host a b c d e
+    let host := LowerSyscallFraming.logHost ic.env a b c d e
+    solanaSyscallSem.call "sol_log_64_" (a, b, c, d, e) mc.mem mc.host =
+      some (0, mc.mem, sourceHost) ∧
+    solanaSyscallSem.call "sol_log_64_" (a, b, c, d, e) ic.st.mem ic.env =
+      some (0, ic.st.mem, host) ∧
+    cursor.Rel { mc with host := sourceHost } { ic with env := host } := by
+  refine ⟨LowerSyscallFraming.log64_exact .., LowerSyscallFraming.log64_exact ..,
+    hr.1, hr.2.1, hr.2.2.1, ?_⟩
+  have hh := congrArg (fun h => LowerSyscallFraming.logHost h a b c d e) hr.2.2.2
+  simpa only [LowerSyscallFraming.logHost] using hh
+
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -979,3 +1067,6 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.swapped_join_representation_rejected
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.swapped_ok_err_branches_rejected
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.distinct_branches_fresh_replay_discriminates
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step96.allocation_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.log64_preserves_allocation_cursor

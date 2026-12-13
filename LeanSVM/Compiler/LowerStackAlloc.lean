@@ -1,6 +1,6 @@
 import LeanSVM.Compiler.LowerMemory
 import LeanSVM.Compiler.LowerEffects
-import LeanSVM.Compiler.LowerScratchObs
+import LeanSVM.Compiler.LowerScratchCore
 import LeanSVM.Verify.Memory
 
 /-!
@@ -217,6 +217,116 @@ theorem allocation_correspondence {f : Func} {s : Site} {stmt : Stmt}
     rw [hp]
   · rw [source_allocation, hp]
 
+/-! Checked certificate syntax and explicit allocation cursors. -/
+
+open LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
+
+attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
+
+/-- The first supported allocation reserves its entire aligned buffer below r10.
+The source frontier remains a separate dynamic obligation. -/
+def nodeSite? (ctx : LowerCtx) (n : LowerNode) : Option Site := do
+  let .letBind _ (.app fn [.lit (.uint64 bytes), .erased]) _ := n.srcCode | none
+  if fn != `LeanSVM.rawStackAlloc then none else do
+    let f ← n.irLoc.func? ctx.target
+    let b ← findBlock? f.blocks.toList n.irLoc.blockId
+    let .stackAddr dst off :: _ := b.stmts.toList.drop n.irLoc.stmtIdx | none
+    some ⟨bytes.toNat, off, dst, [], []⟩
+
+/-- Live representations, captured join environments and hidden helper result pointers
+must survive the one register written by `stackAddr`. -/
+def NodePreserves (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (site : Site) : Prop :=
+  s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 } ∧ Flow n s ∧
+  (∀ q ∈ s.jpMap, q ∈ n.jpMap) ∧ jpProtected ctx site.dst s.jpMap ∧
+  (match modeOf ctx n.irLoc.helperLabel? with
+    | none => True
+    | some sg => sg.out ≠ site.dst) ∧
+  (dst, .ctorTag 0 [.reg site.dst, .erased]) ∈ s.varMap ∧
+  ∀ p ∈ s.varMap, if p.1 = dst then p.2 = .ctorTag 0 [.reg site.dst, .erased]
+    else p ∈ n.varMap ∧ avoids site.dst p.2 = true
+
+instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (site : Site) :
+    Decidable (NodePreserves ctx n s dst site) := by
+  unfold NodePreserves
+  split
+  all_goals infer_instance
+
+/-- Syntax evidence is independent of the operational frontier hypothesis. Reservations
+are scanned from the actual function, including zero stores and address-taken ABI packs. -/
+def checkStackAllocNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.srcCode, n.succs, nodeSite? ctx n, n.irLoc.func? ctx.target with
+  | .letBind dst (.app fn _) body, [j], some site, some f =>
+    match ctx.cert.nodes[j]? with
+    | none => false
+    | some s => checkStackAlloc f site (.stackAddr site.dst site.off) &&
+        decide (fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
+          site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
+          NodePreserves ctx n s dst site)
+  | _, _, _, _ => false
+
+/-- Acceptance exposes both checked frame geometry and register-preservation evidence.
+It deliberately does not infer a dynamic frontier from syntax alone. -/
+theorem checkStackAllocNode_sound {ctx : LowerCtx} {n : LowerNode}
+    (h : checkStackAllocNode ctx n = true) :
+    ∃ dst fn args body j site f s,
+      n.srcCode = .letBind dst (.app fn args) body ∧ n.succs = [j] ∧
+      nodeSite? ctx n = some site ∧ n.irLoc.func? ctx.target = some f ∧
+      ctx.cert.nodes[j]? = some s ∧ Layout f site ∧
+      fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
+      site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
+      NodePreserves ctx n s dst site := by
+  unfold checkStackAllocNode at h
+  split at h
+  next dst fn args body j site f hc hs hsite hf =>
+    split at h
+    next => contradiction
+    next s hn =>
+      obtain ⟨hl, hp⟩ := Bool.and_eq_true_iff.mp h
+      exact ⟨dst, fn, args, body, j, site, f, s, hc, hs, hsite, hf, hn,
+        (checkStackAlloc_sound hl).1, of_decide_eq_true hp⟩
+  next => contradiction
+
+/-- Allocation writes only its destination register, including for nested live values. -/
+theorem stackAlloc_preserves_live_values {f : Func} {site : Site} {stmt : Stmt}
+    (h : checkStackAlloc f site stmt = true) (st : IRState) (rep : VarRep) (v : MonoVal)
+    (ha : avoids site.dst rep = true) (hv : rep.Matches st v) :
+    ∃ st', evalIRStmt stmt st = some st' ∧ rep.Matches st' v := by
+  rw [(checkStackAlloc_sound h).2]
+  exact ⟨st.setVReg site.dst (st.stackPtr + signExt16 site.off), rfl,
+    matches_write _ _ _ _ v ha hv⟩
+
+/-- Unlike `StateRelWith`, this relation records both host cursors without identifying them.
+A consumer must prove a cursor-aware syscall rule before using it for composition. -/
+def StateRelABI (site : Site) (cursor : AllocationCursor) (mc : MonoMach) (ic : IRCursor) : Prop :=
+  cursor.Rel mc ic ∧ Frontier site mc ic.st
+
+/-- Local operational simulation: the host cursor stays fixed on the IR side, and all
+source cursor changes are explicitly recorded. No reachable-frontier premise is hidden. -/
+theorem stackAlloc_simulationABI {f : Func} {site : Site} {stmt : Stmt}
+    (h : checkStackAlloc f site stmt = true) (ro : MonoRodata)
+    (cursor : AllocationCursor) (mc : MonoMach) (ic : IRCursor)
+    (hr : StateRelABI site cursor mc ic) :
+    let ptr := ic.st.stackPtr + signExt16 site.off
+    let mc' : MonoMach := { mc with sp := ptr, host := { mc.host with stackSp := ptr } }
+    let ic' := { ic with st := ic.st.setVReg site.dst ptr }
+    evalIRStmt stmt ic.st = some ic'.st ∧
+    evalMemPrim ro `LeanSVM.rawStackAlloc [.scalar (UInt64.ofNat site.bytes), .erased] mc =
+      .val (okVal (.scalar ptr)) mc' ∧
+    (AllocationCursor.mk ptr ptr cursor.hostCursor).Rel mc' ic' := by
+  dsimp only
+  have hc := allocation_correspondence h ro mc ic.st hr.2
+  have hf := frontier_result (checkStackAlloc_sound h).1 hr.2
+  rw [hf] at hc
+  refine ⟨hc.1, hc.2, rfl, rfl, hr.1.2.2.1, ?_⟩
+  simpa only using hr.1.2.2.2
+
+/-- An exact-host intermediate relation cannot simulate allocation when the cursors differ.
+This obstruction is independent of frame geometry and memory privacy. -/
+theorem allocation_requires_cursor_relation (host : SvmMeta) (ptr : UInt64)
+    (hne : ptr ≠ host.stackSp) : { host with stackSp := ptr } ≠ host := by
+  intro he
+  exact hne (congrArg SvmMeta.stackSp he)
+
 /-- Nonwrapping frame geometry. The caller's entire frame lies below account memory. -/
 structure Frame (f : Func) (r10 : Ptr) : Prop where
   below : r10.toNat ≤ ACC_MEM_LO.toNat
@@ -300,6 +410,13 @@ theorem reserved_disjoint {f : Func} {s : Site} (hl : Layout f s)
   have hsep := hl.2.2.2.2 r hr
   have hn := hl.2.1
   omega
+
+/-- The actual reservation scan separates every buffer byte from existing frame words. -/
+theorem stackAlloc_preserves_frame_separation {f : Func} {site : Site} {stmt : Stmt}
+    (h : checkStackAlloc f site stmt = true) (r : Int16) (hr : r ∈ reservations f site)
+    (i j : Nat) (hi : i < site.bytes) (hj : j < 8) :
+    site.off.toInt + (i : Int) ≠ r.toInt + (j : Int) :=
+  reserved_disjoint (checkStackAlloc_sound h).1 r hr i j hi hj
 
 /-- Separation survives modular pointer arithmetic, even for a wrapped reserved address. -/
 theorem reserved_addresses_disjoint {f : Func} {s : Site} (hl : Layout f s)
@@ -914,6 +1031,77 @@ theorem witness_source_ir_observations (s : SvmState) :
       UserObsEq witnessFunc framePointer (witnessInput s) srcOut irOut ∧
       srcOut.retCode = s.unixTimestamp ∧ irOut.retCode = s.unixTimestamp :=
   witness_source_ir_correspondence s
+
+/-- The existing clock executions cannot satisfy the legacy exact-host observation.
+Changing memory privacy cannot repair the differing operational host cursors. -/
+theorem witness_clock_exact_host_obstruction (s : SvmState) (hsp : s.stackSp = framePointer)
+    (priv : Input → Ptr → Prop) :
+    ¬ ObsEqOutside priv (witnessInput s)
+      ⟨s.unixTimestamp, (clockWrite clockPointer { s with stackSp := clockPointer }).mem,
+        (clockWrite clockPointer { s with stackSp := clockPointer }).toMeta⟩
+      ⟨s.unixTimestamp, (clockWrite clockPointer s).mem, (clockWrite clockPointer s).toMeta⟩ := by
+  intro ho
+  have hh := ho.2.1
+  rw [(clock_frame clockPointer _ (by decide)).2,
+    (clock_frame clockPointer _ (by decide)).2] at hh
+  have hc := congrArg SvmMeta.stackSp hh
+  change clockPointer = s.stackSp at hc
+  rw [hsp] at hc
+  exact (by decide : clockPointer ≠ framePointer) hc
+
+/-- The certificate uses the existing clock example and its actual result representation. -/
+def clockAllocNode : LowerNode :=
+  ⟨0, witnessMonoBody, ⟨none, 0, 0⟩, [(0, .reg 0)], [], some 0, .mem, [1], .direct none⟩
+
+def clockAllocNext : LowerNode :=
+  { clockAllocNode with
+    id := 1, irLoc := ⟨none, 0, 1⟩, succs := [],
+    srcCode := (match witnessMonoBody with
+      | .letBind _ _ body => body
+      | _ => .unreach),
+    varMap := [(1, .ctorTag 0 [.reg 1, .erased]), (0, .reg 0)] }
+
+def clockAllocCtx : LowerCtx :=
+  ⟨witnessMonoProgram, witnessRodata, witnessProgram, ⟨#[clockAllocNode, clockAllocNext], 0, #[]⟩⟩
+
+theorem clock_node_accepted : checkStackAllocNode clockAllocCtx clockAllocNode = true := by
+  decide
+
+theorem clock_node_wrong_size_rejected :
+    checkStackAllocNode clockAllocCtx
+      { clockAllocNode with srcCode := match witnessMonoBody with
+        | .letBind dst _ body =>
+          .letBind dst (.app `LeanSVM.rawStackAlloc [.lit (.uint64 32), .erased]) body
+        | code => code } = false := by
+  decide
+
+/-- Mutate the actual IR, rather than a caller's claimed reservation list. -/
+def clockAllocMutate (stmts : Array Stmt) : LowerCtx :=
+  { clockAllocCtx with target := { witnessProgram with entry := { witnessFunc with
+      blocks := #[{ id := 0, stmts := stmts, term := .ret 4 }] } } }
+
+theorem clock_node_wrong_address_rejected :
+    checkStackAllocNode (clockAllocMutate #[.stackAddr 1 (-48)]) clockAllocNode = false := by
+  decide
+
+theorem clock_node_overlap_rejected :
+    checkStackAllocNode (clockAllocMutate #[.stackAddr 1 (-40), .storeStackImm .b8 (-8) 0])
+      clockAllocNode = false := by
+  decide
+
+theorem clock_node_repeated_rejected :
+    checkStackAllocNode (clockAllocMutate #[.stackAddr 1 (-40), .stackAddr 1 (-40)])
+      clockAllocNode = false := by
+  decide
+
+theorem clock_node_clobber_rejected :
+    checkStackAllocNode (clockAllocMutate #[.stackAddr 0 (-40)]) clockAllocNode = false := by
+  decide
+
+#print axioms checkStackAllocNode_sound
+#print axioms stackAlloc_preserves_live_values
+#print axioms stackAlloc_preserves_frame_separation
+#print axioms stackAlloc_simulationABI
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerStackAlloc."
 
