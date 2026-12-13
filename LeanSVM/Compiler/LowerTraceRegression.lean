@@ -3299,6 +3299,59 @@ theorem tag_two_materialization_rejected :
       !LowerEndToEnd.validateLowerNode badCtx bad) = true := by
   decide +kernel
 
+/-- Outlined helper matching `LeanSVM.pubkeyEq` bb2: `ctor 0 []` materializes `.constImm`
+    before a subsequent `UInt64.decEq` and is returned inside a downstream `cases` arm. -/
+def outlinedBoolSource : MonoProgram :=
+  ⟨`outlinedEntry, [
+    ⟨`outlinedEntry, [0],
+      .letBind 2 (.app `outlinedEq [.var 0, .var 0, .erased])
+        (.cases 2 [(0, [3, 4], .cases 3
+          [(0, [], scalarResult 10), (1, [], scalarResult 11)] none)] none)⟩,
+    ⟨`outlinedEq, [0, 1, 2],
+      .letBind 19 (.ctor 0 [])
+        (.letBind 20 (.app `UInt64.decEq [.var 0, .var 1])
+          (.cases 20
+            [(0, [], .letBind 21 (.ctor 0 [.var 19, .var 2]) (.ret 21)),
+             (1, [], .letBind 22 (.ctor 1 [])
+               (.letBind 23 (.ctor 0 [.var 22, .var 2]) (.ret 23)))] none))⟩]⟩
+
+def outlinedBoolTarget : Program :=
+  { entry := { name := "outlinedEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.call (some 5) "fn_outlinedEq_" #[0, 0]],
+        term := .brCmpImm .eq 5 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 40 10], term := .ret 40 },
+      { id := 2, stmts := #[.constImm 41 11], term := .ret 41 }] },
+    helpers := #[{
+      name := "outlinedEq", labelPrefix := "fn_outlinedEq_", isEntry := false,
+      params := #[0, 1], blocks := #[
+        { id := 0, stmts := #[.constImm 10 0, .cmp .eq 11 0 1],
+          term := .brCmpImm .eq 11 0 1 #[] 2 #[] },
+        { id := 1, term := .ret 10 },
+        { id := 2, stmts := #[.constImm 12 1], term := .ret 12 }] }],
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98f3a_outlined_bool_evidence" : term => do
+  match LowerTrace.emitRaw outlinedBoolSource.entry outlinedBoolTarget outlinedBoolSource [] with
+  | .error msg => throwError "Step98f3a outlined Bool replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def outlinedBoolEvidence : LowerEvidence := step98f3a_outlined_bool_evidence
+
+theorem outlined_bool_replay :
+    LowerTrace.emitRaw outlinedBoolSource.entry outlinedBoolTarget outlinedBoolSource [] =
+      .ok outlinedBoolEvidence := by
+  kernel_refl_before
+
+theorem outlined_bool_validated :
+    let ctx : LowerCtx := ⟨outlinedBoolSource, [], outlinedBoolTarget, outlinedBoolEvidence.lowerCert⟩
+    LowerABIEndToEnd.validateLowerProgramABI outlinedBoolSource [] outlinedBoolTarget
+      outlinedBoolEvidence.lowerCert .exactHost = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI outlinedBoolSource [] outlinedBoolTarget
+      outlinedBoolEvidence.lowerCert .allocationCursor = true ∧
+    (ctx.cert.nodes.toList.filter (LowerBoolMaterialize.checkBoolCtorMaterialize ctx)).length = 1 := by
+  decide +kernel
+
 end Step98f3a
 
 end LeanSVM.Compiler.LowerTraceRegression

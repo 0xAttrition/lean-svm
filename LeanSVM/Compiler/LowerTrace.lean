@@ -43,6 +43,21 @@ private def returnsBoolPayload (dst : MonoVar) : MonoCode → Bool
   | .ret v => v == dst
   | _ => false
 
+/-- True when `dst` reaches a Bool/SvmStep return directly or inside a branch/let body. -/
+private def returnsBoolPayloadDeep (dst : MonoVar) : Nat → MonoCode → Bool
+  | 0, _ => false
+  | fuel + 1, code =>
+    if returnsBoolPayload dst code then true
+    else match code with
+      | .letBind x _ body => x != dst && returnsBoolPayloadDeep dst fuel body
+      | .jp _ ps jb body =>
+        (!ps.contains dst && returnsBoolPayloadDeep dst fuel jb) ||
+        returnsBoolPayloadDeep dst fuel body
+      | .cases _ alts dflt =>
+        alts.any (fun a => !a.2.1.contains dst && returnsBoolPayloadDeep dst fuel a.2.2) ||
+        dflt.any (returnsBoolPayloadDeep dst fuel)
+      | _ => false
+
 /-- Scan only bindings that leave the IR cursor unchanged. Demand comes from the
     consumer's actual operand. Shadowing and materialization stop the scan. -/
 private def consumerReg? (vars : VarMap) (dst : MonoVar) (body : MonoCode) (blk : Block)
@@ -129,7 +144,8 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
       if let [.constImm r w] := ss then
         if blk.term == .ret r && w == UInt64.ofNat tag then
           return (.layout, rep, advance loc 1)
-    if args.isEmpty && tag ≤ 1 && kont.site.isSome && returnsBoolPayload dst body then
+    if args.isEmpty && tag ≤ 1 && (kont.site.isSome || loc.helperLabel?.isSome) &&
+        returnsBoolPayloadDeep dst 16 body then
       if let .constImm r w :: _ := ss then
         if w == UInt64.ofNat tag then
           return (.layout, .boolReg r, advance loc 1)
