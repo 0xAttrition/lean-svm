@@ -32,11 +32,12 @@ import sys
 import time
 import urllib.request
 
-FORBIDDEN = re.compile(
-    r"\b(sorry|admit|axiom|native_decide|bv_decide|maxHeartbeats|maxRecDepth|"
+FORBIDDEN_HARD = re.compile(
+    r"\b(admit|axiom|native_decide|bv_decide|maxHeartbeats|maxRecDepth|"
     r"ofReduceBool|implemented_by|extern|unsafe|opaque|trustCompiler|"
     r"set_option\s+debug|dbg_trace|mkPrivateNameCore)\b"
 )
+SORRY_RE = re.compile(r"\bsorry\b")
 OK_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 SYSTEM_THEOREM = """You are an expert Lean 4 proof engineer working in PURE LEAN 4 CORE (NO Mathlib!).
@@ -184,21 +185,35 @@ def t_read(path: str, start: int = 1, count: int = 120) -> str:
     return "\n".join(f"{start + i}: {l[:400]}" for i, l in enumerate(seg)) + f"\n[file has {len(lines)} lines]"
 
 
-def style_check(code: str) -> str | None:
+def soundness_check(code: str) -> str | None:
     if re.search(r"^\s*import\s+", code, re.M):
         return "REJECTED: do not write `import`; all imports are in the frozen header."
-    bad = FORBIDDEN.search(code)
+    bad = FORBIDDEN_HARD.search(code)
     if bad:
-        tok = bad.group(0)
-        extra = " (use `eval_lean` to inspect intermediate goal types with sorry)" if tok == "sorry" else ""
-        return f"REJECTED: forbidden token `{tok}`{extra}"
+        return f"REJECTED: forbidden token `{bad.group(0)}`"
+    return None
+
+
+def format_check(code: str) -> str | None:
     for idx, line in enumerate(code.splitlines(), 1):
         if not CFG.allow_semicolon and (";" in line):
-            return f"REJECTED: line {idx} contains `;` (use newlines / `all_goals`): {line[:100]}"
+            return f"line {idx} contains `;` (replace `by a; b` with multiline `by\\n  a\\n  b` or `all_goals`): {line[:100]}"
         if len(line) > CFG.max_line_len:
-            return f"REJECTED: line {idx} has length {len(line)} > {CFG.max_line_len}: {line[:100]}..."
+            return f"line {idx} has length {len(line)} > {CFG.max_line_len} (wrap to <= {CFG.max_line_len} chars): {line[:100]}..."
         if line != line.rstrip():
-            return f"REJECTED: line {idx} has trailing whitespace"
+            return f"line {idx} has trailing whitespace"
+    return None
+
+
+def style_check(code: str) -> str | None:
+    err = soundness_check(code)
+    if err:
+        return err
+    if SORRY_RE.search(code):
+        return "REJECTED: forbidden token `sorry` (remove all sorries to finish)"
+    ferr = format_check(code)
+    if ferr:
+        return f"REJECTED: {ferr}"
     return None
 
 
@@ -300,40 +315,121 @@ async def t_eval_lean(task: dict, code: str, workdir: pathlib.Path, slots: async
         return txt[:8000] if txt.strip() else "(no output)"
 
 
+DECL_RE = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
+    r"(?:theorem|lemma|def|abbrev)\s+([^\s:({\[<]+)"
+)
+DECL_SPLIT_RE = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe)\s+)*"
+    r"(?:theorem|lemma|def|abbrev)\s*$"
+)
+
+
+def extract_qualified_decls(prefix_code: str, target_code: str) -> list[str]:
+    """Extract fully-qualified (`_root_.<ns>.<name>`) non-private decl names from `target_code`,
+    tracking `namespace` / `end` stacks opened in `prefix_code` and `target_code`."""
+    stack: list[str] = []
+    def step_ns(line: str):
+        s = line.strip()
+        m_ns = re.match(r"^namespace\s+([A-Za-z0-9_'.]+)", s)
+        if m_ns:
+            stack.extend(m_ns.group(1).split("."))
+            return
+        m_end = re.match(r"^end(?:\s+([A-Za-z0-9_'.]+))?", s)
+        if m_end and m_end.group(1):
+            parts = m_end.group(1).split(".")
+            if len(parts) <= len(stack) and stack[-len(parts):] == parts:
+                del stack[-len(parts):]
+    for ln in prefix_code.splitlines():
+        step_ns(ln)
+    decls: list[str] = []
+    lines = target_code.splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        step_ns(ln)
+        if DECL_SPLIT_RE.match(ln):
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines):
+                ln = ln.rstrip() + " " + lines[j].lstrip()
+                i = j
+        i += 1
+        if re.match(r"^\s*(?:@\[[^\]]*\]\s*)*private\s+", ln):
+            continue
+        m = DECL_RE.match(ln)
+        if m:
+            raw = m.group(1)
+            if raw.startswith("_root_."):
+                decls.append(raw)
+            elif stack:
+                decls.append("_root_." + ".".join(stack) + "." + raw)
+            else:
+                decls.append("_root_." + raw)
+    return list(dict.fromkeys(decls))
+
+
 async def gate(task: dict, args: dict, workdir: pathlib.Path, slots: asyncio.Semaphore):
     mode = task.get("mode", "theorem")
     if mode == "module":
         body = strip_trailing(args.get("body", ""))
-        err = style_check(body)
+        src = body
+        err = soundness_check(src)
         if err:
             return False, err
         text = assemble_module(task, body)
-        axiom_names = task.get("check_axioms", [])
+        auto_decls = extract_qualified_decls(task.get("header", ""), body)
+        explicit = task.get("check_axioms", [])
+        axiom_names = list(dict.fromkeys(list(explicit) + auto_decls))
+        fmt_src = body
     else:
         helpers = strip_trailing(args.get("helpers", ""))
         proof = strip_trailing(args.get("proof", ""))
         if re.search(r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+)?(?:theorem|lemma|def)\s+", proof, re.MULTILINE):
             return False, "REJECTED: do not repeat the declaration header in `proof`; pass ONLY the tactic body after `:= by`"
-        err = style_check(helpers + "\n" + proof)
+        src = helpers + "\n" + proof
+        err = soundness_check(src)
         if err:
             return False, err
         text = assemble_theorem(task, helpers, proof)
-        m = re.search(r"(?:theorem|lemma)\s+(\S+)", task["statement"])
-        axiom_names = [m.group(1)] if m else []
+        axiom_names = extract_qualified_decls(
+            task.get("header", ""),
+            (helpers + "\n" if helpers.strip() else "") + task["statement"],
+        )
+        indented_proof = "\n".join("  " + l if l.strip() else "" for l in proof.strip("\n").splitlines())
+        fmt_src = (helpers.strip() + "\n" if helpers.strip() else "") + indented_proof
 
+    if SORRY_RE.search(src):
+        f = workdir / f"{task['name']}.draft.lean"
+        ok, out, dt = await lean_check(f, text, slots, warn_as_err=False)
+        msgs = out.replace(str(f), "FILE")
+        if not ok or "error:" in out:
+            return False, f"DRAFT CHECK ({dt:.1f}s, contains `sorry` — replace all sorries before final check):\n" + fmt_errors(msgs)
+        return False, f"DRAFT CHECK ({dt:.1f}s, 0 errors, STILL CONTAINS `sorry` — replace every `sorry` with a real proof to finish!)."
+
+    ferr = format_check(fmt_src)
     suffix = "\n".join(f"#print axioms {n}" for n in axiom_names)
     f = workdir / f"{task['name']}.lean"
     ok, out, dt = await lean_check(f, text + ("\n" + suffix + "\n" if suffix else ""), slots)
     msgs = out.replace(str(f), "FILE")
     if not ok or "error:" in out:
-        return False, f"Lean errors ({dt:.1f}s):\n" + fmt_errors(msgs)
+        note = f"\n[also fix style: {ferr}]" if ferr else ""
+        return False, f"Lean errors ({dt:.1f}s):\n" + fmt_errors(msgs) + note
     if "warning:" in out:
         return False, f"Compiles but has warnings ({dt:.1f}s):\n" + msgs[-4000:]
+    if axiom_names:
+        audited = set(re.findall(r"^'(.+)'\s+(?:depends on axioms:|does not depend on any axioms)", out, re.M))
+        missing = [n for n in axiom_names if n.removeprefix("_root_.") not in audited]
+        if missing:
+            return False, f"Axiom audit incomplete (missing: {missing[:5]})"
     for chunk in out.split("depends on axioms:")[1:]:
         line = chunk.split("\n\n")[0]
         axs = set(re.findall(r"[\w.]+", line.split("]")[0]))
         if not axs <= OK_AXIOMS:
             return False, f"Non-standard axioms: {sorted(axs - OK_AXIOMS)}"
+    if ferr:
+        return False, f"LOGIC VERIFIED ({dt:.1f}s, 0 Lean errors!), STYLE CLEANUP REQUIRED: {ferr}. Fix ONLY that style issue and resubmit!"
     (workdir / f"{task['name']}.SOLVED.lean").write_bytes(text.encode())
     return True, f"SUCCESS ({dt:.1f}s)."
 
@@ -399,7 +495,11 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
     seen, checks, budget, errs, explore, stagnant, total_stagnant = {}, 0, CFG.budget, 0, 0, 0, 0
     nothink_streak = 999999 if CFG.act_first else 0
     best_local, keep_ids = None, set()
-    for turn in range(task.get("max_turns", CFG.max_turns)):
+    turn_limit = task.get("max_turns", CFG.max_turns)
+    style_bonus = 0
+    turn = -1
+    while turn + 1 < turn_limit:
+        turn += 1
         if task["name"] in SOLVED:
             return {"name": task["name"], "solved": False, "skipped": True}
         if turn >= (2 if warm_started else 4) and checks == 0 and turn % 2 == 0:
@@ -476,6 +576,23 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
                     log(f"[{task['name']}] a{att} t{turn} check -> {res.splitlines()[0][:120]}")
                     if res.startswith("REJECTED:"):
                         STATS["style_rejected"] = STATS.get("style_rejected", 0) + 1
+                    elif res.startswith("LOGIC VERIFIED"):
+                        checks += 1
+                        explore = 0
+                        STATS["checks"] = STATS.get("checks", 0) + 1
+                        STATS["logic_verified_style_fix"] = STATS.get("logic_verified_style_fix", 0) + 1
+                        if style_bonus < 3:
+                            turn_limit += 1
+                            style_bonus += 1
+                        keep_ids = {tc.get("id")}
+                        stagnant = 0
+                        total_stagnant = 0
+                        if mode == "theorem":
+                            BEST[task["name"]] = {"nerr": 0, "helpers": a.get("helpers", ""), "proof": a.get("proof", ""), "res": res}
+                    elif res.startswith("DRAFT CHECK"):
+                        checks += 1
+                        explore = 0
+                        STATS["draft_checks"] = STATS.get("draft_checks", 0) + 1
                     else:
                         checks += 1
                         explore = 0
@@ -514,7 +631,23 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
 async def precheck_tasks(tasks: list[dict], out: pathlib.Path, slots: asyncio.Semaphore, log):
     pdir = out / "_precheck"
     pdir.mkdir(exist_ok=True)
+    # First verify every unique frozen header compiles with ZERO warnings (`-DwarningAsError=true`)!
+    hdr_map: dict[str, str] = {}
+    for idx, t in enumerate(tasks):
+        h = t.get("header", "")
+        if h not in hdr_map:
+            hdr_map[h] = f"_hdr_{idx}.lean"
+    hdr_bad: set[str] = set()
+    async def check_hdr(h: str, fname: str):
+        f = pdir / fname
+        ok, res, dt = await lean_check(f, h + "\n", slots, warn_as_err=True)
+        if (not ok) or ("error:" in res) or ("warning:" in res):
+            log(f"[PRECHECK HEADER FAIL] {fname} ({dt:.1f}s):\n" + fmt_errors(res.replace(str(f), "HEADER"), per=10, cap=1200))
+            hdr_bad.add(h)
+    await asyncio.gather(*(check_hdr(h, fn) for h, fn in hdr_map.items()))
     async def check_one(t):
+        if t.get("header", "") in hdr_bad:
+            return t["name"], False
         if t.get("mode", "theorem") == "module":
             return t["name"], True
         f = pdir / f"{t['name']}.lean"
