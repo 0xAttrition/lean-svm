@@ -13,6 +13,7 @@
 import LeanSVM.Compiler.LowerArithmetic
 import LeanSVM.Compiler.LowerEffects
 import LeanSVM.Compiler.LowerFold
+import LeanSVM.Compiler.LowerFoldedBoolArm
 import LeanSVM.Compiler.LowerInline
 import LeanSVM.Compiler.LowerMemory
 import LeanSVM.Compiler.LowerRodata
@@ -38,7 +39,7 @@ open LeanSVM.Compiler.LowerValue LeanSVM.Compiler.ProgramRefinement
 def validateLowerNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.rule with
   | .val => LowerValue.checkValue ctx n
-  | .layout => LowerLayout.checkLayout ctx n
+  | .layout => LowerBoolMaterialize.checkBoolCtorMaterialize ctx n || LowerLayout.checkLayout ctx n
   | .scalar => LowerScalar.checkScalar ctx n
   | .arith => false
   | .mem => LowerMemory.checkMemory ctx n
@@ -49,7 +50,7 @@ def validateLowerNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | .zeroFold => LowerFold.checkZeroFold ctx n
   | .inline =>
     LowerInline.checkInline ctx n || LowerInline.checkTailCall ctx n ||
-      LowerInline.checkInlineRet ctx n
+      LowerInline.checkInlineRet ctx n || LowerFoldedBoolArm.checkBoolJoinedStepReturn ctx n
   | .helperCall => LowerHelpers.checkHelperCall ctx n
   | .helperRet => LowerHelpers.checkHelperReturn ctx n
   | .argPack => false
@@ -71,9 +72,11 @@ theorem validateLowerNode_sound (ctx : LowerCtx) (n : LowerNode)
       simpa [validateLowerNode, hr] using h
     exact (LowerValue.checkValue_sound ctx n h').toFor _
   | layout =>
-    have h' : LowerLayout.checkLayout ctx n = true := by
+    have h' : LowerBoolMaterialize.checkBoolCtorMaterialize ctx n || LowerLayout.checkLayout ctx n = true := by
       simpa [validateLowerNode, hr] using h
-    exact (LowerLayout.checkLayout_sound ctx n h').toFor _
+    obtain hb | hl := Bool.or_eq_true_iff.mp h'
+    · exact (LowerBoolMaterialize.checkBoolCtorMaterialize_sound ctx n hb).toFor _
+    · exact (LowerLayout.checkLayout_sound ctx n hl).toFor _
   | scalar =>
     have h' : LowerScalar.checkScalar ctx n = true := by
       simpa [validateLowerNode, hr] using h
@@ -111,10 +114,11 @@ theorem validateLowerNode_sound (ctx : LowerCtx) (n : LowerNode)
   | inline =>
     have h'' := h
     simp only [validateLowerNode, hr, Bool.or_eq_true] at h''
-    rcases h'' with (h'' | h'') | h''
+    rcases h'' with ((h'' | h'') | h'') | h''
     · exact (LowerInline.checkInline_sound ctx n h'').toFor _
     · exact (LowerInline.checkTailCall_sound ctx n h'').toFor _
     · exact (LowerInline.checkInlineRet_sound ctx n h'').toFor _
+    · exact (LowerFoldedBoolArm.checkBoolJoinedStepReturn_sound ctx n h'').toFor _
   | helperCall =>
     have h' : LowerHelpers.checkHelperCall ctx n = true := by
       simpa [validateLowerNode, hr] using h
@@ -239,6 +243,22 @@ theorem checkHelperBindings_sound (m : MonoProgram) (ro : MonoRodata) (p : Progr
 
 /-! ## 3. Whole-program validator -/
 
+/-- Fact-aware per-node check extending `validateLowerNode` with Bool joined-step returns. -/
+def validateLowerNodeFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  validateLowerNode ctx n ||
+    (n.rule == .inline &&
+      LowerFoldedBoolArm.checkBoolJoinedStepReturn ctx n
+        (LowerRegFacts.atLoc ctx.target (LowerRegFacts.computeRegFacts ctx.target) n.irLoc))
+
+theorem validateLowerNodeFacts_sound (ctx : LowerCtx) (n : LowerNode)
+    (h : validateLowerNodeFacts ctx n = true) :
+    NodeSimulationWith (LowerRegFacts.withFacts PlainK) EmptyPrivate ctx n := by
+  obtain hv | hb := Bool.or_eq_true_iff.mp h
+  · exact LowerRegFacts.lift_simulation (LowerRegFacts.compute_checked ctx.target)
+      (validateLowerNode_sound ctx n hv)
+  · exact LowerFoldedBoolArm.checkBoolJoinedStepReturnFacts_sound ctx n
+      (Bool.and_eq_true_iff.mp hb).2
+
 /-- The whole-program validator conjoins source well-formedness, post-lowering IR
     certification, CFG validity, rodata certification, root and helper bindings, node
     links, and per-node rule validation over the assembled context. -/
@@ -251,11 +271,11 @@ def validateLowerProgram (m : MonoProgram) (ro : MonoRodata) (p : Program)
   checkRootBinding m ro p c &&
   checkHelperBindings m ro p c &&
   checkNodeLinks ⟨m, ro, p, c⟩ &&
-  c.nodes.toList.all (validateLowerNode ⟨m, ro, p, c⟩)
+  c.nodes.toList.all (validateLowerNodeFacts ⟨m, ro, p, c⟩)
 
 /-- Soundness of the whole-program validator: every node is simulated for the
     empty-private-region invariant, the root binding gives the entry correspondence, and the
-    links are valid, so `simulation_compose_for` yields the refinement. The private region
+    links are valid, so `simulation_compose_with` yields the refinement. The private region
     is cleared for the composition and grown back afterwards, which is sound because source
     and IR halting do not depend on it and observational equality weakens with inclusion. -/
 theorem validateLowerProgram_sound (m : MonoProgram) (ro : MonoRodata) (p : Program)
@@ -263,19 +283,18 @@ theorem validateLowerProgram_sound (m : MonoProgram) (ro : MonoRodata) (p : Prog
     LowerRefines m ro p := by
   simp only [validateLowerProgram, Bool.and_eq_true] at h
   have hroot : checkRootBinding m ro p c = true := h.1.1.1.2
-  have hlinks : checkNodeLinks ⟨m, ro, p, c⟩ = true := h.1.2
   have hnodes := h.2
-  have hEntry : EntryRel ⟨m, ro, p, c⟩ := checkRootBinding_sound m ro p c hroot
+  have hEntry : EntryRelWith (LowerRegFacts.withFacts PlainK) ⟨m, ro, p, c⟩ :=
+    LowerRegFacts.lift_entry (LowerRegFacts.compute_checked p) (checkRootBinding_sound m ro p c hroot)
   have hSim : ∀ n ∈ c.nodes.toList,
-      NodeSimulationFor EmptyPrivate ⟨m, ro, p, c⟩ n := by
+      NodeSimulationWith (LowerRegFacts.withFacts PlainK) EmptyPrivate ⟨m, ro, p, c⟩ n := by
     intro n hn
-    exact validateLowerNode_sound ⟨m, ro, p, c⟩ n (List.all_eq_true.mp hnodes n hn)
+    exact validateLowerNodeFacts_sound ⟨m, ro, p, c⟩ n (List.all_eq_true.mp hnodes n hn)
   intro x y hHalts
   let x' : Input := { x with privateRegion := fun _ => False }
   have hHalts' : MonoHalts m ro x' y := hHalts
-  obtain ⟨z, hzIR, hzObs⟩ := simulation_compose_for EmptyPrivate
-    ⟨m, ro, p, c⟩ hlinks hEntry hSim x' y hHalts'
-    (fun _ _ _ ha => ha)
+  obtain ⟨z, hzIR, hzObs⟩ := simulation_compose_with (LowerRegFacts.withFacts_empty plain_empty)
+    EmptyPrivate ⟨m, ro, p, c⟩ hEntry hSim x' y hHalts' (fun _ _ _ ha => ha)
   have hzIR' : IRHalts p x z := hzIR
   refine ⟨z, hzIR', ?_⟩
   exact ⟨hzObs.1, hzObs.2.1, MemAgreeOutside.mono hzObs.2.2 (fun _ ha => ha.elim)⟩

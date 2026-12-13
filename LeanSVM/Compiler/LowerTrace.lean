@@ -129,6 +129,10 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
       if let [.constImm r w] := ss then
         if blk.term == .ret r && w == UInt64.ofNat tag then
           return (.layout, rep, advance loc 1)
+    if args.isEmpty && tag ≤ 1 && kont.site.isSome && returnsBoolPayload dst body then
+      if let .constImm r w :: _ := ss then
+        if w == UInt64.ofNat tag then
+          return (.layout, .boolReg r, advance loc 1)
     return (.layout, rep, loc)
   | .proj idx src =>
     let some (.ctorTag _ fs) := vars.lookup? src | throw "nonstatic replay projection"
@@ -307,6 +311,7 @@ private structure ReplayState where
   regFacts : LowerRegFacts.RegFactsCert := []
   factFuncs : List (Option String) := []
   inlineResumes : List (Nat × IRLoc) := []
+  boolResumes : List Nat := []
 
 private abbrev ReplayM := EStateM String ReplayState
 
@@ -491,21 +496,55 @@ private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
   return tag == actual && blk.stmts.size == loc.stmtIdx + pack.stores.length + 2 &&
     off.toInt == pack.base.toInt + Int.ofNat (8 * pack.stores.length) + 8
 
+/-- True when a callee body returns a tag-0 SvmStep carrying a nullary Bool constructor (`tag ≤ 1`). -/
+private def hasBoolCtorReturn (bools okVars : List MonoVar) : Nat → MonoCode → Bool
+  | 0, _ => false
+  | fuel + 1, .letBind dst rhs body =>
+    let b' := bools.filter (· != dst)
+    let o' := okVars.filter (· != dst)
+    match rhs with
+    | .ctor tag [] =>
+      hasBoolCtorReturn (if tag ≤ 1 then dst :: b' else b') o' fuel body
+    | .ctor 0 [.var v, _] =>
+      hasBoolCtorReturn b' (if v ∈ bools then dst :: o' else o') fuel body
+    | .atom (.var v) =>
+      hasBoolCtorReturn (if v ∈ bools then dst :: b' else b')
+        (if v ∈ okVars then dst :: o' else o') fuel body
+    | _ => hasBoolCtorReturn b' o' fuel body
+  | fuel + 1, .jp _ ps jb body =>
+    hasBoolCtorReturn (bools.filter (fun v => !ps.contains v))
+      (okVars.filter (fun v => !ps.contains v)) fuel jb ||
+    hasBoolCtorReturn bools okVars fuel body
+  | fuel + 1, .cases _ alts dflt =>
+    alts.any (fun a =>
+      hasBoolCtorReturn (bools.filter (fun v => !a.2.1.contains v))
+        (okVars.filter (fun v => !a.2.1.contains v)) fuel a.2.2) ||
+    dflt.any (hasBoolCtorReturn bools okVars fuel)
+  | _ + 1, .ret v => v ∈ okVars
+  | _ + 1, _ => false
+
 /-- Propose the actual two-register join. The independent exit rule checks its tag and payload. -/
-private def joinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option (IRLoc × VarRep) := do
-  let .ctorTag k [.reg _, .erased] := rep | none
+private def joinedResume (p : Program) (facts : LowerRegFacts.RegFactsCert)
+    (loc : IRLoc) (rep : VarRep) (wantsBool : Bool) : Option (IRLoc × VarRep) := do
+  let .ctorTag k [payRep, .erased] := rep | none
   let f ← loc.func? p
   let b ← findBlock? f.blocks.toList loc.blockId
   let [.constImm _ _] := b.stmts.toList.drop loc.stmtIdx | none
   let .jmp tgt _ := b.term | none
   let tb ← findBlock? f.blocks.toList tgt
   let [tag, payload] := tb.params.toList | none
+  let boolMode := match payRep with
+    | .boolReg _ | .ctorTag _ [] => true
+    | .reg _ => wantsBool && LowerRegFacts.RegFact.isBit payload ∈
+        LowerRegFacts.atLoc p facts ⟨loc.helperLabel?, tgt, 0⟩
+    | _ => false
   if tb.stmts.isEmpty then
     if let .jmp _ args := tb.term then
       if args.isEmpty then
         if let some z := (LowerFold.edgeLits f tb 0).bind LowerFold.agree? then
           if z == (k == 0) then
-            return (⟨loc.helperLabel?, tgt, 0⟩, .ctorTag k [.reg payload, .erased])
+            return (⟨loc.helperLabel?, tgt, 0⟩,
+              .ctorTag k [LowerHelpers.okResultRep boolMode payload, .erased])
   some (⟨loc.helperLabel?, tgt, 0⟩, .joinedStep tag payload)
 
 /-- Prioritize join destinations with actual incoming IR edges. Preserve block order. -/
@@ -728,6 +767,8 @@ private def replay (source : MonoProgram) (p : Program) :
                     -- Both reservations precede descent into the recursive region.
                     let id ← node code loc vars .inline kont jpMap depth reuse
                     let resumeId ← node body loc [] .control kont [] depth
+                    if hasBoolCtorReturn [] [] 64 decl.body then
+                      modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
                     let mode := KontMode.loop (some (resumeId, dst)) (recursiveDests decl)
                     let callee ← replay source p fuel decl.body ⟨loc.helperLabel?, tgt, 0⟩ cm [] mode depth none
                     link id [callee]
@@ -754,6 +795,8 @@ private def replay (source : MonoProgram) (p : Program) :
                       return id
             let id ← node code loc vars .inline kont jpMap depth reuse
             let resumeId ← node body loc [] .ret kont [] depth
+            if hasBoolCtorReturn [] [] 64 decl.body then
+              modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
             let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
             let params := decl.params.zip reps
             let callee ← replay source p fuel decl.body loc params [] (.direct (some (resumeId, dst))) depth none
@@ -810,18 +853,19 @@ private def replay (source : MonoProgram) (p : Program) :
         let succ ← replay source p fuel body loc vars jpMap kont depth none
         link id [succ]
         return id
-      if let some (.ctorTag tag [.reg payload, .erased]) := vars.lookup? discr then
+      if let some (.ctorTag tag [payload, .erased]) := vars.lookup? discr then
         let blk ← blockAt p loc
         if let .jmp tgt args := blk.term then
           if blk.params.size == 2 && blk.stmts.isEmpty && loc.stmtIdx == 0 && args.isEmpty then
             if let some (_, ps, body) := alts.find? (fun a => a.1 == tag) then
               if ps.length == 2 then
-                let armVars := ps.zip [.reg payload, .erased] ++ vars.filter (fun q => !ps.contains q.1)
+                let armVars := ps.zip [payload, .erased] ++ vars.filter (fun q => !ps.contains q.1)
                 let succ ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
                 link id [succ]
                 let ctx ← context source p
                 let n ← requireSome "missing folded joined replay node" ctx.cert.nodes[id]?
-                unless LowerControl.checkFoldedJoinedStepCases ctx n do
+                unless LowerControl.checkFoldedJoinedStepCases ctx n ||
+                    LowerControl.checkFoldedBoolJoinedStepCases ctx n do
                   throw "replay folded joined cases rejected"
                 return id
       -- An inline return resumes at this location, which may hold the caller's jump.
@@ -944,7 +988,9 @@ private def replay (source : MonoProgram) (p : Program) :
       match kont with
       | .direct (some (resumeId, dst)) =>
         let rep ← requireSome "missing replay return value" (vars.lookup? v)
-        let (resumeLoc, resumeRep) := (joinedResume p loc rep).getD (loc, rep)
+        let wantsBool := resumeId ∈ (← get).boolResumes
+        let (resumeLoc, resumeRep) :=
+          (joinedResume p (← get).regFacts loc rep wantsBool).getD (loc, rep)
         inlineReturn resumeId dst resumeLoc resumeRep
         let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
@@ -952,7 +998,9 @@ private def replay (source : MonoProgram) (p : Program) :
       | .loop site _ =>
         if let some (resumeId, dst) := site then
           let rep ← requireSome "missing replay loop return" (vars.lookup? v)
-          let (resumeLoc, resumeRep) := (joinedResume p loc rep).getD (loc, rep)
+          let wantsBool := resumeId ∈ (← get).boolResumes
+          let (resumeLoc, resumeRep) :=
+            (joinedResume p (← get).regFacts loc rep wantsBool).getD (loc, rep)
           inlineReturn resumeId dst resumeLoc resumeRep
         node code loc vars .inline kont jpMap depth reuse
       | _ =>

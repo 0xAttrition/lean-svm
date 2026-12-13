@@ -9,6 +9,7 @@ Modular leaf lemmas for Bool constructor materialization and joined Bool paramet
 namespace LeanSVM.Compiler.LowerBoolMaterialize
 
 open LeanSVM SBPF Compiler Proofs LowerProofs LowerIRBridge LowerSource LowerSemantics LowerCertificate
+open LeanSVM.Compiler.LowerObservation
 open LeanSVM.Compiler.LowerValue LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerHelpers
 
 theorem bool_materialize_matches (r : VReg) (t : Nat) (st : IRState) (ht : t ≤ 1) :
@@ -86,6 +87,71 @@ theorem bool_reg_of_isBit_matches (fs : List RegFact) (r : VReg) (st : IRState) 
     rw [← hm]
     exact hbit
   exact ⟨hm, hw⟩
+
+/-- A nullary Bool constructor consumes exactly its matching immediate write. -/
+def checkBoolCtorMaterialize (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .layout && match n.srcCode, n.succs with
+  | .letBind dst (.ctor tag []) body, [j] =>
+    decide (tag ≤ 1) && match ctx.cert.nodes[j]? with
+    | some s =>
+      match action? ctx n s with
+      | some (.imm r w) =>
+        decide (w = UInt64.ofNat tag ∧ s.srcCode = body ∧ Flow n s) &&
+        decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) && decide (jpProtected ctx r s.jpMap) &&
+        decide (∃ p ∈ s.varMap, p.1 = dst) && s.varMap.all (fun p =>
+          if p.1 = dst then decide (p.2 = .boolReg r)
+          else decide (p ∈ n.varMap) && avoids r p.2)
+      | _ => false
+    | none => false
+  | _, _ => false
+
+theorem checkBoolCtorMaterialize_sound : RuleSound checkBoolCtorMaterialize := by
+  intro ctx n h
+  simp only [checkBoolCtorMaterialize, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  split at h
+  next dst tag body j hcode hsucc =>
+    obtain ⟨htag, h⟩ := Bool.and_eq_true_iff.mp h
+    have htag := of_decide_eq_true htag
+    split at h
+    next s hn =>
+      split at h
+      next r w ha =>
+        simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+        obtain ⟨⟨⟨⟨⟨rfl, hbody, hflow⟩, hjps⟩, hwrite⟩, _⟩, hvars⟩ := h
+        intro ks x ms ic cs hrel
+        obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+          hm, hh, hsp, hro, hv, hj⟩ := hrel
+        subst ms
+        rw [hc, hcode]
+        refine ⟨?_, ?_⟩
+        · intro y hstep
+          cases hstep
+        · intro code' env' k' mc' hstep
+          cases hstep with
+          | letVal heval =>
+            simp only [evalRhs, evalAtoms] at heval
+            cases heval
+            obtain ⟨hf', hb', hseg⟩ := action_run ha ic blk hf hb hblk hstmts
+            refine ⟨j, by simp [hsucc], s, ks, _, cs, hn, StackSegs.of_segs hseg cs, ?_⟩
+            refine ⟨body, env.bind dst (.ctor tag []), k, mc, rfl, hbody.symm, hflow.move hk,
+              hflow.depth hd, hf', hb', ⟨blk, hblk, rfl⟩, hm, hh, hsp, hro, ?_, ?_⟩
+            · intro p hp
+              have hpv := hvars p hp
+              by_cases he : p.1 = dst
+              · simp only [he, ↓reduceIte, decide_eq_true_eq] at hpv
+                rw [hpv]
+                exact ⟨.ctor tag [], by simp [MonoEnv.bind, he],
+                  bool_materialize_matches r tag ic.st htag⟩
+              · simp only [he, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hpv
+                obtain ⟨v, hev, hmatch⟩ := hv p hpv.1
+                exact ⟨v, by simpa [MonoEnv.bind, he] using hev,
+                  (bool_constImm_step r tag ic.st htag p.2 v hpv.2 hmatch).2.2⟩
+            · exact jp_write hwrite (jp_subset hjps hj) _
+          | letCall heval => simp [evalRhs, evalAtoms] at heval
+      next => contradiction
+    next => contradiction
+  next => contradiction
 
 end LeanSVM.Compiler.LowerBoolMaterialize
 

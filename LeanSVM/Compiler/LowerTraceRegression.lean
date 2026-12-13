@@ -3132,6 +3132,175 @@ theorem unmasked_zero_step_rejected :
 
 end Step98e2eZeroStep
 
+namespace Step98f3a
+
+/-- Nullary Bool values and scalar comparison bits share one folded SvmStep join. -/
+def boolReturn (tag : Nat) : MonoCode :=
+  .letBind 50 (.ctor tag []) (.letBind 51 (.ctor 0 [.var 50, .erased]) (.ret 51))
+
+def scalarResult (w : UInt64) : MonoCode := .letBind 60 (.atom (.lit (.uint64 w))) (.ret 60)
+
+def source : MonoProgram :=
+  ⟨`foldedBoolEntry, [⟨`foldedBoolEntry, [0],
+    .letBind 2 (.app `foldedBoolHelper [.var 0, .erased])
+      (.cases 2 [(0, [3, 4], .cases 3
+        [(0, [], scalarResult 10), (1, [], scalarResult 11)] none)] none)⟩,
+    ⟨`foldedBoolHelper, [0, 1], .cases 0 [(0, [], boolReturn 0)] (some
+      (.cases 0 [(1, [], boolReturn 1)] (some
+        (.letBind 42 (.app `UInt64.decEq [.var 0, .var 0])
+          (.letBind 51 (.ctor 0 [.var 42, .erased]) (.ret 51))))))⟩]⟩
+
+def target : Program :=
+  { entry := { name := "foldedBoolEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 6 #[] 7 #[] },
+      { id := 6, stmts := #[.constImm 17 0, .constImm 18 0], term := .jmp 5 #[18, 17] },
+      { id := 7, term := .brCmpImm .eq 0 1 9 #[] 10 #[] },
+      { id := 9, stmts := #[.constImm 26 1, .constImm 27 0], term := .jmp 5 #[27, 26] },
+      { id := 10, stmts := #[.cmp .eq 36 0 0, .constImm 37 0], term := .jmp 5 #[37, 36] },
+      { id := 5, params := #[11, 12], term := .jmp 8 #[] },
+      { id := 8, term := .brCmpImm .eq 12 0 11 #[] 12 #[] },
+      { id := 11, stmts := #[.constImm 40 10], term := .ret 40 },
+      { id := 12, stmts := #[.constImm 41 11], term := .ret 41 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98f3a_evidence" : term => do
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "Step98f3a folded Bool replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def evidence : LowerEvidence := step98f3a_evidence
+
+theorem folded_bool_replay :
+    LowerTrace.emitRaw source.entry target source [] = .ok evidence := by
+  kernel_refl_before
+
+theorem folded_bool_exactHost :
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert .exactHost = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert .allocationCursor = true ∧
+    LowerEndToEnd.validateLowerProgram source [] target evidence.lowerCert = true := by
+  decide +kernel
+
+theorem folded_bool_nodes :
+    let ctx : LowerCtx := ⟨source, [], target, evidence.lowerCert⟩
+    ctx.cert.nodes.toList.all (LowerABIEndToEnd.validateLowerNodeABI ctx) = true ∧
+    ctx.cert.nodes.toList.all (LowerEndToEnd.validateLowerNodeFacts ctx) = true ∧
+    ctx.cert.nodes.toList.any (LowerControl.checkFoldedBoolJoinedStepCases ctx) = true ∧
+    (ctx.cert.nodes.toList.filter (LowerBoolMaterialize.checkBoolCtorMaterialize ctx)).length = 2 ∧
+    ctx.cert.nodes.toList.any (fun n => n.varMap.lookup? 3 == some (.boolReg 12)) = true := by
+  decide +kernel
+
+/-- Scalar 0/1 folded joins keep scalar `.reg` payloads even when branched with `.cases` then returned. -/
+def scalarBitSource : MonoProgram :=
+  ⟨`foldedEntry, [
+    ⟨`foldedEntry, [0],
+      .letBind 2 (.app `foldedHelper [.var 0, .erased])
+        (.cases 2 [(0, [3, 4], .cases 3 [(0, [], .ret 3), (1, [], .ret 3)] none),
+          (1, [5, 6], .ret 5)] none)⟩,
+    ⟨`foldedHelper, [0, 1], .cases 0 [(0, [], Step98a.returning 17 0)]
+      (some (Step98a.returning 26 1))⟩]⟩
+
+def scalarBitTarget : Program :=
+  { entry := { name := "foldedEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 6 #[] 7 #[] },
+      { id := 6, stmts := #[.constImm 17 0, .constImm 18 0], term := .jmp 5 #[18, 17] },
+      { id := 7, stmts := #[.constImm 26 1, .constImm 27 0], term := .jmp 5 #[27, 26] },
+      { id := 5, params := #[11, 12], stmts := #[], term := .jmp 8 #[] },
+      { id := 8, term := .brCmpImm .eq 12 0 10 #[] 11 #[] },
+      { id := 10, term := .ret 12 },
+      { id := 11, term := .ret 12 },
+      { id := 9, stmts := #[.constImm 30 99], term := .ret 30 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98f3a_scalar_bit_evidence" : term => do
+  match LowerTrace.emitRaw scalarBitSource.entry scalarBitTarget scalarBitSource [] with
+  | .error msg => throwError "Step98f3a scalar 0/1 replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def scalarBitEvidence : LowerEvidence := step98f3a_scalar_bit_evidence
+
+theorem scalar_bit_replay :
+    LowerTrace.emitRaw scalarBitSource.entry scalarBitTarget scalarBitSource [] = .ok scalarBitEvidence := by
+  kernel_refl_before
+
+theorem scalar_bit_stays_scalar :
+    LowerABIEndToEnd.validateLowerProgramABI scalarBitSource [] scalarBitTarget
+      scalarBitEvidence.lowerCert .exactHost = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI scalarBitSource [] scalarBitTarget
+      scalarBitEvidence.lowerCert .allocationCursor = true ∧
+    LowerEndToEnd.validateLowerProgram scalarBitSource [] scalarBitTarget
+      scalarBitEvidence.lowerCert = true ∧
+    scalarBitEvidence.lowerCert.nodes.toList.any (fun n => n.varMap.lookup? 3 == some (.reg 12)) = true := by
+  decide +kernel
+
+/-- The same syntax gate rejects both a non-Bool constructor (even with matching `.eqImm`) and an unverified scalar. -/
+theorem invalid_bool_payloads :
+    LowerHelpers.checkPayloadReturn true [.eqImm 36 2] (.ctorTag 2 []) 36 = false ∧
+    LowerHelpers.checkPayloadReturn true [] (.reg 36) 36 = false ∧
+    LowerHelpers.checkPayloadReturn true [.isBit 36] (.reg 36) 36 = true := by
+  decide +kernel
+
+/-- Remove the comparison's bit proof while keeping the same return registers and join. -/
+def nonbitTarget : Program :=
+  { target with entry.blocks := target.entry.blocks.map fun b =>
+    if b.id == 10 then { b with stmts := #[.mov 36 0, .constImm 37 0] } else b }
+
+/-- The Bool-return checker itself rejects the unverified scalar at the join edge. -/
+theorem nonbit_join_return_rejected :
+    let ctx : LowerCtx := ⟨source, [], nonbitTarget, evidence.lowerCert⟩
+    let returns := ctx.cert.nodes.toList.filter fun n => n.irLoc.blockId == 10 && n.irLoc.stmtIdx == 1 &&
+      match n.srcCode with | .ret _ => true | _ => false
+    returns.isEmpty = false ∧ returns.all (fun n =>
+      !LowerABIEndToEnd.InlineLift.checkBoolJoinedStepReturn ctx n
+        (LowerRegFacts.atLoc nonbitTarget (LowerRegFacts.computeRegFacts nonbitTarget) n.irLoc) &&
+      !LowerABIEndToEnd.validateLowerNodeABI ctx n && !LowerABIEndToEnd.checkABICoreFacts ctx n &&
+      !LowerEndToEnd.validateLowerNodeFacts ctx n) = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI source [] nonbitTarget evidence.lowerCert .exactHost = false ∧
+    LowerEndToEnd.validateLowerProgram source [] nonbitTarget evidence.lowerCert = false := by
+  decide +kernel
+
+/-- Change the live nullary payload to tag 2 WITH matching immediate 2 to isolate the tag bound. -/
+def tagTwoTarget : Program :=
+  { target with entry.blocks := target.entry.blocks.map fun b =>
+    if b.id == 6 then { b with stmts := #[.constImm 17 2, .constImm 18 0] }
+    else if b.id == 9 then { b with stmts := #[.constImm 26 2, .constImm 27 0] }
+    else b }
+
+def tagTwoCert : LowerCert :=
+  { evidence.lowerCert with nodes := evidence.lowerCert.nodes.map fun n =>
+    { n with varMap := n.varMap.map fun q =>
+      if q.1 == 51 && n.irLoc.blockId == 6 then (51, .ctorTag 0 [.ctorTag 2 [], .erased]) else q } }
+
+theorem tag_two_join_return_rejected :
+    let ctx : LowerCtx := ⟨source, [], tagTwoTarget, tagTwoCert⟩
+    let returns := ctx.cert.nodes.toList.filter fun n => n.irLoc.blockId == 6 && n.irLoc.stmtIdx == 1 &&
+      match n.srcCode with | .ret _ => true | _ => false
+    returns.isEmpty = false ∧ returns.all (fun n =>
+      let facts := LowerRegFacts.atLoc tagTwoTarget (LowerRegFacts.computeRegFacts tagTwoTarget) n.irLoc
+      (LowerRegFacts.RegFact.eqImm 17 2 ∈ facts) &&
+      !LowerABIEndToEnd.InlineLift.checkBoolJoinedStepReturn ctx n facts &&
+      !LowerABIEndToEnd.validateLowerNodeABI ctx n && !LowerABIEndToEnd.checkABICoreFacts ctx n &&
+      !LowerEndToEnd.validateLowerNodeFacts ctx n) = true := by
+  decide +kernel
+
+/-- Bool materialization rejects tag 2 even when the emitted `.constImm` matches immediate 2. -/
+theorem tag_two_materialization_rejected :
+    let ctx : LowerCtx := ⟨source, [], target, evidence.lowerCert⟩
+    let badCtx : LowerCtx := ⟨source, [], tagTwoTarget, evidence.lowerCert⟩
+    let bindings := ctx.cert.nodes.toList.filter (LowerBoolMaterialize.checkBoolCtorMaterialize ctx)
+    bindings.isEmpty = false ∧ bindings.all (fun n =>
+      let bad := { n with srcCode := match n.srcCode with
+        | .letBind dst (.ctor _ []) body => .letBind dst (.ctor 2 []) body
+        | code => code }
+      !LowerBoolMaterialize.checkBoolCtorMaterialize badCtx bad &&
+      !LowerABIEndToEnd.validateLowerNodeABI badCtx bad &&
+      !LowerABIEndToEnd.checkABICoreFacts badCtx bad &&
+      !LowerEndToEnd.validateLowerNode badCtx bad) = true := by
+  decide +kernel
+
+end Step98f3a
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
