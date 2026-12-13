@@ -154,8 +154,8 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
     let fitsSlice : (LowerScalar.Shape × VReg × VReg) → Bool := fun (sh, a, b) =>
       ss.take sh.len == sh.stmts a b (LowerScalar.slot ss 0) (LowerScalar.slot ss 1)
         (LowerScalar.slot ss 2) (LowerScalar.slot ss 3) (LowerScalar.slot ss (sh.len - 1))
-    let some (sh, _, _) := LowerScalar.plan true vars fn args <|>
-        LowerScalar.plan false vars fn args <|> candidates.find? fitsSlice
+    let ordinary := [LowerScalar.plan true vars fn args, LowerScalar.plan false vars fn args].filterMap id
+    let some (sh, _, _) := ordinary.find? fitsSlice <|> candidates.find? fitsSlice
       | throw s!"unsupported replay application: {fn} {repr args}"
     let rd := LowerScalar.slot ss (sh.len - 1)
     return (.scalar, .reg rd, advance loc sh.len)
@@ -238,15 +238,12 @@ theorem indexedMemo_lookup_eq (entries : List (ReplayKey × Nat)) (key : ReplayK
 /-- Stable deduplication for untrusted inference, indexed by the complete fact. -/
 private def uniqueFacts (fs : List LowerRegFacts.RegFact) : List LowerRegFacts.RegFact := Id.run do
   let size := fs.foldl (fun size fact => max size (fact.reg + 1)) 0
-  let mut seen : Array (List (Option UInt64)) := Array.replicate size []
+  let mut seen : Array (List LowerRegFacts.RegFact) := Array.replicate size []
   let mut out := #[]
   for fact in fs do
-    let value := match fact with
-      | .eqImm _ w => some w
-      | .isBit _ => none
     let values := seen[fact.reg]?.getD []
-    if !values.contains value then
-      seen := seen.set! fact.reg (value :: values)
+    if !values.contains fact then
+      seen := seen.set! fact.reg (fact :: values)
       out := out.push fact
   return out.toList
 

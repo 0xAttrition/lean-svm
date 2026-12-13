@@ -740,7 +740,7 @@ theorem findEqImm_sound {fs w r st} (hf : FactsHold fs st)
   | nil => simp [findEqImm] at h
   | cons f fs ih =>
     cases f with
-    | isBit a =>
+    | isBit a | masked a _ =>
       exact ih (fun f hm => hf f (List.mem_cons_of_mem _ hm)) (by simpa [findEqImm] using h)
     | eqImm a v =>
       by_cases he : v = w
@@ -806,16 +806,72 @@ theorem regsWithFacts_sound {fs m env st atom r}
     subst g
     exact hf f hmem
 
+def narrowCmpRows (t : String) (m : Mk) : List (Lean.Name × Mk × CmpOp) :=
+  [(wn t "lt", m, .ult), (wn t "decLt", m, .ult),
+   (wn t "le", m, .ule), (wn t "decLe", m, .ule),
+   (wn t "eq", m, .eq), (wn t "beq", m, .eq), (wn t "decEq", m, .eq)]
+
+/-- Direct comparisons require both operands to have the primitive's width. -/
+def narrowCmpSpecs : List (Lean.Name × Mk × CmpOp) :=
+  [(`Bool.beq, .m1, .eq), (`Bool.decEq, .m1, .eq)] ++
+    narrowCmpRows "UInt8" .m8 ++ narrowCmpRows "UInt16" .m16 ++ narrowCmpRows "UInt32" .m32
+
+theorem narrowCmpSpecs_ok : ∀ r ∈ narrowCmpSpecs,
+    (binSpecs false).lookup r.1 = some (.cmpM r.2.1 r.2.2) := by
+  simp only [narrowCmpSpecs, narrowCmpRows, List.forall_mem_append, List.forall_mem_cons,
+    List.not_mem_nil, false_imp_iff, implies_true, and_true]
+  repeat' constructor
+  all_goals rfl
+
+theorem narrowCmp_direct_sound {st : IRState} {a b m op}
+    (ha : st.vregs a &&& m.val = st.vregs a) (hb : st.vregs b &&& m.val = st.vregs b) :
+    (Shape.cmp64 op).out (st.vregs a) (st.vregs b) =
+      (Shape.cmpM m op).out (st.vregs a) (st.vregs b) := by
+  simp [Shape.out, ha, hb]
+
+def narrowCmpPlans (fs : List RegFact) (vars : VarMap) (fn : Lean.Name) (x y : MonoAtom) :
+    List (Shape × VReg × VReg) :=
+  match narrowCmpSpecs.lookup fn with
+  | none => []
+  | some (m, op) =>
+    ((regsWithFacts fs vars x).filter (fun a => hasMask fs a m.val)).flatMap fun a =>
+      ((regsWithFacts fs vars y).filter (fun b => hasMask fs b m.val)).map fun b =>
+        (.cmp64 op, a, b)
+
+theorem narrowCmpPlans_sound {fs vars env st fn x y sh a b}
+    (hf : FactsHold fs st)
+    (hv : ∀ p ∈ vars, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (hp : (sh, a, b) ∈ narrowCmpPlans fs vars fn x y) :
+    ∃ xs, evalAtoms env [x, y] = some xs ∧
+      ∀ ro mc, evalPrim ro fn xs mc = .val (.scalar (sh.out (st.vregs a) (st.vregs b))) mc := by
+  unfold narrowCmpPlans at hp
+  cases hs : narrowCmpSpecs.lookup fn with
+  | none => simp [hs] at hp
+  | some spec =>
+    obtain ⟨m, op⟩ := spec
+    rw [hs] at hp
+    obtain ⟨ra, hra, hr⟩ := List.mem_flatMap.mp hp
+    obtain ⟨rb, hrb, he⟩ := List.mem_map.mp hr
+    cases he
+    obtain ⟨hra, hma⟩ := List.mem_filter.mp hra
+    obtain ⟨hrb, hmb⟩ := List.mem_filter.mp hrb
+    refine ⟨[.scalar (st.vregs a), .scalar (st.vregs b)], ?_, ?_⟩
+    · simp [evalAtoms, regsWithFacts_sound hf hv hra, regsWithFacts_sound hf hv hrb]
+    intro ro mc
+    rw [narrowCmp_direct_sound (hasMask_sound hf hma) (hasMask_sound hf hmb)]
+    exact eval_bin false ro fn _ (narrowCmpSpecs_ok _ (lookup_mem _ _ _ hs)) _ _ mc
+
 /-- All operand plans are checked against the actual slice before selecting a register. -/
 def planWithFacts (production : Bool) (fs : List RegFact) (m : VarMap) (fn : Lean.Name) :
     List MonoAtom → List (Shape × VReg × VReg)
   | [x] => match (unSpecs production).lookup fn with
     | some sh => (regsWithFacts fs m x).map (fun a => (sh, a, a))
     | none => []
-  | [x, y] => match (binSpecs production).lookup fn with
+  | [x, y] => narrowCmpPlans fs m fn x y ++
+    (match (binSpecs production).lookup fn with
     | some sh => (regsWithFacts fs m x).flatMap fun a =>
         (regsWithFacts fs m y).map (fun b => (sh, a, b))
-    | none => []
+    | none => [])
   | _ => []
 
 theorem planWithFacts_sound {production fs m env st args fn sh a b}
@@ -836,7 +892,9 @@ theorem planWithFacts_sound {production fs m env st args fn sh a b}
       exact ⟨_, by simp [evalAtoms, regsWithFacts_sound hf hv hr],
         fun ro mc => eval_un production ro fn _ hs _ _ mc⟩
   | [x, y] =>
-    simp only [planWithFacts] at hp
+    simp only [planWithFacts, List.mem_append] at hp
+    rcases hp with hp | hp
+    · exact narrowCmpPlans_sound hf hv hp
     cases hs : (binSpecs production).lookup fn with
     | none => simp [hs] at hp
     | some sh' =>
@@ -1269,3 +1327,5 @@ end LeanSVM.Compiler.LowerScalar
 
 #print axioms LeanSVM.Compiler.LowerScalar.regOfWithFacts_sound
 #print axioms LeanSVM.Compiler.LowerScalar.checkScalarFacts_sound
+
+#print axioms LeanSVM.Compiler.LowerScalar.narrowCmpPlans_sound

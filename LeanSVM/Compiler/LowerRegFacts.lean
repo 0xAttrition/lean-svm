@@ -9,19 +9,22 @@ open LeanSVM SBPF Compiler Proofs LowerProofs LowerIRBridge LowerCertificate
 inductive RegFact where
   | eqImm (r : VReg) (w : UInt64)
   | isBit (r : VReg)
+  | masked (r : VReg) (mask : UInt64)
   deriving DecidableEq, BEq, ReflBEq, LawfulBEq, Repr
 
 def RegFact.reg : RegFact → VReg
-  | .eqImm r _ | .isBit r => r
+  | .eqImm r _ | .isBit r | .masked r _ => r
 
 def RegFact.atReg : RegFact → VReg → RegFact
   | .eqImm _ w, r => .eqImm r w
   | .isBit _, r => .isBit r
+  | .masked _ m, r => .masked r m
 
 def RegFact.Holds (f : RegFact) (st : IRState) : Prop :=
   match f with
   | .eqImm r w => st.vregs r = w
   | .isBit r => st.vregs r = 0 ∨ st.vregs r = 1
+  | .masked r m => st.vregs r &&& m = st.vregs r
 
 def FactsHold (fs : List RegFact) (st : IRState) : Prop :=
   ∀ f ∈ fs, f.Holds st
@@ -35,12 +38,88 @@ def known (r : VReg) (w : UInt64) : List RegFact :=
 def copyFacts (fs : List RegFact) (d s : VReg) : List RegFact :=
   (fs.filter (fun f => f.reg == s)).map (fun f => f.atReg d)
 
+/-- Widen checked masks, also reusing the existing constant and bit assertions. -/
+def hasMask (fs : List RegFact) (r : VReg) (m : UInt64) : Bool :=
+  fs.any fun
+    | .masked r' m' => r' == r && (m' &&& m == m')
+    | .eqImm r' w => r' == r && (w &&& m == w)
+    | .isBit r' => r' == r && (1 &&& m == 1)
+
+theorem mask_widen {v small big : UInt64} (hv : v &&& small = v)
+    (hm : small &&& big = small) : v &&& big = v := by
+  calc
+    v &&& big = (v &&& small) &&& big := by rw [hv]
+    _ = v := by rw [UInt64.and_assoc, hm, hv]
+
+theorem hasMask_sound {fs r m st} (hf : FactsHold fs st)
+    (hm : hasMask fs r m = true) : st.vregs r &&& m = st.vregs r := by
+  obtain ⟨f, hmem, hm⟩ := List.any_eq_true.mp hm
+  have hh := hf f hmem
+  cases f with
+  | masked a w =>
+    obtain ⟨rfl, hw⟩ : a = r ∧ w &&& m = w := by simpa [hasMask] using hm
+    exact mask_widen hh hw
+  | eqImm a w =>
+    obtain ⟨rfl, hw⟩ : a = r ∧ w &&& m = w := by simpa using hm
+    change st.vregs a = w at hh
+    simpa [hh] using hw
+  | isBit a =>
+    obtain ⟨rfl, hw⟩ : a = r ∧ (1 : UInt64) &&& m = 1 := by simpa using hm
+    rcases hh with hh | hh
+    · simp [hh]
+    · simpa [hh] using hw
+
+/-- Only one, strongest canonical mask is emitted for an AND result. -/
+def andFacts (d : VReg) (p : UInt64 → Bool) : List RegFact :=
+  (([1, 0xff, 0xffff, 0xffffffff] : List UInt64).find? p).toList.map (.masked d)
+
+def loadMask : MemSize → Option UInt64
+  | .b1 => some 0xff
+  | .b2 => some 0xffff
+  | .b4 => some 0xffffffff
+  | .b8 => none
+
+theorem load_mask {sz m} (hm : loadMask sz = some m) (mem : UInt64 → UInt8) (addr : UInt64) :
+    loadBytes mem addr sz &&& m = loadBytes mem addr sz := by
+  have hb := (VRange.forMemSize_sound mem addr sz).2
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and]
+  cases sz with
+  | b1 =>
+    cases hm
+    change (loadBytes mem addr .b1).toNat &&& (2 ^ 8 - 1) = _
+    apply Nat.and_two_pow_sub_one_of_lt_two_pow
+    change (loadBytes mem addr .b1).toNat ≤ 255 at hb
+    omega
+  | b2 =>
+    cases hm
+    change (loadBytes mem addr .b2).toNat &&& (2 ^ 16 - 1) = _
+    apply Nat.and_two_pow_sub_one_of_lt_two_pow
+    change (loadBytes mem addr .b2).toNat ≤ 65535 at hb
+    omega
+  | b4 =>
+    cases hm
+    change (loadBytes mem addr .b4).toNat &&& (2 ^ 32 - 1) = _
+    apply Nat.and_two_pow_sub_one_of_lt_two_pow
+    change (loadBytes mem addr .b4).toNat ≤ 4294967295 at hb
+    omega
+  | b8 => cases hm
+
+theorem andFacts_sound {d p st} (h : ∀ m, p m = true → st.vregs d &&& m = st.vregs d) :
+    FactsHold (andFacts d p) st := by
+  intro f hf
+  obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
+  exact h m (List.find?_some (Option.mem_toList.mp hm))
+
 def transferStmt (fs : List RegFact) (s : Stmt) : List RegFact :=
   let kept := kill s.defReg? fs
   match s with
   | .constImm d w => kept ++ known d w
   | .mov d r => kept ++ copyFacts fs d r
   | .cmp _ d _ _ => kept ++ [.isBit d]
+  | .load sz d _ _ | .loadStack sz d _ => kept ++ (loadMask sz).toList.map (.masked d)
+  | .binImm .and64 d _ imm => kept ++ andFacts d (fun m => signExt32 imm == m)
+  | .binOp .and64 d l r => kept ++ andFacts d (fun m => hasMask fs l m || hasMask fs r m)
   | _ => kept
 
 def transferBlock (fs : List RegFact) (ss : List Stmt) : List RegFact :=
@@ -107,6 +186,35 @@ theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
     split
     · exact Or.inr rfl
     · exact Or.inl rfl
+  | load sz d base off | loadStack sz d off =>
+    cases he
+    apply append_sound hk
+    intro f hf
+    obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
+    simpa only [RegFact.Holds, IRState.setVReg_same] using
+      load_mask (Option.mem_toList.mp hm) _ _
+  | binImm op d a imm =>
+    cases op
+    all_goals try exact hk
+    cases he
+    apply append_sound hk
+    apply andFacts_sound
+    intro m hm
+    have hm : signExt32 imm = m := by simpa using hm
+    simp [IRState.setVReg_same, evalBinImm, BinOp.is32, BinOp.toAluOp,
+      evalAlu64, hm, UInt64.and_assoc]
+  | binOp op d l r =>
+    cases op
+    all_goals try exact hk
+    cases he
+    apply append_sound hk
+    apply andFacts_sound
+    intro m hm
+    simp only [IRState.setVReg_same]
+    change (st.vregs l &&& st.vregs r) &&& m = st.vregs l &&& st.vregs r
+    rcases Bool.or_eq_true_iff.mp hm with hl | hr
+    · rw [UInt64.and_comm (st.vregs l), UInt64.and_assoc, hasMask_sound h hl]
+    · rw [UInt64.and_assoc, hasMask_sound h hr]
   | _ => exact hk
 
 theorem host_sound {fs : List RegFact} {st : IRState} {d rv mem}
@@ -456,3 +564,5 @@ end LeanSVM.Compiler.LowerRegFacts
 #print axioms LeanSVM.Compiler.LowerRegFacts.edge_sound
 #print axioms LeanSVM.Compiler.LowerRegFacts.IRStep_preserves_facts
 #print axioms LeanSVM.Compiler.LowerRegFacts.StackSegs_preserves_facts
+
+#print axioms LeanSVM.Compiler.LowerRegFacts.hasMask_sound

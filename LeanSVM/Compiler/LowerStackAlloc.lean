@@ -265,6 +265,7 @@ theorem allocSize?_sound {fs m a bytes env st}
       obtain ⟨fact, hmem, heq⟩ := List.exists_of_findSome?_eq_some hs
       cases fact with
       | isBit r => contradiction
+      | masked r m => contradiction
       | eqImm r' w =>
         dsimp only at heq
         split at heq

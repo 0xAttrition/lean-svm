@@ -2890,6 +2890,162 @@ theorem nonerased_state_rejected :
 
 end Step98e3
 
+namespace Step98e2e
+
+open LowerRegFacts LowerScalar
+
+/-- A real narrow memory primitive followed by one comparison instruction. -/
+def loadSource (loadFn : Lean.Name) (cmpFn : Lean.Name) : MonoProgram :=
+  ⟨`narrowEntry, [⟨`narrowEntry, [0],
+    .letBind 4 (.app loadFn [.var 0, .erased])
+      (.cases 4 [(0, [1, 5],
+        .letBind 2 (.atom (.lit (.uint64 7)))
+          (.letBind 3 (.app cmpFn [.var 1, .var 2]) (.ret 3)))] none)⟩]⟩
+
+def loadTarget (sz : SBPF.MemSize) : Program :=
+  { entry := { name := "narrowEntry", params := #[0], blocks := #[{
+      id := 0, stmts := #[.load sz 1 0 0, .constImm 2 7, .cmp .eq 3 1 2], term := .ret 3 }] }
+    rodata := ByteArray.empty }
+
+def byteSource := loadSource `LeanSVM.rawLoadU8 `UInt8.decEq
+
+def maskSource : MonoProgram :=
+  ⟨`narrowEntry, [⟨`narrowEntry, [0],
+    .letBind 4 (.atom (.lit (.uint64 0xffff)))
+      (.letBind 1 (.app `UInt64.land [.var 0, .var 4])
+        (.letBind 2 (.atom (.lit (.uint64 7)))
+          (.letBind 3 (.app `UInt16.decLt [.var 1, .var 2]) (.ret 3))))⟩]⟩
+
+def maskTarget : Program :=
+  { entry := { name := "narrowEntry", params := #[0], blocks := #[{
+      id := 0, stmts := #[.constImm 4 0xffff, .binOp .and64 1 0 4,
+        .constImm 2 7, .cmp .ult 3 1 2], term := .ret 3 }] }
+    rodata := ByteArray.empty }
+
+def paramSource (fn : Lean.Name) : MonoProgram :=
+  ⟨`narrowEntry, [⟨`narrowEntry, [0],
+    .letBind 2 (.atom (.lit (.uint64 7)))
+      (.letBind 3 (.app fn [.var 0, .var 2]) (.ret 3))⟩]⟩
+
+def paramTarget : Program :=
+  { entry := { name := "narrowEntry", params := #[0], blocks := #[{
+      id := 0, stmts := #[.constImm 2 7, .cmp .eq 3 0 2], term := .ret 3 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "narrow_evidence" k:ident : term => do
+  let (source, target) := match k.getId with
+    | `byte => (byteSource, loadTarget .b1)
+    | `mask => (maskSource, maskTarget)
+    | `param => (paramSource `UInt64.decEq, paramTarget)
+    | _ => (loadSource `LeanSVM.rawLoadU16 `UInt16.decEq, loadTarget .b2)
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "narrow comparison replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def byteEvidence : LowerEvidence := narrow_evidence byte
+def maskEvidence : LowerEvidence := narrow_evidence mask
+def paramEvidence : LowerEvidence := narrow_evidence param
+def halfEvidence : LowerEvidence := narrow_evidence half
+
+theorem byte_emitRaw :
+    LowerTrace.emitRaw byteSource.entry (loadTarget .b1) byteSource [] = .ok byteEvidence := by
+  kernel_refl_before
+
+theorem mask_emitRaw :
+    LowerTrace.emitRaw maskSource.entry maskTarget maskSource [] = .ok maskEvidence := by
+  kernel_refl_before
+
+theorem byte_validated :
+    LowerABIEndToEnd.validateLowerProgramABI byteSource [] (loadTarget .b1)
+      byteEvidence.lowerCert .exactHost = true := by
+  decide +kernel
+
+theorem mask_validated :
+    LowerABIEndToEnd.validateLowerProgramABI maskSource [] maskTarget
+      maskEvidence.lowerCert .exactHost = true := by
+  decide +kernel
+
+/-- Change only the comparison primitive, retaining the independently replayed node layout. -/
+def changeCmp : MonoCode → MonoCode
+  | .letBind x (.app _ args) body => .letBind x (.app `UInt8.decEq args) body
+  | code => code
+
+def paramCert : LowerCert :=
+  { paramEvidence.lowerCert with nodes := paramEvidence.lowerCert.nodes.map fun n =>
+      { n with srcCode := match n.srcCode with
+          | .letBind 2 rhs body => .letBind 2 rhs (changeCmp body)
+          | code => changeCmp code } }
+
+def halfBody : MonoCode → MonoCode
+  | .letBind 2 rhs body => .letBind 2 rhs (changeCmp body)
+  | code => changeCmp code
+
+/-- Preserve the fixture's load/cases prefix while replacing its comparison. -/
+def halfCode : MonoCode → MonoCode
+  | .letBind 4 rhs (.cases 4 [(0, ps, body)] none) =>
+    .letBind 4 rhs (.cases 4 [(0, ps, halfBody body)] none)
+  | .cases 4 [(0, ps, body)] none => .cases 4 [(0, ps, halfBody body)] none
+  | code => halfBody code
+
+def halfCert : LowerCert :=
+  { halfEvidence.lowerCert with nodes := halfEvidence.lowerCert.nodes.map fun n =>
+      { n with srcCode := halfCode n.srcCode } }
+
+def paramCtx : LowerCtx := ⟨paramSource `UInt8.decEq, [], paramTarget, paramCert⟩
+def halfCtx : LowerCtx := ⟨loadSource `LeanSVM.rawLoadU16 `UInt8.decEq, [], loadTarget .b2, halfCert⟩
+
+def cmpNode (ctx : LowerCtx) : LowerNode :=
+  (ctx.cert.nodes.toList.find? (fun n => n.rule == .scalar)).getD
+    ⟨0, .unreach, ⟨none, 0, 0⟩, [], [], none, .scalar, [], .direct none⟩
+
+def exactHostIsolated (ctx : LowerCtx) : Bool :=
+  checkRegFacts ctx.target (computeRegFacts ctx.target) &&
+  LowerSource.checkMonoProgram ctx.source && checkProgramCFG ctx.target &&
+  OptimizeProofs.certifyLoweredProg ctx.target &&
+  checkRodataCert ctx.target ctx.target.rodataTables &&
+  LowerABIEndToEnd.checkFunctionKinds ctx.target &&
+  LowerABIEndToEnd.checkRootBindingABI ctx.source ctx.rodata ctx.target ctx.cert &&
+  LowerHelperABI.checkNodeLinksABI ctx &&
+  (ctx.cert.nodes.toList.filter (fun n => n.rule != .scalar)).all (fun n =>
+    LowerABIEndToEnd.validateLowerNodeABI ctx n &&
+      LowerABIEndToEnd.checkABICoreFacts ctx n .exactHost)
+
+theorem unmasked_rejected :
+    hasMask (atLoc paramTarget (computeRegFacts paramTarget) (cmpNode paramCtx).irLoc) 0 0xff = false ∧
+    checkScalarFacts paramCtx (cmpNode paramCtx) = false ∧
+    LowerABIEndToEnd.validateLowerNodeABI paramCtx (cmpNode paramCtx) = false ∧
+    LowerABIEndToEnd.checkABICoreFacts paramCtx (cmpNode paramCtx) .exactHost = false ∧
+    exactHostIsolated paramCtx = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI paramCtx.source [] paramTarget paramCert .exactHost = false := by
+  decide +kernel
+
+theorem wrong_width_rejected :
+    hasMask (atLoc (loadTarget .b2) (computeRegFacts (loadTarget .b2)) (cmpNode halfCtx).irLoc) 1 0xff = false ∧
+    checkScalarFacts halfCtx (cmpNode halfCtx) = false ∧
+    LowerABIEndToEnd.validateLowerNodeABI halfCtx (cmpNode halfCtx) = false ∧
+    LowerABIEndToEnd.checkABICoreFacts halfCtx (cmpNode halfCtx) .exactHost = false ∧
+    exactHostIsolated halfCtx = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI halfCtx.source [] (loadTarget .b2) halfCert .exactHost = false := by
+  decide +kernel
+
+/-- Canonical facts remain small and propagate through copies and destructive writes. -/
+theorem mask_fact_transfers :
+    transferStmt [] (.loadStack .b4 1 (-4)) = [.masked 1 0xffffffff] ∧
+    transferStmt [] (.binImm .and64 1 0 0xff) = [.masked 1 0xff] ∧
+    transferStmt [.masked 0 0xff] (.binOp .and64 0 0 2) = [.masked 0 0xff] ∧
+    transferStmt [.eqImm 0 0xffff] (.binOp .and64 1 2 0) =
+      [.eqImm 0 0xffff, .masked 1 0xffff] ∧
+    transferStmt [.masked 0 0xff] (.mov 1 0) = [.masked 0 0xff, .masked 1 0xff] ∧
+    transferStmt [.masked 1 0xff] (.constImm 1 7) = [.eqImm 1 7] ∧
+    hasMask [.masked 0 0xff] 0 0xffff = true ∧
+    hasMask [.isBit 0] 0 0xff = true ∧
+    hasMask [.eqImm 0 7] 0 0xff = true ∧
+    hasMask (transferStmt [] (.cmp .eq 1 0 2)) 1 1 = true := by
+  decide
+
+end Step98e2e
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -3109,3 +3265,12 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.wrong_offset_rejected
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.unknown_register_rejected
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.nonerased_state_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.byte_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.mask_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.byte_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.mask_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.unmasked_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.wrong_width_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.mask_fact_transfers
