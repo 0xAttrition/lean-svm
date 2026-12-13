@@ -401,23 +401,31 @@ lake exe lean-svm build MyProtocol MyProtocol.entrypoint -o target/my_protocol.s
 
 ---
 
-## 5. Modular Proof Architecture & Small-Model Throughput Rules
+## 5. How to Prove Fast at Scale (Modular Architecture, Build Reuse & Small-Model Throughput)
 
-Design every verification effort so each unit fits a **small, fast prover** (e.g., local Qwen4 / 3B-active MoE). Sizing for a small model is a forcing function for clean boundaries, fast incremental builds, and high review velocity.
+Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-active MoE). Small-model sizing forces clean module boundaries, minimal import cones, fast incremental builds, and high review velocity.
 
-1. **Strict unit sizing (no monoliths):**
-   - Keep each leaf proof file to **200–500 lines** (`<15s` `lean` check; hard split trigger at `>60s` compile or `>1,000` lines).
-   - Keep each `private theorem` / helper to **<60–80 lines** so no declaration approaches Lean's default 200k heartbeat cap.
-   - Partition large handler proofs by opcode group or pipeline stage (`Defs` -> `Stage1` / `Stage2` / `Stage3` -> thin `Composition` glue) with frozen, clean interfaces so leaf files have **zero overlap** and compile in parallel.
-2. **Architect / Prover / Reviewer split:**
-   - **Frontier architect:** design definitions, invariants, shared `LeanSVM.Verify` abstractions, and decompose into independent leaf files or frozen theorem statements (`sorry`-prechecked before farming out).
-   - **Small-model prover fleet (parallel fan-out):** prove independent leaf theorems/modules concurrently under a mechanical gate (`0 sorry`, `0 admit`, `0 warnings`, `0 ;`/`<;>`, lines `<=120`, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`).
-   - **Dual read-only commit review:** review every final diff for non-circularity, edge cases, and regression isolation before pushing.
-3. **Eliminate repeated slow work in the edit-check-push loop:**
-   - **Fast check loop:** resolve `lake env printenv LEAN_PATH` once at harness startup and invoke `lean -DwarningAsError=true` directly (~1–2s per check vs `lake env` overhead); use `lake env lean --stdin` slices for rapid local iteration on medium files.
-   - **Precheck before GPU fan-out:** typecheck every frozen statement with `sorry` first so typos never burn model turns.
-   - **Bounded thinking & early-stop:** cap thinking tokens (e.g. `3k` think / `12k` output) and early-stop stagnant attempts after ~8 non-improving checks; never penalize short micro-proofs.
-   - **Single-pass aggregate hygiene:** call `Hygiene.auditNamespaces` once over all prefixes (seconds) instead of looping `auditNamespace` N times (tens of minutes).
-   - **Fast pre-review gate (<1s):** mechanically verify style, doc anchors, and that every audited prefix matches an actual `namespace` declaration in the transitive import closure before building or reviewing.
-   - **Preserve warm builds on landing:** when copying from a worktree at `HEAD` into the main checkout, copy fresh `.olean`s with the `.lean` files (never `cp -al` `.lake/build` into concurrent worktrees — always `cp -a`) so push verification reuses warm artifacts instead of recompiling upstream graphs.
+### 5.1 Strict Unit Sizing & DAG Layering (No Monoliths)
+- **Leaf file budget:** **200–500 lines**, **`<15s`** `lean` check. Hard split trigger: any file crossing **1,000 lines** or **60s** compile time MUST be split before further iteration — never eat repeated 4–5 min monolithic rebuilds.
+- **Declaration budget:** keep every `private theorem` / helper **<60–80 lines** so nothing approaches Lean's default 200k heartbeat cap.
+- **Wide, shallow import DAG (never deep chains):**
+  - Separate tiny frozen **interface/spec files** (`Defs` / `Types` / `Layout`, `<150` lines) from **proof leaf files** (`OpGroupA`, `OpGroupB`, `OpGroupC`, each importing ONLY the interface + primitives it actually needs) and a **thin glue file** (`Composition`, `<200` lines).
+  - Never add new proofs to a heavily-imported upstream module (`TypedToken2022Vault`, `LowerABIEndToEnd`, etc.) when a leaf sibling module can prove the extension with **0 downstream recompiles**.
+  - Minimize transitive imports per leaf: avoid pulling in umbrella modules (`Percolator.lean`, `TypedHygieneCheck.lean`) from leaf proofs.
+
+### 5.2 Build & `.olean` Reuse Across Worktrees and Pushes
+- **Copy warm `.lake/build` into worktrees with `cp -a` (NEVER `cp -al`):** hardlinked `.olean`s corrupt concurrent `lake build`s; `cp -a` gives each isolated worktree a warm cache in seconds with zero cross-talk.
+- **Preserve `.olean`s on landing:** when merging a worktree rooted at `HEAD` back into the main checkout, copy the newly built `.olean`/`.ilean`/`.c`/`.o` artifacts alongside the `.lean` files so final `--wfail` push verification reuses warm builds instead of recompiling 30–50 downstream modules.
+- **Cache `LEAN_PATH` once for prover harnesses:** run `lake env printenv LEAN_PATH` / `LEAN_SRC_PATH` / `which lean` **once** at harness startup and invoke `lean -DwarningAsError=true` directly (~1–2s per check vs spawning `lake env` repeatedly).
+- **Slice-iterate before full build:** while editing a medium file, check individual lemmas in ~2–3s via `lake env lean --stdin` on a minimal prefix + target slice; run full `lake build --wfail` ONCE at the end of a round.
+- **Defer whole-repo gates to release:** run `<1s` style + namespace-registration + doc-anchor checks and targeted module `lake build --wfail` per commit; run full-repo aggregate audits (using single-pass `Hygiene.auditNamespaces`, seconds instead of looping `auditNamespace` N times) and full ELF/LiteSVM suites once at milestone/release time.
+
+### 5.3 Architect / Prover / Reviewer Split (Max Throughput)
+- **Frontier architect:** design definitions, invariants, shared `LeanSVM.Verify` abstractions, and slice work into **non-overlapping** leaf modules or frozen theorem statements (`sorry`-prechecked in parallel before spending GPU tokens).
+- **Small-model prover fleet (parallel fan-out, e.g. 8–16 concurrent Qwen4 workers):**
+  - Enforce the full gate inside `check` (`0 sorry`, `0 admit`, `0 warnings`, `0 ;`/`<;>`, lines `<=120`, trailing whitespace, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`).
+  - Use bounded thinking (`--think-tokens 3000 --max-tokens 12000` or `--act-first` with 1 think burst on stagnation), early-stop after ~8 stagnant checks, and `--min-proof-chars 0` (never penalize short micro-proofs).
+  - Give workers read-only `#check`/`#print`/`#eval` (`eval_lean`) so they inspect exact signatures instead of guessing.
+- **Dual read-only commit review:** review every final diff for soundness, non-circularity, edge cases, and isolated negative regressions before pushing.
+
 
