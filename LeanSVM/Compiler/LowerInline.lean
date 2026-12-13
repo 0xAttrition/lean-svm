@@ -991,15 +991,213 @@ theorem checkRecursiveHeader_sound : RuleSound checkRecursiveHeader := by
       exact ⟨j', hj', n', ks', ic', cs', hn', (StackSegs.of_segs hjump cs).trans hseg, hrel⟩
   next => contradiction
 
+/-- Fuse an argument-free IR jump with the next source value binding. -/
+def jumpValueView (n : LowerNode) (tgt : BlockId) : LowerNode :=
+  { n with irLoc := ⟨n.irLoc.helperLabel?, tgt, 0⟩, rule := .val }
+
+def checkJumpValue (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .inline && match n.srcCode with
+  | .letBind _ _ _ => Id.run do
+    let some f := n.irLoc.func? ctx.target | return false
+    let some blk := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let .jmp tgt args := blk.term | return false
+    let some hdr := findBlock? f.blocks.toList tgt | return false
+    return decide (n.irLoc.stmtIdx = blk.stmts.size ∧ args = #[] ∧ hdr.params = #[]) &&
+      checkValue ctx (jumpValueView n tgt)
+  | _ => false
+
+theorem checkJumpValue_sound : RuleSound checkJumpValue := by
+  intro ctx n h
+  obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
+  split at h
+  next dst rhs body hcode =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i f hf
+    split at h
+    all_goals try contradiction
+    rename_i blk hb
+    split at h
+    all_goals try contradiction
+    rename_i tgt args ht
+    split at h
+    all_goals try contradiction
+    rename_i hdr hh
+    obtain ⟨hshape, hval⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨hidx, hargs, hparams⟩ := of_decide_eq_true hshape
+    subst args
+    intro ks x ms ic cs hr
+    obtain ⟨code, env, k, mc, he, hc, hk, hd, hfunc, hbid,
+      ⟨blk0, hb0, hstmts⟩, hm, hen, hsp, hro, hv, hj⟩ := hr
+    have hff : ic.func = f := Option.some.inj (hfunc.symm.trans hf)
+    have hbb : blk0 = blk := by
+      apply Option.some.inj
+      rw [hff, hbid] at hb0
+      exact hb0.symm.trans hb
+    subst blk0
+    have hempty : ic.stmts = [] := by simp [hstmts, hidx]
+    have hh' : findBlock? ic.func.blocks.toList tgt = some hdr := by
+      rw [hff]
+      exact hh
+    let out := { ic with bid := tgt, stmts := hdr.stmts.toList }
+    have hjump : IRSegs ctx.target ic out := by
+      have hs := IRStep.jump (p := ctx.target) (args := #[]) hempty hb0
+        (by simp [ht, evalIRTerm]) hh' (by simp [hparams])
+      simpa [hparams, bindBlockParams_empty, out] using IRSegs.single hs
+    have hr' : StateRel ctx (jumpValueView n tgt) ks x ms out cs := by
+      refine ⟨code, env, k, mc, he, hc, ?_, hd, hfunc, rfl, ⟨hdr, hh', rfl⟩,
+        hm, hen, hsp, hro, hv, hj⟩
+      exact hk.transport (.of_segs hjump)
+    obtain ⟨ha, hb⟩ := checkValue_sound ctx _ hval ks x ms out cs hr'
+    constructor
+    · intro y hy
+      obtain ⟨ic', z, hz, hret, hobs⟩ := ha y hy
+      exact ⟨ic', z, hjump.trans hz, hret, hobs⟩
+    · intro c e k m hm
+      obtain ⟨j', hj', n', ks', ic', cs', hn', hseg, hrel⟩ := hb c e k m hm
+      exact ⟨j', hj', n', ks', ic', cs', hn', (StackSegs.of_segs hjump cs).trans hseg, hrel⟩
+  next => contradiction
+
+def checkInlineLoopEntry (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .inline && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) cont, [j] => Id.run do
+    let some decl := findDecl ctx.source fn | return false
+    let some s := ctx.cert.nodes[j]? | return false
+    let .loop (some (jr, retDst)) _ := s.kont | return false
+    let some t := ctx.cert.nodes[jr]? | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some blk := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let some hdr := findBlock? f.blocks.toList s.irLoc.blockId | return false
+    let .jmp tgt irArgs := blk.term | return false
+    return decide (
+      retDst = dst ∧ t.srcCode = cont ∧ t.jpMap = [] ∧ Flow n t ∧
+      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ saved ctx n p.2 = true) ∧
+      s.srcCode = decl.body ∧
+      s.jpMap = [] ∧ s.callDepth? = n.callDepth? ∧ decl.params.Nodup ∧
+      (∀ p ∈ s.varMap, p.1 ∈ decl.params) ∧
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧
+      n.irLoc.stmtIdx = blk.stmts.size ∧ s.irLoc.stmtIdx = 0 ∧ tgt = s.irLoc.blockId ∧
+      irArgs.size = hdr.params.size ∧ listNoDup hdr.params.toList = true ∧
+      checkUnique s.varMap = true ∧
+      checkLoopParams n.varMap s.varMap decl.params args hdr.params.toList irArgs.toList = true)
+  | _, _ => false
+
+theorem checkInlineLoopEntry_sound : RuleSound checkInlineLoopEntry := by
+  intro ctx n h
+  simp only [checkInlineLoopEntry, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  split at h
+  next dst fn args cont j hcode hsucc =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i decl hdecl
+    split at h
+    all_goals try contradiction
+    rename_i s hnodeS
+    split at h
+    all_goals try contradiction
+    rename_i jr retDst ds hmode
+    split at h
+    all_goals try contradiction
+    rename_i t ht
+    split at h
+    all_goals try contradiction
+    rename_i f hfunc
+    split at h
+    all_goals try contradiction
+    rename_i blk hblk
+    split at h
+    all_goals try contradiction
+    rename_i hdrBlk hblk2
+    split at h
+    all_goals try contradiction
+    rename_i tgt irArgs hterm
+    obtain ⟨rfl, hcont, htjp, hflow, hsave, hsrc, hjpS, hdepthS, hnodupP, huns,
+      hslabel, hstmtidx, hs0, htgt, hsize, hnodupHdr, huniqS, htailparams⟩ := of_decide_eq_true h
+    intro ks x ms ic cs hrel
+    obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb,
+      ⟨blk0, hblk0, hstmts⟩, hmem2, henv, hsp, hro, hv, hjp2⟩ := hrel
+    subst ms
+    rw [hc, hcode]
+    have hfjk : ic.func = f := Option.some.inj (hf.symm.trans hfunc)
+    have hblkf : findBlock? f.blocks.toList n.irLoc.blockId = some blk0 := by
+      rw [← hfjk, ← hb]
+      exact hblk0
+    cases Option.some.inj (hblk.symm.trans hblkf)
+    have hstmts0 : ic.stmts = [] := by
+      rw [hstmts, hstmtidx]
+      simp
+    refine ⟨?_, ?_⟩
+    · intro y hstep
+      cases hstep
+    · intro code' env' k' mc' hstep
+      obtain ⟨xs, e', hatoms, hbind, hmatch⟩ := checkLoopParams_sound hv htailparams hnodupHdr
+      have hcall := evalApp_call (ro := ctx.rodata) (mc := mc) hdecl hatoms hbind
+      have hLenEq : hdrBlk.params.size = irArgs.size := hsize.symm
+      have htarget : findBlock? ic.func.blocks.toList tgt = some hdrBlk := by
+        rw [htgt, hfjk]
+        exact hblk2
+      cases hstep with
+      | letVal heval => cases hcall.symm.trans heval
+      | letCall heval =>
+        cases hcall.symm.trans heval
+        have hjump := IRStep.jump (p := ctx.target) (c := ic) (blk := blk) (tb := hdrBlk)
+          (tgt := tgt) (args := irArgs) hstmts0 hblk0
+          (by simp [hterm, evalIRTerm]) htarget (by simp [hsize])
+        refine ⟨j, by simp [hsucc], s, ks, _, cs, hnodeS,
+          StackSegs.of_segs (IRSegs.single hjump) cs, ?_⟩
+        refine ⟨_, _, _, _, rfl, hsrc.symm, ?_, ?_, ?_, ?_, ⟨hdrBlk, htarget, ?_⟩,
+          ?_, henv, ?_, ?_, ?_, ?_⟩
+        · rw [hmode]
+          apply KontRel.lift
+          apply KontRel.transport (b := _) ?_ (.of_segs (IRSegs.single hjump))
+          refine .inline ht hcont htjp (hflow.depth hd) ?_ (hflow.move hk)
+          intro p hp hpd
+          obtain ⟨hp', hsafe⟩ := hsave p hp hpd
+          obtain ⟨v, he, hm⟩ := hv p hp'
+          exact ⟨v, he, saved_sound hsafe hm hf hb ⟨blk, hblk0, hstmts⟩⟩
+        · intro d hs
+          exact hd d (hdepthS.symm.trans hs)
+        · show s.irLoc.func? ctx.target = some ic.func
+          unfold IRLoc.func?
+          rw [hslabel]
+          exact hf
+        · exact htgt
+        · rw [hs0, List.drop_zero]
+        · have he := (ProgramRefinement.bindBlockParams_lookup ic.st hdrBlk.params irArgs
+            hLenEq hnodupHdr).2.2.1
+          change ProgramRefinement.MemAgreeOutside _ _
+            (LowerProofs.bindBlockParams hdrBlk.params irArgs ic.st).mem
+          rw [he]
+          exact hmem2
+        · have he := (ProgramRefinement.bindBlockParams_lookup ic.st hdrBlk.params irArgs
+            hLenEq hnodupHdr).2.2.2.1
+          change (LowerProofs.bindBlockParams hdrBlk.params irArgs ic.st).stackPtr = _
+          rw [he]
+          exact hsp
+        · change (LowerProofs.bindBlockParams hdrBlk.params irArgs ic.st).rodataBytes = _
+          simpa [LowerProofs.bindBlockParams] using hro
+        · exact hmatch
+        · rw [hjpS]
+          exact JpEnvRel.nil _ _ _
+  next => contradiction
+
 /-- Inline calls and outlined recursive preheaders share the inline rule tag. -/
 def checkInline (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  (n.rule == .inline && checkInlineBody ctx n) || checkRecursiveHeader ctx n
+  (n.rule == .inline && checkInlineBody ctx n) ||
+    (checkRecursiveHeader ctx n || checkInlineLoopEntry ctx n) || checkJumpValue ctx n
 
 theorem checkInline_sound : RuleSound checkInline := by
   intro ctx n h
   obtain h | h := Bool.or_eq_true_iff.mp h
-  · exact checkInlineBody_sound ctx n (Bool.and_eq_true_iff.mp h).2
-  · exact checkRecursiveHeader_sound ctx n h
+  · obtain h | h := Bool.or_eq_true_iff.mp h
+    · exact checkInlineBody_sound ctx n (Bool.and_eq_true_iff.mp h).2
+    · obtain h | h := Bool.or_eq_true_iff.mp h
+      · exact checkRecursiveHeader_sound ctx n h
+      · exact checkInlineLoopEntry_sound ctx n h
+  · exact checkJumpValue_sound ctx n h
 
 def checkTailCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.srcCode, n.succs, n.kont with
@@ -1194,6 +1392,22 @@ theorem checkInlineRet_sound : RuleSound checkInlineRet := by
   next i ds he =>
     obtain ⟨hu, hb⟩ := Bool.and_eq_true_iff.mp h
     exact unwind_sound he hu (checkBase_sound _ _ hb)
+
+
+/-- Recursive back edges keep the suspended inline site and hardware stack. -/
+theorem checkInlineLoopBackEdge_sound : RuleSound checkTailCall := checkTailCall_sound
+
+/-- Loop exits unwind trivial tail frames before resuming the caller. -/
+theorem checkInlineLoopExit_sound : RuleSound checkInlineRet := checkInlineRet_sound
+
+/-- A saved live capture survives any number of iterations and the eventual resume. -/
+theorem inlineLoop_preserves_suspended_caller {ctx : LowerCtx} {n : LowerNode} {a b : IRCursor}
+    {rep : VarRep} {v : MonoVal} (h : saved ctx n rep = true) (hm : rep.Matches a.st v)
+    (hf : n.irLoc.func? ctx.target = some a.func) (hb : a.bid = n.irLoc.blockId)
+    (hl : ∃ blk, findBlock? a.func.blocks.toList a.bid = some blk ∧
+      a.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx)
+    (hr : InlineFuture ctx.target a b) : rep.Matches b.st v :=
+  saved_sound h hm hf hb hl b hr
 
 /-- The caller still executes a binding after its inlined helper returns. -/
 def inlineCont : MonoCode := .letBind 3 (.atom (.var 1)) (.ret 3)
@@ -1453,3 +1667,10 @@ theorem tail_end_to_end (x : Input) :
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerInline."
 end LeanSVM.Compiler.LowerInline
+
+#print axioms LeanSVM.Compiler.LowerInline.checkInlineLoopEntry_sound
+#print axioms LeanSVM.Compiler.LowerInline.checkInlineLoopBackEdge_sound
+#print axioms LeanSVM.Compiler.LowerInline.checkInlineLoopExit_sound
+#print axioms LeanSVM.Compiler.LowerInline.inlineLoop_preserves_suspended_caller
+
+#print axioms LeanSVM.Compiler.LowerInline.checkJumpValue_sound

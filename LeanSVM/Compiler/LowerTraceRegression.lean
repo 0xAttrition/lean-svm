@@ -147,14 +147,17 @@ elab "kernel_refl_before" : tactic => do
   goal.assign (← mkEqRefl rhs)
   replaceMainGoal []
 
-/-- Replay now passes the recursive header and comparison, reaching the split subtraction block. -/
-def evilErrorAfterHeader : String :=
-  let fn : Lean.Name := `UInt64.sub
-  let args : List MonoAtom := [.var 1, .var 7]
-  s!"unsupported replay application: {fn} {repr args}"
+/- Capture actual replay output, rather than constructing the loop nodes by hand. -/
+open Lean Elab Term in
+elab "evil_replay_evidence" : term => do
+  match LowerTrace.emitRaw evilSource.entry evilTarget evilSource [] with
+  | .error msg => throwError "EvilMatcher replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def evilReplayEvidence : LowerEvidence := evil_replay_evidence
 
 theorem evil_header_reaches_recursive_subtraction :
-    LowerTrace.emitRaw evilSource.entry evilTarget evilSource [] = .error evilErrorAfterHeader := by
+    LowerTrace.emitRaw evilSource.entry evilTarget evilSource [] = .ok evilReplayEvidence := by
   kernel_refl_before
 
 def scalarVars : VarMap := [(0, .reg 5), (1, .reg 6), (2, .erased), (3, .reg 9)]
@@ -503,6 +506,225 @@ theorem recursive_hardware_call_abi_checked :
   · kernel_refl_before
   · decide
 
+/-- The production non-tail call enters bb1 with two live parameters and an erased state. -/
+def evilLoopHeader : LowerNode :=
+  ⟨0, skipCode, ⟨some "fn_0_", 1, 0⟩, [(0, .reg 5), (1, .reg 6), (2, .erased)],
+    [], some 1, .val, [1], .loop (some (4, 7)) [9]⟩
+
+def evilLoopEntry : LowerNode :=
+  ⟨3, .letBind 7 (.app `LeanSVM.Input.skipAccounts [.var 6, .var 3, .var 4])
+      (.cases 7 [(0, [8, 9], .ret 8), (1, [10, 11], .ret 10)] none),
+    ⟨some "fn_0_", 0, 3⟩, [(0, .reg 0), (6, .reg 4), (3, .reg 2), (4, .erased)],
+    [], some 1, .inline, [0], .direct none⟩
+
+def evilLoopContext : LowerCtx :=
+  ⟨evilSource, [], evilTarget, ⟨#[evilLoopHeader,
+    { scalarNode with kont := evilLoopHeader.kont, succs := [2] },
+    { scalarNext with id := 2, kont := evilLoopHeader.kont }, evilLoopEntry,
+    { evilLoopEntry with
+      id := 4
+      srcCode := .cases 7 [(0, [8, 9], .ret 8), (1, [10, 11], .ret 10)] none
+      irLoc := ⟨some "fn_0_", 4, 0⟩
+      varMap := [(7, .ctorTag 0 [.reg 5, .erased]), (0, .reg 0), (6, .reg 4)] },
+    { recursiveBackEdge with
+      id := 5
+      irLoc := ⟨some "fn_0_", 8, 2⟩
+      varMap := [(6, .reg 12), (8, .reg 29), (2, .erased)]
+      callDepth? := some 1, succs := [0], kont := evilLoopHeader.kont }], 3, #[]⟩⟩
+
+theorem evil_non_tail_loop_entry_checked :
+    LowerInline.loopParams? evilLoopEntry.varMap [0, 1, 2] [.var 6, .var 3, .var 4]
+      [5, 6] [4, 2] = some evilLoopHeader.varMap ∧
+    LowerInline.checkInlineLoopEntry evilLoopContext evilLoopEntry = true ∧
+    LowerABIEndToEnd.checkABICore evilLoopContext evilLoopEntry = true ∧
+    LowerValue.checkValue evilLoopContext evilLoopHeader = true ∧
+    LowerScalar.checkScalarWith false evilLoopContext (evilLoopContext.cert.nodes[1]'(by decide)) = true ∧
+    LowerInline.checkTailCall evilLoopContext (evilLoopContext.cert.nodes[5]'(by decide)) = true ∧
+    LowerABIEndToEnd.checkABICore evilLoopContext (evilLoopContext.cert.nodes[5]'(by decide)) = true := by
+  decide
+
+/-- A closed recursive region returns to code that still needs the original input register. -/
+def inlineLoopResume : MonoCode :=
+  .letBind 2 (.app `UInt64.add [.var 0, .var 1]) (.ret 2)
+
+def inlineLoopBody : MonoCode :=
+  .letBind 12 (.atom (.lit (.uint64 0)))
+    (.cases 10 [(0, [], .ret 10)] (some
+      (.letBind 13 (.app `inlineLoop [.var 12, .var 11]) (.ret 13))))
+
+def inlineLoopSource : MonoProgram :=
+  ⟨`inlineLoopEntry, [
+    ⟨`inlineLoopEntry, [0], .letBind 1 (.app `inlineLoop [.var 0, .erased]) inlineLoopResume⟩,
+    ⟨`inlineLoop, [10, 11], inlineLoopBody⟩]⟩
+
+def inlineLoopTarget : Program :=
+  { entry := { name := "inlineLoopEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[5], stmts := #[.constImm 9 0],
+        term := .brCmpImm .eq 5 0 2 #[] 3 #[] },
+      { id := 2, stmts := #[.binOp .add64 8 0 5], term := .ret 8 },
+      { id := 3, term := .jmp 1 #[9] }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "inline_loop_evidence" : term => do
+  match LowerTrace.emitRaw inlineLoopSource.entry inlineLoopTarget inlineLoopSource [] with
+  | .error msg => throwError "inline loop replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def inlineLoopEvidence : LowerEvidence := inline_loop_evidence
+
+theorem inline_loop_replay_and_abi_checked :
+    LowerTrace.emitRaw inlineLoopSource.entry inlineLoopTarget inlineLoopSource [] =
+      .ok inlineLoopEvidence ∧
+    LowerABIEndToEnd.validateLowerProgramABI inlineLoopSource [] inlineLoopTarget
+      inlineLoopEvidence.lowerCert = true := by
+  constructor
+  · kernel_refl_before
+  · decide
+
+/-- Exercise the ABI core even when the legacy whole-program validator also accepts. -/
+theorem inline_loop_both_validator_cores_checked :
+    LowerEndToEnd.validateLowerProgram inlineLoopSource [] inlineLoopTarget
+      inlineLoopEvidence.lowerCert = true ∧
+    inlineLoopEvidence.lowerCert.nodes.toList.all (fun n =>
+      LowerABIEndToEnd.checkABICore
+        ⟨inlineLoopSource, [], inlineLoopTarget, inlineLoopEvidence.lowerCert⟩ n) = true := by
+  decide
+
+/-- The header reservation closes the recursive edge without changing site or hardware depth. -/
+theorem inline_loop_reserved_back_edge :
+    inlineLoopEvidence.lowerCert.nodes.toList.any (fun n =>
+      decide (n.irLoc = ⟨none, 3, 0⟩) && n.succs.any (fun j =>
+        inlineLoopEvidence.lowerCert.nodes[j]?.toList.any (fun h =>
+          decide (h.irLoc = ⟨none, 1, 0⟩ ∧ h.kont = n.kont ∧ h.callDepth? = some 0)))) = true := by
+  decide
+
+def wrongLoopResume : LowerCert :=
+  { inlineLoopEvidence.lowerCert with nodes := inlineLoopEvidence.lowerCert.nodes.modify 1 fun n =>
+      { n with srcCode := .ret 0 } }
+
+theorem inline_loop_wrong_resume_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI inlineLoopSource [] inlineLoopTarget wrongLoopResume = false := by
+  decide
+
+def wrongLoopResumeSite : LowerCert :=
+  { inlineLoopEvidence.lowerCert with nodes := inlineLoopEvidence.lowerCert.nodes.modify 2 fun n =>
+      { n with kont := .loop (some (0, 1)) [13] } }
+
+theorem inline_loop_wrong_resume_target_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI inlineLoopSource [] inlineLoopTarget
+      wrongLoopResumeSite = false := by
+  decide
+
+def changedLoopCapture : LowerCert :=
+  { inlineLoopEvidence.lowerCert with nodes := inlineLoopEvidence.lowerCert.nodes.modify 1 fun n =>
+      { n with varMap := n.varMap.map fun p => if p.1 == 0 then (0, .reg 9) else p } }
+
+theorem inline_loop_changed_live_capture_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI inlineLoopSource [] inlineLoopTarget
+      changedLoopCapture = false := by
+  decide
+
+/-- A write in the loop would overwrite the live entry register used after the inline return. -/
+def clobberedLoopCapture : Program :=
+  { inlineLoopTarget with entry.blocks := inlineLoopTarget.entry.blocks.modify 3 fun b =>
+      { b with stmts := #[.constImm 0 0] } }
+
+theorem inline_loop_live_capture_clobber_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI inlineLoopSource [] clobberedLoopCapture
+      inlineLoopEvidence.lowerCert = false := by
+  decide
+
+/-- Keep the EvilMatcher loop blocks verbatim and return directly on its exit arm. -/
+def evilClosedTarget : Program :=
+  { evilTarget with helpers := evilTarget.helpers.map fun f =>
+    { f with blocks := f.blocks.filterMap fun b =>
+      if b.id == 4 then some { b with stmts := #[], term := .ret 5 }
+      else if b.id == 2 || b.id == 10 || b.id == 11 then none
+      else some b } }
+
+open Lean Elab Term in
+elab "evil_closed_evidence" : term => do
+  match LowerTrace.emitRaw evilSource.entry evilClosedTarget evilSource [] with
+  | .error msg => throwError "closed EvilMatcher replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def evilClosedEvidence : LowerEvidence := evil_closed_evidence
+
+/-- Follow actual certificate links from the fused literal binding through sub64 to bb1. -/
+def evilReplayLoop (p : Program) (cert : LowerCert) : Bool :=
+  let ctx : LowerCtx := ⟨evilSource, [], p, cert⟩
+  cert.nodes.toList.any fun h =>
+    decide (h.irLoc = ⟨some "fn_0_", 1, 0⟩ ∧
+      h.varMap = [(0, .reg 5), (1, .reg 6), (2, .erased)]) &&
+    LowerValue.checkValue ctx h && h.succs.any fun j =>
+      cert.nodes[j]?.toList.any fun cmp =>
+        decide (cmp.irLoc = ⟨some "fn_0_", 1, 1⟩) && LowerScalar.checkScalar ctx cmp &&
+        cert.nodes.toList.any fun jump =>
+          decide (jump.irLoc = ⟨some "fn_0_", 3, 2⟩ ∧
+            jump.srcCode = .letBind 7 (.atom (.lit (.uint64 1)))
+              (.letBind 8 (.app `UInt64.sub [.var 1, .var 7])
+                (.letBind 9 (.app `LeanSVM.Input.skipAccounts [.var 6, .var 8, .var 2]) (.ret 9)))) &&
+          LowerInline.checkJumpValue ctx jump &&
+          LowerABIEndToEnd.InlineLift.checkJumpValue ctx jump && jump.succs.any fun k =>
+            cert.nodes[k]?.toList.any fun sub =>
+              decide (sub.irLoc = ⟨some "fn_0_", 8, 1⟩ ∧ sub.varMap.lookup? 7 = some (.reg 28)) &&
+              LowerScalar.checkScalar ctx sub && sub.succs.any fun l =>
+                cert.nodes[l]?.toList.any fun back =>
+                  decide (back.irLoc = ⟨some "fn_0_", 8, 2⟩ ∧
+                    back.varMap.lookup? 8 = some (.reg 29) ∧ back.kont = h.kont ∧
+                    back.callDepth? = h.callDepth?) &&
+                  LowerInline.checkTailCall ctx back && LowerABIEndToEnd.checkABICore ctx back &&
+                  back.succs.contains h.id
+
+theorem evil_actual_replay_closes_bb8_bb1 :
+    evilReplayLoop evilTarget evilReplayEvidence.lowerCert = true := by decide
+
+theorem evil_closed_actual_replay_and_abi :
+    LowerTrace.emitRaw evilSource.entry evilClosedTarget evilSource [] = .ok evilClosedEvidence ∧
+    evilReplayLoop evilClosedTarget evilClosedEvidence.lowerCert = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] evilClosedTarget
+      evilClosedEvidence.lowerCert = true := by
+  constructor
+  · kernel_refl_before
+  · decide +kernel
+
+/-- The production fixture still contains the Step 95 dynamic tag/payload join. -/
+theorem evil_dynamic_join_remains_unchecked :
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] evilTarget evilReplayEvidence.lowerCert = false := by
+  decide
+
+/-- Change only the split edge or its first materialized value. -/
+def evilSplitMutation (term : Term) (params : Array VReg) (literal : UInt64) : Program :=
+  { evilClosedTarget with helpers := evilClosedTarget.helpers.map fun f =>
+    { f with blocks := f.blocks.map fun b =>
+      if b.id == 3 then { b with term }
+      else if b.id == 8 then { b with params, stmts := b.stmts.set! 0 (.constImm 28 literal) }
+      else b } }
+
+def evilSplitRejected (p : Program) : Bool :=
+  let ctx : LowerCtx := ⟨evilSource, [], p, evilClosedEvidence.lowerCert⟩
+  evilClosedEvidence.lowerCert.nodes.toList.all fun n =>
+    if n.irLoc == ⟨some "fn_0_", 3, 2⟩ then
+      !LowerInline.checkJumpValue ctx n && !LowerABIEndToEnd.InlineLift.checkJumpValue ctx n
+    else true
+
+theorem evil_split_nonempty_args_rejected :
+    evilSplitRejected (evilSplitMutation (.jmp 8 #[12]) #[] 1) = true := by decide +kernel
+
+theorem evil_split_nonempty_params_rejected :
+    evilSplitRejected (evilSplitMutation (.jmp 8 #[]) #[28] 1) = true := by decide +kernel
+
+theorem evil_split_wrong_target_rejected :
+    evilSplitRejected (evilSplitMutation (.jmp 1 #[]) #[] 1) = true := by decide +kernel
+
+theorem evil_split_wrong_literal_rejected :
+    evilSplitRejected (evilSplitMutation (.jmp 8 #[]) #[] 2) = true := by decide +kernel
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.evil_actual_replay_closes_bb8_bb1
+#print axioms LeanSVM.Compiler.LowerTraceRegression.evil_closed_actual_replay_and_abi

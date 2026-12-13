@@ -227,6 +227,21 @@ private def replay (source : MonoProgram) (p : Program) :
             return id
     match code with
     | .letBind dst rhs body =>
+      if let .atom _ := rhs then
+        let blk ← blockAt p loc
+        if loc.stmtIdx == blk.stmts.size then
+          if let .jmp tgt args := blk.term then
+            let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
+            if args.isEmpty && hdr.params.isEmpty then
+              let first ← replay source p fuel code ⟨loc.helperLabel?, tgt, 0⟩
+                vars jpMap kont depth none
+              let step ← requireSome "missing replay jump binding" (← get).nodes[first]?
+              let id ← node code loc vars .inline kont jpMap depth reuse
+              link id step.succs
+              let ctx ← context source p
+              let n ← requireSome "missing replay jump value" ctx.cert.nodes[id]?
+              unless LowerInline.checkJumpValue ctx n do throw "replay jump value rejected"
+              return id
       if let .app fn args := rhs then
         if !LowerExtract.modeledPrimitive fn then
           if let some decl := findDecl source fn then
@@ -312,6 +327,25 @@ private def replay (source : MonoProgram) (p : Program) :
                 ((dst, .reg rd) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
               link id [callee, resume]
               return id
+            if body != .ret dst && !(recursiveDests decl).isEmpty then
+              if let .jmp tgt irArgs := blk.term then
+                if loc.stmtIdx == blk.stmts.size then
+                  let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
+                  if let some cm := LowerInline.loopParams? vars decl.params args
+                      hdr.params.toList irArgs.toList then
+                    -- Both reservations precede descent into the recursive region.
+                    let id ← node code loc vars .inline kont jpMap depth reuse
+                    let saved := vars.filter (fun q => q.1 != dst && LowerInline.saved ctx probe q.2)
+                    let resumeId ← node body loc saved .control kont [] depth
+                    let mode := KontMode.loop (some (resumeId, dst)) (recursiveDests decl)
+                    let callee ← replay source p fuel decl.body ⟨loc.helperLabel?, tgt, 0⟩ cm [] mode depth none
+                    link id [callee]
+                    let resume ← requireSome "missing replay loop resume" (← get).nodes[resumeId]?
+                    let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
+                    let ctx ← context source p
+                    let n ← requireSome "missing inline loop entry" ctx.cert.nodes[id]?
+                    unless LowerInline.checkInlineLoopEntry ctx n do throw "replay inline loop entry rejected"
+                    return id
             if body == .ret dst then
               if let .loop _ _ := kont then
                 if let .jmp tgt irArgs := blk.term then
@@ -327,7 +361,7 @@ private def replay (source : MonoProgram) (p : Program) :
                       unless LowerInline.checkTailCall ctx n do throw "replay tail call rejected"
                       return id
             let id ← node code loc vars .inline kont jpMap depth reuse
-            let saved := vars.filter (fun q => q.1 != dst && LowerInline.stable q.2)
+            let saved := vars.filter (fun q => q.1 != dst && LowerInline.saved ctx probe q.2)
             let resumeId ← node body loc saved .ret kont [] depth
             let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
             let params := decl.params.zip reps
