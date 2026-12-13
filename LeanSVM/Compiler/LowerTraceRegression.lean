@@ -1570,6 +1570,344 @@ theorem live_erased_jump_check_rejected :
 end Step98c
 
 
+namespace Step98d1
+
+open LowerRegFacts
+
+def cseBody : MonoCode :=
+  .letBind 8 (.atom (.lit (.uint64 1)))
+    (.letBind 9 (.app `UInt64.sub [.var 0, .var 8]) (.ret 9))
+
+/-- The first materialization dominates both intervening blocks and the later subtraction. -/
+def cseSource : MonoProgram :=
+  ⟨`cse, [⟨`cse, [0],
+    .jp 10 [] (.jp 11 [] cseBody (.jmp 11 []))
+      (.letBind 7 (.atom (.lit (.uint64 1))) (.jmp 10 []))⟩]⟩
+
+def cseTarget (w : UInt64 := 1) : Program :=
+  { entry := { name := "cse", params := #[0], blocks := #[
+      { id := 0, stmts := #[.constImm 32 w], term := .jmp 49 #[] },
+      { id := 49, term := .jmp 52 #[] },
+      { id := 52, stmts := #[.binOp .sub64 33 0 32], term := .ret 33 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d1_cse_evidence" : term => do
+  match LowerTrace.emitRaw cseSource.entry (cseTarget 1) cseSource [] with
+  | .error msg => throwError "Step98d1 CSE: {msg}"
+  | .ok ev => return toExpr ev
+
+def cseEvidence : LowerEvidence := step98d1_cse_evidence
+
+theorem cse_emitRaw :
+    LowerTrace.emitRaw cseSource.entry (cseTarget 1) cseSource [] = .ok cseEvidence := by
+  kernel_refl_before
+
+theorem cse_validated :
+    LowerABIEndToEnd.validateLowerProgramABI cseSource [] (cseTarget 1) cseEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem cse_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI cseSource [] (cseTarget 1) cseEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+theorem cse_reuses_r32 :
+    cseEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.irLoc.blockId == 52 && n.irLoc.stmtIdx == 0 && n.rule == .scalar &&
+        (LowerScalar.planWithFacts false
+          (atLoc (cseTarget 1) (computeRegFacts (cseTarget 1)) n.irLoc)
+          n.varMap `UInt64.sub [.var 0, .var 8]).any (fun
+            | (.bin64 .sub64, a, b) => a == 0 && b == 32
+            | _ => false)) = true := by
+  decide +kernel
+
+def branchSource : MonoProgram :=
+  ⟨`refine, [⟨`refine, [0], .cases 0
+    [(0, [], .letBind 1 (.atom (.lit (.uint64 0))) (.ret 1))]
+    (some (.letBind 2 (.atom (.lit (.uint64 7))) (.ret 2)))⟩]⟩
+
+def branchTarget : Program :=
+  { entry := { name := "refine", params := #[0], blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 1 #[] 2 #[] },
+      { id := 1, term := .ret 0 },
+      { id := 2, stmts := #[.constImm 2 7], term := .ret 2 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d1_branch_evidence" : term => do
+  match LowerTrace.emitRaw branchSource.entry branchTarget branchSource [] with
+  | .error msg => throwError "Step98d1 branch: {msg}"
+  | .ok ev => return toExpr ev
+
+def branchEvidence : LowerEvidence := step98d1_branch_evidence
+
+theorem branch_emitRaw :
+    LowerTrace.emitRaw branchSource.entry branchTarget branchSource [] = .ok branchEvidence := by
+  kernel_refl_before
+
+theorem branch_validated :
+    LowerABIEndToEnd.validateLowerProgramABI branchSource [] branchTarget branchEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem branch_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI branchSource [] branchTarget branchEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+theorem wrong_immediate_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI cseSource [] (cseTarget 2) cseEvidence.lowerCert = false := by
+  decide +kernel
+
+def clobbered : Program :=
+  let p := cseTarget 1
+  { p with entry := { p.entry with
+      blocks := p.entry.blocks.set! 1
+        { id := 49, stmts := #[.constImm 32 2], term := .jmp 52 #[] } } }
+
+theorem clobbered_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI cseSource [] clobbered cseEvidence.lowerCert = false := by
+  decide +kernel
+
+def oneSidedJoin : Program :=
+  { entry := { name := "join", params := #[0], blocks := #[
+      { id := 0, term := .br 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 32 1], term := .jmp 3 #[] },
+      { id := 2, term := .jmp 3 #[] },
+      { id := 3, term := .ret 32 }] }
+    rodata := ByteArray.empty }
+
+theorem one_sided_join_rejected :
+    checkRegFacts oneSidedJoin [(("join", 3), [.eqImm 32 1])] = false := by
+  decide +kernel
+
+theorem stale_cse_facts_rejected :
+    checkRegFacts (cseTarget 2) (computeRegFacts (cseTarget 1)) = false ∧
+      checkRegFacts clobbered (computeRegFacts (cseTarget 1)) = false := by
+  decide +kernel
+
+/-- A loop backedge must retain the dominating constant. Candidate discovery can cross it. -/
+def loopTarget : Program :=
+  { entry := { name := "loopFacts", params := #[0], blocks := #[
+      { id := 0, stmts := #[.constImm 32 1], term := .jmp 1 #[] },
+      { id := 1, term := .br 0 1 #[] 2 #[] },
+      { id := 2, term := .ret 32 }] }
+    rodata := ByteArray.empty }
+
+theorem loop_facts_validated :
+    checkRegFacts loopTarget (computeRegFacts loopTarget) = true ∧
+      .eqImm 32 1 ∈ atLoc loopTarget (computeRegFacts loopTarget) ⟨none, 2, 0⟩ := by
+  decide +kernel
+
+theorem reversed_branch_rejected :
+    checkRegFacts branchTarget [(("refine", 2), [.eqImm 0 0])] = false := by
+  decide +kernel
+
+/-- Astra's exact replay sequence must leave b static until d consumes the third constant. -/
+def delayedCopySource : MonoProgram :=
+  ⟨`delayedCopy, [⟨`delayedCopy, [0],
+    .letBind 1 (.atom (.lit (.uint64 1)))
+      (.letBind 2 (.atom (.lit (.uint64 1)))
+        (.letBind 3 (.atom (.lit (.uint64 2)))
+          (.letBind 4 (.atom (.var 2))
+            (.letBind 5 (.externCall "sol_set_return_data" [.var 0, .var 4]) (.ret 1)))))⟩]⟩
+
+def delayedCopyTarget : Program :=
+  { entry := { name := "delayedCopy", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 1 1, .constImm 2 2, .constImm 3 1,
+          .syscall none "sol_set_return_data" #[0, 3]], term := .ret 1 }] }
+    rodata := ByteArray.empty }
+
+/-- var 8 is static in bb0, before either register holding 1 exists in bb1. -/
+def staticOperandSource : MonoProgram :=
+  ⟨`staticOperand, [⟨`staticOperand, [1],
+    .letBind 8 (.atom (.lit (.uint64 1)))
+      (.jp 10 []
+        (.jp 11 [] (.letBind 9 (.app `UInt64.sub [.var 1, .var 8]) (.ret 9))
+          (.letBind 7 (.atom (.lit (.uint64 1)))
+            (.letBind 12 (.atom (.lit (.uint64 1))) (.jmp 11 []))))
+        (.letBind 6 (.atom (.lit (.uint64 2))) (.jmp 10 [])))⟩]⟩
+
+/-- Both r32 and r34 hold 1. Only r32 matches the emitted subtraction in bb2. -/
+def staticOperandTarget : Program :=
+  { entry := { name := "staticOperand", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 2 2], term := .jmp 1 #[] },
+      { id := 1, stmts := #[.constImm 34 1, .constImm 32 1], term := .jmp 2 #[] },
+      { id := 2, stmts := #[.binOp .sub64 33 0 32], term := .ret 33 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d1_round2_evidence" fixture:ident : term => do
+  let (source, target) := if fixture.getId == `delayed then
+      (delayedCopySource, delayedCopyTarget)
+    else (staticOperandSource, staticOperandTarget)
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "Step98d1 Round 2: {msg}"
+  | .ok ev => return toExpr ev
+
+def delayedCopyEvidence : LowerEvidence := step98d1_round2_evidence delayed
+def staticOperandEvidence : LowerEvidence := step98d1_round2_evidence scalar
+
+theorem delayed_copy_emitRaw :
+    LowerTrace.emitRaw delayedCopySource.entry delayedCopyTarget delayedCopySource [] =
+      .ok delayedCopyEvidence := by
+  kernel_refl_before
+
+theorem delayed_copy_validated :
+    LowerABIEndToEnd.validateLowerProgramABI delayedCopySource [] delayedCopyTarget
+      delayedCopyEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem delayed_copy_keeps_static :
+    delayedCopyEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.varMap.lookup? 2 == some (.constScalar 1) &&
+        n.varMap.lookup? 4 == some (.reg 3)) = true := by
+  decide +kernel
+
+theorem static_operand_emitRaw :
+    LowerTrace.emitRaw staticOperandSource.entry staticOperandTarget staticOperandSource [] =
+      .ok staticOperandEvidence := by
+  kernel_refl_before
+
+theorem static_operand_validated :
+    LowerABIEndToEnd.validateLowerProgramABI staticOperandSource [] staticOperandTarget
+      staticOperandEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem static_operand_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI staticOperandSource [] staticOperandTarget
+      staticOperandEvidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+theorem static_operand_preserved :
+    staticOperandEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.irLoc.blockId == 2 && n.rule == .scalar && n.varMap.lookup? 8 == some (.constScalar 1)) = true := by
+  decide +kernel
+
+/-- A clobbering backedge cannot establish the initial constant at the loop header. -/
+def clobberingLoop : Program :=
+  { entry := { name := "clobberingLoop", params := #[0], blocks := #[
+      { id := 0, stmts := #[.constImm 32 1], term := .jmp 1 #[] },
+      { id := 1, term := .br 0 2 #[] 3 #[] },
+      { id := 2, stmts := #[.constImm 32 2], term := .jmp 1 #[] },
+      { id := 3, term := .ret 32 }] }
+    rodata := ByteArray.empty }
+
+theorem clobbering_loop_rejected :
+    checkRegFacts clobberingLoop
+      [(("clobberingLoop", 1), [.eqImm 32 1]), (("clobberingLoop", 2), [.eqImm 32 1])] = false := by
+  decide +kernel
+
+/-- Equality follows the false branch of ne, never its true branch. -/
+def neTarget : Program :=
+  { branchTarget with entry := { branchTarget.entry with
+      blocks := branchTarget.entry.blocks.modify 0 fun b =>
+        { b with term := .brCmpImm .ne 0 0 1 #[] 2 #[] } } }
+
+theorem ne_true_refinement_rejected :
+    checkRegFacts neTarget [(("refine", 1), [.eqImm 0 0])] = false ∧
+      checkRegFacts neTarget [(("refine", 2), [.eqImm 0 0])] = true := by
+  decide +kernel
+
+/-- Parallel parameters overwrite old register facts even when the old value is another argument. -/
+def parallelOverwrite : Program :=
+  { entry := { name := "parallelOverwrite", params := #[0], blocks := #[
+      { id := 0, stmts := #[.constImm 1 1, .constImm 2 2], term := .jmp 1 #[2, 1] },
+      { id := 1, params := #[1, 2], term := .ret 1 }] }
+    rodata := ByteArray.empty }
+
+theorem parallel_overwrite_rejected :
+    checkRegFacts parallelOverwrite [(("parallelOverwrite", 1), [.eqImm 1 1])] = false ∧
+      checkRegFacts parallelOverwrite [(("parallelOverwrite", 1), [.eqImm 1 2, .eqImm 2 1])] = true := by
+  decide +kernel
+
+/-- A caller's register is not a callee entry invariant. -/
+def callerCallee : Program :=
+  { entry := { name := "caller", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 32 1, .call (some 1) "callee_" #[0]], term := .ret 1 }] }
+    helpers := #[{ name := "callee", labelPrefix := "callee_", params := #[0], blocks := #[
+      { id := 0, term := .jmp 1 #[] }, { id := 1, term := .ret 32 }] }]
+    rodata := ByteArray.empty }
+
+theorem caller_callee_leak_rejected :
+    checkRegFacts callerCallee [(("callee", 0), [.eqImm 32 1])] = false ∧
+      checkRegFacts callerCallee [(("callee", 1), [.eqImm 32 1])] = false := by
+  decide +kernel
+
+/-- Literal operands use the same certified resolution as statically bound variables. -/
+def literalOperandSource : MonoProgram :=
+  ⟨`literalOperand, [⟨`literalOperand, [0],
+    .letBind 1 (.atom (.lit (.uint64 1)))
+      (.letBind 2 (.app `UInt64.sub [.var 0, .lit (.uint64 1)]) (.ret 2))⟩]⟩
+
+def literalOperandTarget : Program :=
+  { entry := { name := "literalOperand", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 32 1, .binOp .sub64 33 0 32], term := .ret 33 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d1_literal_evidence" : term => do
+  match LowerTrace.emitRaw literalOperandSource.entry literalOperandTarget literalOperandSource [] with
+  | .error msg => throwError "Step98d1 literal: {msg}"
+  | .ok ev => return toExpr ev
+
+def literalOperandEvidence : LowerEvidence := step98d1_literal_evidence
+
+theorem literal_operand_emitRaw :
+    LowerTrace.emitRaw literalOperandSource.entry literalOperandTarget literalOperandSource [] =
+      .ok literalOperandEvidence := by
+  kernel_refl_before
+
+theorem literal_operand_validated :
+    LowerABIEndToEnd.validateLowerProgramABI literalOperandSource [] literalOperandTarget
+      literalOperandEvidence.lowerCert = true ∧
+      LowerABIEndToEnd.validateLowerProgramABI literalOperandSource [] literalOperandTarget
+        literalOperandEvidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+def wrongScalarRegister : Program :=
+  { staticOperandTarget with entry.blocks := staticOperandTarget.entry.blocks.modify 2 fun b =>
+      { b with stmts := #[.binOp .sub64 33 0 2] } }
+
+theorem wrong_scalar_register_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI staticOperandSource [] wrongScalarRegister
+      staticOperandEvidence.lowerCert = false ∧
+      LowerABIEndToEnd.validateLowerProgramABI staticOperandSource [] wrongScalarRegister
+        staticOperandEvidence.lowerCert .allocationCursor = false := by
+  decide +kernel
+
+/-- The first reuse candidate also fails. Its nodes and memo entries must be rolled back. -/
+def reuseBacktrackSource : MonoProgram :=
+  ⟨`reuseBacktrack, [⟨`reuseBacktrack, [0],
+    .letBind 1 (.atom (.lit (.uint64 1)))
+      (.letBind 2 (.atom (.lit (.uint64 1)))
+        (.letBind 3 (.atom (.lit (.uint64 1))) (.ret 3)))⟩]⟩
+
+def reuseBacktrackTarget : Program :=
+  { entry := { name := "reuseBacktrack", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 34 1, .constImm 32 1], term := .ret 32 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d1_backtrack_evidence" : term => do
+  match LowerTrace.emitRaw reuseBacktrackSource.entry reuseBacktrackTarget reuseBacktrackSource [] with
+  | .error msg => throwError "Step98d1 reuse backtrack: {msg}"
+  | .ok ev => return toExpr ev
+
+def reuseBacktrackEvidence : LowerEvidence := step98d1_backtrack_evidence
+
+theorem reuse_backtrack_emitRaw :
+    LowerTrace.emitRaw reuseBacktrackSource.entry reuseBacktrackTarget reuseBacktrackSource [] =
+      .ok reuseBacktrackEvidence := by
+  kernel_refl_before
+
+theorem reuse_backtrack_validated :
+    LowerABIEndToEnd.validateLowerProgramABI reuseBacktrackSource [] reuseBacktrackTarget
+      reuseBacktrackEvidence.lowerCert = true ∧ reuseBacktrackEvidence.lowerCert.nodes.size = 4 := by
+  decide +kernel
+
+end Step98d1
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -1656,3 +1994,40 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.empty_candidates_diagnostic
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.live_erased_jump_check_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.cse_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.cse_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.cse_cursor_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.branch_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.branch_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.branch_cursor_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.wrong_immediate_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.clobbered_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.one_sided_join_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.reversed_branch_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.stale_cse_facts_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.loop_facts_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.cse_reuses_r32
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.delayed_copy_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.delayed_copy_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.delayed_copy_keeps_static
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.static_operand_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.static_operand_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.static_operand_cursor_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.static_operand_preserved
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.clobbering_loop_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.ne_true_refinement_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.parallel_overwrite_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.caller_callee_leak_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.literal_operand_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.literal_operand_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.wrong_scalar_register_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.reuse_backtrack_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.reuse_backtrack_validated

@@ -40,7 +40,7 @@ private def advance (loc : IRLoc) (count : Nat) : IRLoc :=
 
 /-- Bindings use actual emitted destinations. Entry error literals stay static for the
     entry-return rule. Helper error payloads materialize before their output-slot stores. -/
-private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
+private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
     (body : MonoCode) (jpMap : List (MonoVar × Nat)) (kont : KontMode) (depth : Option Nat) :
     Except String (LowerRule × VarRep × IRLoc) := do
   let blk ← blockAt p loc
@@ -51,14 +51,17 @@ private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
     let staticError := match body with
       | .letBind _ (.ctor 1 _) _ => true
       | _ => false
-    match ss, rep with
-    | .constImm r v :: _, .constScalar c =>
-      if v == c && (!staticError || loc.helperLabel?.isSome) then return (.val, .reg r, advance loc 1)
-      else return (.val, rep, loc)
-    | .mov r s :: _, .reg t =>
-      if s == t then return (.val, .reg r, advance loc 1)
-      else return (.val, rep, loc)
-    | _, _ => return (.val, rep, loc)
+    match rep with
+    | .constScalar c =>
+      if !staticError || loc.helperLabel?.isSome then
+        if let .constImm r v :: _ := ss then
+          if v == c then return (.val, .reg r, advance loc 1)
+      return (.val, rep, loc)
+    | .reg t =>
+      if let .mov r s :: _ := ss then
+        if s == t then return (.val, .reg r, advance loc 1)
+      return (.val, rep, loc)
+    | _ => return (.val, rep, loc)
   | .ctor tag args => return (.layout, .ctorTag tag (← args.mapM (atomRep vars)), loc)
   | .proj idx src =>
     let some (.ctorTag _ fs) := vars.lookup? src | throw "nonstatic replay projection"
@@ -74,7 +77,14 @@ private def binding (p : Program) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
     let n : LowerNode := ⟨0, .unreach, loc, vars, jpMap, depth, .mem, [], kont⟩
     if let some a := LowerMemory.access? ctx n then
       if fn == a.name then return (.mem, a.rep, advance loc 1)
-    let some (sh, _, _) := LowerScalar.plan true vars fn args <|> LowerScalar.plan false vars fn args
+    let fs := LowerRegFacts.atLoc p regFacts loc
+    let candidates := LowerScalar.planWithFacts true fs vars fn args ++
+      LowerScalar.planWithFacts false fs vars fn args
+    let fitsSlice : (LowerScalar.Shape × VReg × VReg) → Bool := fun (sh, a, b) =>
+      ss.take sh.len == sh.stmts a b (LowerScalar.slot ss 0) (LowerScalar.slot ss 1)
+        (LowerScalar.slot ss 2) (LowerScalar.slot ss 3) (LowerScalar.slot ss (sh.len - 1))
+    let some (sh, _, _) := LowerScalar.plan true vars fn args <|>
+        LowerScalar.plan false vars fn args <|> candidates.find? fitsSlice
       | throw s!"unsupported replay application: {fn} {repr args}"
     let rd := LowerScalar.slot ss (sh.len - 1)
     return (.scalar, .reg rd, advance loc sh.len)
@@ -160,6 +170,7 @@ private structure ReplayState where
   helpers : Array HelperBinding := #[]
   joinAttempts : Nat := 0
   pruneJoins : Bool := true
+  regFacts : LowerRegFacts.RegFactsCert := []
 
 private abbrev ReplayM := StateT ReplayState (Except String)
 
@@ -556,19 +567,50 @@ private def replay (source : MonoProgram) (p : Program) :
           let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
           unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
           return id
-      let (rule, rep, next) ← binding p vars loc rhs body jpMap kont depth
-      let id ← node code loc vars rule kont jpMap depth reuse
-      let retained := vars.filter (fun q => q.1 != dst)
-      let vars := match rule, rep with
-        | .syscall, .erased => retained
-        | _, _ => (dst, rep) :: retained
-      let succ ← replay source p fuel body next vars jpMap kont depth none
-      link id [succ]
-      if let .app `LeanSVM.rawStackAlloc _ := rhs then
-        let ctx ← context source p
-        let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
-        unless LowerStackAlloc.checkStackAllocNode ctx n do throw "replay stack allocation rejected"
-      return id
+      let (rule, rep, next) ← binding p (← get).regFacts vars loc rhs body jpMap kont depth
+      let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
+        let id ← node code loc vars rule kont jpMap depth reuse
+        let retained := vars.filter (fun q => q.1 != dst)
+        let vars := match rule, rep with
+          | .syscall, .erased => retained
+          | _, _ => (dst, rep) :: retained
+        let succ ← replay source p fuel body next vars jpMap kont depth none
+        link id [succ]
+        if let .app `LeanSVM.rawStackAlloc _ := rhs then
+          let ctx ← context source p
+          let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
+          unless LowerStackAlloc.checkStackAllocNode ctx n do throw "replay stack allocation rejected"
+        return id
+      if let (.atom _, .val, .constScalar c) := (rhs, rule, rep) then
+        let staticError := match body with
+          | .letBind _ (.ctor 1 _) _ => true
+          | _ => false
+        let facts := LowerRegFacts.atLoc p (← get).regFacts loc
+        let choices := facts.filter fun fact => match fact with
+          | .eqImm _ w => w == c
+          | _ => false
+        if (!staticError || loc.helperLabel?.isSome) && !choices.isEmpty then
+          let saved ← get
+          let checkedBinding (choice : VarRep) : ReplayM Nat := do
+            let id ← continueBinding rule choice next
+            let ctx ← context source p
+            for n in ctx.cert.nodes.toList.drop saved.nodes.size do
+              if n.rule == .ret || n.rule == .syscall || n.rule == .scalar then
+                unless LowerABIEndToEnd.validateLowerNodeABI ctx n do
+                  throw "replay static continuation rejected"
+            return id
+          match (checkedBinding rep).run saved with
+          | .ok (id, nextState) =>
+            set nextState
+            return id
+          | .error msg =>
+            set saved
+            for fact in choices do
+              if let .eqImm r w := fact then
+                if w == c then
+                  if let some id ← attemptReplay (checkedBinding (.reg r)) then return id
+            throw msg
+      continueBinding rule rep next
     | .cases discr alts dflt =>
       let id ← node code loc vars .control kont jpMap depth reuse
       let replayStatic tag fields : ReplayM Nat := do
@@ -733,7 +775,7 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     | [arg] =>
       match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
           (.direct none)
-          (some 0) none).run { pruneJoins := prune } with
+          (some 0) none).run { pruneJoins := prune, regFacts := LowerRegFacts.computeRegFacts p } with
       | .error msg => .error msg
       | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩⟩
     | _ => .error "replay entry must be unary"
@@ -745,7 +787,7 @@ def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
   let d ← requireSome "missing replay entry" (findDecl m entry)
   let [arg] := d.params | throw "replay entry must be unary"
   let (_, st) ← (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
-    (.direct none) (some 0) none).run { pruneJoins := prune }
+    (.direct none) (some 0) none).run { pruneJoins := prune, regFacts := LowerRegFacts.computeRegFacts p }
   return st.joinAttempts
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.

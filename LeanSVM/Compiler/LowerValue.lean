@@ -1,4 +1,5 @@
 import LeanSVM.Compiler.LowerCertificate
+import LeanSVM.Compiler.LowerRegFacts
 import LeanSVM.Verify.Hygiene
 
 namespace LeanSVM.Compiler.LowerValue
@@ -446,6 +447,139 @@ theorem clobber_rejected :
   simp [checkValue, valueContext, clobberNode, clobberSucc, witnessNode0, witnessNode1, action?,
     IRLoc.func?, findBlock?, Action.write, Action.input, ValueRel, avoids]
 
+open LowerRegFacts
+
+/-- A zero-instruction binding may read a certified constant register. -/
+def reuseAtom (facts : List RegFact) (m : VarMap) (a : MonoAtom) (rep : VarRep) : Bool :=
+  match rep with
+  | .reg r =>
+    let has (rep : VarRep) := match rep with
+      | .constScalar w => decide (.eqImm r w ∈ facts)
+      | _ => false
+    match a with
+    | .lit l => has (literalRep l)
+    | .var x => m.any (fun p => decide (p.1 = x) && has p.2)
+    | .erased => false
+  | _ => false
+
+theorem reuse_matches {facts m a rep st env}
+    (h : reuseAtom facts m a rep = true) (hf : FactsHold facts st)
+    (hv : ∀ p ∈ m, ∃ val, env.vars p.1 = some val ∧ p.2.Matches st val) :
+    ∃ val, evalAtom env a = some val ∧ rep.Matches st val := by
+  cases rep
+  all_goals try simp [reuseAtom] at h
+  next r =>
+    have hw : ∃ w, ValueRel m a (.constScalar w) ∧ .eqImm r w ∈ facts := by
+      cases a with
+      | lit l =>
+        dsimp only at h
+        split at h
+        next w he => exact ⟨w, he.symm, of_decide_eq_true h⟩
+        next => contradiction
+      | var x =>
+        dsimp only at h
+        obtain ⟨p, hp, hh⟩ := List.any_eq_true.mp h
+        obtain ⟨hx, hh⟩ := Bool.and_eq_true_iff.mp hh
+        have hx : p.1 = x := of_decide_eq_true hx
+        split at hh
+        next w he =>
+          refine ⟨w, ?_, of_decide_eq_true hh⟩
+          have hp' : p = (x, .constScalar w) := Prod.ext hx he
+          simpa only [ValueRel, hp'] using hp
+        next => contradiction
+      | erased => contradiction
+    obtain ⟨w, hw, hm⟩ := hw
+    obtain ⟨val, he, hv⟩ := value_sound hv hw
+    refine ⟨val, he, ?_⟩
+    have hr := hf _ hm
+    cases val
+    all_goals simp_all [VarRep.Matches, RegFact.Holds]
+
+def checkReuse (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .val && match n.srcCode, n.succs with
+  | .letBind dst (.atom atom) body, [j] =>
+    match ctx.cert.nodes[j]? with
+    | none => false
+    | some s =>
+      decide (∃ p ∈ s.varMap, p.1 = dst) && decide (s.srcCode = body) &&
+      decide (s.irLoc = n.irLoc) && decide (Flow n s) &&
+      decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) &&
+      s.varMap.all (fun p => if p.1 = dst then
+          reuseAtom (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) n.varMap atom p.2
+        else decide (p ∈ n.varMap))
+  | _, _ => false
+
+/-- The binding checker obtains its register equality from the current semantic facts. -/
+theorem checkReuse_sound {ctx n dst atom body j s st env val}
+    (hc : checkReuse ctx n = true) (hcode : n.srcCode = .letBind dst (.atom atom) body)
+    (hsucc : n.succs = [j]) (hn : ctx.cert.nodes[j]? = some s)
+    (hf : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) st)
+    (hv : ∀ p ∈ n.varMap, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (he : evalAtom env atom = some val) :
+    ∀ p ∈ s.varMap, ∃ v, (env.bind dst val).vars p.1 = some v ∧ p.2.Matches st v := by
+  simp only [checkReuse, hcode, hsucc, hn, Bool.and_eq_true, decide_eq_true_eq,
+    List.all_eq_true] at hc
+  intro p hp
+  have hh := hc.2.2 p hp
+  by_cases hd : p.1 = dst
+  · rw [ite_eq_left hd] at hh
+    obtain ⟨v, hev, hm⟩ := reuse_matches hh hf hv
+    have heq := Option.some.inj (hev.symm.trans he)
+    subst v
+    exact ⟨val, by simp [MonoEnv.bind, hd], hm⟩
+  · rw [ite_eq_right hd] at hh
+    obtain ⟨v, hev, hm⟩ := hv p (of_decide_eq_true hh)
+    exact ⟨v, by simpa [MonoEnv.bind, hd] using hev, hm⟩
+
+theorem reuse_simulation {K : KontSpec} {P ctx n}
+    (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → Flow n s →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (h : checkReuse ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
+  have hc := h
+  simp only [checkReuse, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  split at h
+  next dst atom body j hcode hsucc =>
+    split at h
+    next => contradiction
+    next s hn =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+      obtain ⟨⟨⟨⟨⟨_, hbody⟩, hloc⟩, hflow⟩, hjps⟩, _⟩ := h
+      intro ks x ms ic cs hr _
+      obtain ⟨code, env, k, mc, hms, hcode', ⟨hk, hfact⟩, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+        hm, hh, hsp, hro, hv, hj⟩ := hr
+      have hhere := cursor_atLoc (hfact ic List.mem_cons_self) hf hb hblk hstmts
+      subst ms
+      rw [hcode', hcode]
+      constructor
+      · intro y hs
+        cases hs
+      · intro code' env' k' mc' hs
+        cases hs with
+        | letVal heval =>
+          rename_i val
+          have he : evalAtom env atom = some val := by
+            cases ha : evalAtom env atom with
+            | none => simp [evalRhs, ha] at heval
+            | some v =>
+              simp only [evalRhs, ha, RhsOut.val.injEq] at heval
+              obtain ⟨rfl, rfl⟩ := heval
+              rfl
+          have heq : mc' = mc := by simpa [evalRhs, he] using heval.symm
+          subst mc'
+          refine ⟨j, by simp [hsucc], s, ks, ic, cs, hn, .refl _, ?_⟩
+          exact ⟨body, env.bind dst val, k, mc, rfl, hbody.symm,
+            ⟨hmove hloc hflow hk, hfact⟩, hflow.depth hd,
+            hloc ▸ hf, hloc ▸ hb, ⟨blk, hblk, hloc ▸ hstmts⟩, hm, hh, hsp, hro,
+            checkReuse_sound hc hcode hsucc hn hhere hv he, jp_subset hjps hj⟩
+        | letCall heval =>
+          cases ha : evalAtom env atom
+          all_goals simp [evalRhs, ha] at heval
+  next => contradiction
+
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerValue."
 
 end LeanSVM.Compiler.LowerValue
+
+#print axioms LeanSVM.Compiler.LowerValue.reuse_matches
+#print axioms LeanSVM.Compiler.LowerValue.checkReuse_sound

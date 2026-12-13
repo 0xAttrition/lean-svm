@@ -99,7 +99,7 @@ def strictFailedLowerNodes (p : Program) (ev : LowerEvidence) :
   let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
   ev.lowerCert.nodes.toList.filterMap fun n =>
     if LowerEndToEnd.validateLowerNode ctx n ||
-        (LowerABIEndToEnd.validateLowerNodeABI ctx n && LowerABIEndToEnd.checkABICore ctx n) then
+        (LowerABIEndToEnd.validateLowerNodeABI ctx n && LowerABIEndToEnd.checkABICoreFacts ctx n) then
       none else some (n.id, n.rule)
 
 /-- Read-only independent validators, also usable on deliberately mutated diagnostic fixtures. -/

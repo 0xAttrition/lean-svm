@@ -717,6 +717,138 @@ theorem plan_sound {production : Bool} {m : VarMap} {env : MonoEnv} {st : IRStat
   | [], hp => simp [plan] at hp
   | _ :: _ :: _ :: _, hp => simp [plan] at hp
 
+open LowerRegFacts
+
+/-- First certified register holding the requested constant. -/
+def findEqImm (fs : List RegFact) (w : UInt64) : Option VReg :=
+  fs.findSome? fun f => match f with
+    | .eqImm r v => if v == w then some r else none
+    | _ => none
+
+/-- Resolve static scalar operands only through certified register facts. -/
+def regOfWithFacts (fs : List RegFact) (m : VarMap) : MonoAtom → Option VReg
+  | .var x => match m.lookup? x with
+    | some (.reg r) => some r
+    | some (.constScalar w) => findEqImm fs w
+    | _ => none
+  | .lit (.uint64 w) => findEqImm fs w
+  | _ => none
+
+theorem findEqImm_sound {fs w r st} (hf : FactsHold fs st)
+    (h : findEqImm fs w = some r) : st.vregs r = w := by
+  induction fs with
+  | nil => simp [findEqImm] at h
+  | cons f fs ih =>
+    cases f with
+    | isBit a =>
+      exact ih (fun f hm => hf f (List.mem_cons_of_mem _ hm)) (by simpa [findEqImm] using h)
+    | eqImm a v =>
+      by_cases he : v = w
+      · simp [findEqImm, he] at h
+        subst r
+        subst v
+        exact hf _ List.mem_cons_self
+      · simp [findEqImm, he] at h
+        exact ih (fun f hm => hf f (List.mem_cons_of_mem _ hm)) (by simpa [findEqImm] using h)
+
+theorem regOfWithFacts_sound {fs m env st atom r}
+    (hf : FactsHold fs st)
+    (hv : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (hr : regOfWithFacts fs m atom = some r) :
+    evalAtom env atom = some (.scalar (st.vregs r)) := by
+  cases atom with
+  | var x =>
+    cases hl : m.lookup? x with
+    | none => simp [regOfWithFacts, hl] at hr
+    | some rep =>
+      cases rep
+      all_goals try simp [regOfWithFacts, hl] at hr
+      case reg a =>
+        exact regOf_sound hv (by simpa [regOf, hl] using hr)
+      case constScalar w =>
+        have he := findEqImm_sound hf hr
+        obtain ⟨p, hp, hpe⟩ := Option.map_eq_some_iff.mp hl
+        have hx : p.1 = x := by simpa using List.find?_some hp
+        obtain ⟨v, hev, hm⟩ := hv p (List.mem_of_find?_eq_some hp)
+        rw [hpe] at hm
+        cases v
+        all_goals simp_all [VarRep.Matches, evalAtom]
+  | lit l =>
+    cases l
+    all_goals try simp [regOfWithFacts] at hr
+    next w =>
+      have he := findEqImm_sound hf hr
+      simp [evalAtom, litVal, he]
+  | erased => simp [regOfWithFacts] at hr
+
+/-- Enumerate all certified choices, retaining direct register operands. -/
+def regsWithFacts (fs : List RegFact) (m : VarMap) (a : MonoAtom) : List VReg :=
+  match regOf m a with
+  | some r => [r]
+  | none => fs.flatMap (fun f => (regOfWithFacts [f] m a).toList)
+
+theorem regsWithFacts_sound {fs m env st atom r}
+    (hf : FactsHold fs st)
+    (hv : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (hr : r ∈ regsWithFacts fs m atom) : evalAtom env atom = some (.scalar (st.vregs r)) := by
+  unfold regsWithFacts at hr
+  cases hd : regOf m atom with
+  | some a =>
+    simp only [hd, List.mem_singleton] at hr
+    subst r
+    exact regOf_sound hv hd
+  | none =>
+    rw [hd] at hr
+    obtain ⟨f, hmem, hr⟩ := List.mem_flatMap.mp hr
+    apply regOfWithFacts_sound (fs := [f]) _ hv (Option.mem_toList.mp hr)
+    intro g hg
+    have he : g = f := by simpa using hg
+    subst g
+    exact hf f hmem
+
+/-- All operand plans are checked against the actual slice before selecting a register. -/
+def planWithFacts (production : Bool) (fs : List RegFact) (m : VarMap) (fn : Lean.Name) :
+    List MonoAtom → List (Shape × VReg × VReg)
+  | [x] => match (unSpecs production).lookup fn with
+    | some sh => (regsWithFacts fs m x).map (fun a => (sh, a, a))
+    | none => []
+  | [x, y] => match (binSpecs production).lookup fn with
+    | some sh => (regsWithFacts fs m x).flatMap fun a =>
+        (regsWithFacts fs m y).map (fun b => (sh, a, b))
+    | none => []
+  | _ => []
+
+theorem planWithFacts_sound {production fs m env st args fn sh a b}
+    (hf : FactsHold fs st)
+    (hv : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (hp : (sh, a, b) ∈ planWithFacts production fs m fn args) :
+    ∃ xs, evalAtoms env args = some xs ∧
+      ∀ ro mc, evalPrim ro fn xs mc = .val (.scalar (sh.out (st.vregs a) (st.vregs b))) mc := by
+  match args with
+  | [x] =>
+    simp only [planWithFacts] at hp
+    cases hs : (unSpecs production).lookup fn with
+    | none => simp [hs] at hp
+    | some sh' =>
+      rw [hs] at hp
+      obtain ⟨r, hr, he⟩ := List.mem_map.mp hp
+      cases he
+      exact ⟨_, by simp [evalAtoms, regsWithFacts_sound hf hv hr],
+        fun ro mc => eval_un production ro fn _ hs _ _ mc⟩
+  | [x, y] =>
+    simp only [planWithFacts] at hp
+    cases hs : (binSpecs production).lookup fn with
+    | none => simp [hs] at hp
+    | some sh' =>
+      rw [hs] at hp
+      obtain ⟨ra, hra, hr⟩ := List.mem_flatMap.mp hp
+      obtain ⟨rb, hrb, he⟩ := List.mem_map.mp hr
+      cases he
+      exact ⟨_, by simp [evalAtoms, regsWithFacts_sound hf hv hra, regsWithFacts_sound hf hv hrb],
+        fun ro mc => eval_bin production ro fn _ hs _ _ mc⟩
+  | [] => simp [planWithFacts] at hp
+  | _ :: _ :: _ :: _ => simp [planWithFacts] at hp
+
 /-- Every accepted scalar node simulates one source step with a finite local IR slice. -/
 theorem checkScalarWith_sound (production : Bool) : RuleSound (checkScalarWith production) := by
   intro ctx n h
@@ -812,6 +944,121 @@ theorem checkScalar_sound : RuleSound checkScalar := by
   rcases h with h | h
   · exact checkScalarWith_sound false ctx n h
   · exact checkScalarWith_sound true ctx n h
+
+/-- Certified operands are enumerated so repeated constants select the emitted register. -/
+def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .scalar && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) body, [j] =>
+    match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
+    | some s, some f => match findBlock? f.blocks.toList n.irLoc.blockId with
+      | some blk =>
+        (planWithFacts production (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc)
+          n.varMap fn args).any fun (sh, a, b) => sliceOk ctx n s dst fn body sh a b blk
+      | none => false
+    | _, _ => false
+  | _, _ => false
+
+def checkScalarFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkScalarFactsWith false ctx n || checkScalarFactsWith true ctx n
+
+/-- Every accepted scalar node simulates one source step with a finite local IR slice. -/
+theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n : LowerNode)
+    (h : checkScalarFactsWith production ctx n = true) :
+    NodeSimulationWith (withFacts PlainK) P ctx n := by
+  simp only [checkScalarFactsWith, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  split at h
+  next dst fn args body j hcode hsucc =>
+    split at h
+    next s f hn hfc =>
+      split at h
+      next blk hblkc =>
+        obtain ⟨⟨sh, a, b⟩, hplan, h⟩ := List.any_eq_true.mp h
+        simp only [sliceOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+        obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdecl, hsafe⟩, hslice⟩, hloc⟩, hnd⟩, ha⟩, hb⟩, hbody⟩, hdepth⟩, hjps⟩,
+          hjp⟩, hvars⟩ := h
+        intro ks x ms ic cs hrel _
+        obtain ⟨code, env, k, mc, hms, hc, ⟨hk, hfacts⟩, hd, hf, hb', ⟨blk', hblk', hstmts⟩,
+          hm, hh, hsp, hro, hv, hj⟩ := hrel
+        have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb' hblk' hstmts
+        subst ms
+        rw [hc, hcode]
+        refine ⟨?_, ?_⟩
+        · intro y hstep
+          cases hstep
+        · intro code' env' k' mc' hstep
+          obtain ⟨xs, hxs, hprim⟩ := planWithFacts_sound hhere hv hplan
+          have hdecl' : findDecl ctx.source fn = none := Option.isNone_iff_eq_none.mp hdecl
+          cases hstep with
+          | letCall heval => simp [evalRhs, hxs, hdecl', hprim] at heval
+          | letVal heval =>
+            rename_i val
+            simp only [evalRhs, hxs, hdecl', hprim, RhsOut.val.injEq] at heval
+            obtain ⟨rfl, rfl⟩ := heval
+            have hff : f = ic.func := Option.some.inj (hfc.symm.trans hf)
+            subst hff
+            rw [← hb'] at hblkc
+            have hbb : blk = blk' := Option.some.inj (hblkc.symm.trans hblk')
+            subst hbb
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) (sh.len - 1) = rd
+              at hslice hnd ha hb hjp hvars
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 0 = w1
+              at hslice hnd ha hb hjp hvars
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 1 = w2
+              at hslice hnd ha hb hjp hvars
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 2 = w3
+              at hslice hnd ha hb hjp hvars
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 3 = w4
+              at hslice hnd ha hb hjp hvars
+            have hlen := List.take_append_drop sh.len (blk.stmts.toList.drop n.irLoc.stmtIdx)
+            rw [hslice] at hlen
+            have hrest : ic.stmts = sh.stmts a b w1 w2 w3 w4 rd ++
+                blk.stmts.toList.drop s.irLoc.stmtIdx := by
+              rw [hstmts, ← hlen, hloc]
+              simp [List.drop_drop]
+            have halu := Shape.alu sh hsafe a b w1 w2 w3 w4 rd
+            obtain ⟨st', hev⟩ := eval_exists (sh.stmts a b w1 w2 w3 w4 rd) ic.st halu
+            have hseg := segs_of_eval ctx.target _ ic _ st' hrest halu hev
+            have hch := chain_of_eval _ _ _ halu hev
+            rw [Shape.writes_eq] at hch
+            have hval := Shape.val sh hsafe a b w1 w2 w3 w4 rd ic.st st' hnd ha hb hev
+            obtain ⟨hmem, hsptr, hrod⟩ := hch.fields
+            refine ⟨j, by simp [hsucc], s, ks, _, cs, hn, StackSegs.of_segs hseg cs, ?_⟩
+            refine ⟨body, env.bind dst (.scalar (sh.out (ic.st.vregs a) (ic.st.vregs b))), k, mc, rfl,
+              hbody.symm, ?_, hdepth.depth hd, ?_, ?_,
+              ⟨blk, hblkc, rfl⟩, ?_, hh, ?_, ?_, ?_, ?_⟩
+            · constructor
+              · exact hdepth.move hk
+              · exact StackSegs_preserves_facts (compute_checked ctx.target)
+                  (StackSegs.of_segs hseg cs) hfacts
+            · simpa [hloc, IRLoc.func?] using hf
+            · simpa [hloc] using hb'
+            · simpa [hmem] using hm
+            · simpa [hsptr] using hsp
+            · simpa [hrod] using hro
+            · intro p hp
+              have hpv := hvars p hp
+              by_cases he : p.1 = dst
+              · simp only [he, ↓reduceIte, decide_eq_true_eq] at hpv
+                refine ⟨.scalar (sh.out (ic.st.vregs a) (ic.st.vregs b)), by simp [MonoEnv.bind, he], ?_⟩
+                rw [hpv]
+                exact hval
+              · simp only [he, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq,
+                  List.all_eq_true] at hpv
+                obtain ⟨v, hev', hmatch⟩ := hv p hpv.1
+                exact ⟨v, by simpa [MonoEnv.bind, he] using hev',
+                  hch.matches p.2 v (fun w hw => (avK_eq w p.2).symm.trans (hpv.2 w hw)) hmatch⟩
+            · exact hch.jp hjp (jp_subset hjps hj)
+      next => contradiction
+    next => contradiction
+  next => contradiction
+
+theorem checkScalarFacts_sound {P} (ctx : LowerCtx) (n : LowerNode)
+    (h : checkScalarFacts ctx n = true) :
+    NodeSimulationWith (withFacts PlainK) P ctx n := by
+  obtain h | h := Bool.or_eq_true_iff.mp h
+  · exact checkScalarFactsWith_sound false ctx n h
+  · exact checkScalarFactsWith_sound true ctx n h
 
 /-! ## Non-vacuity and rejection witnesses -/
 
@@ -1019,3 +1266,6 @@ theorem production_wrong_shift_mask_rejected :
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerScalar."
 
 end LeanSVM.Compiler.LowerScalar
+
+#print axioms LeanSVM.Compiler.LowerScalar.regOfWithFacts_sound
+#print axioms LeanSVM.Compiler.LowerScalar.checkScalarFacts_sound

@@ -21,6 +21,7 @@ open LeanSVM.Compiler.LowerValue LeanSVM.Compiler.LowerLayout
 open LeanSVM.Compiler.LowerHelpers LeanSVM.Compiler.LowerHelpers.Support
 open LeanSVM.Compiler.LowerHelperABI LeanSVM.Compiler.ProgramRefinement
 open LeanSVM.Compiler.LowerScratchObs
+open LeanSVM.Compiler.LowerRegFacts
 
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
@@ -701,6 +702,137 @@ theorem check_sound (ctx : LowerCtx) (n : LowerNode) (h : check ctx n = true) :
   obtain h | h := Bool.or_eq_true_iff.mp h
   · exact sound false ctx n h
   · exact sound true ctx n h
+
+def checkFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .scalar && match n.srcCode, n.succs with
+  | .letBind dst (.app fn args) body, [j] =>
+    match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
+    | some s, some f =>
+      match findBlock? f.blocks.toList n.irLoc.blockId with
+      | some blk =>
+        (planWithFacts production (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc)
+          n.varMap fn args).any fun (sh, a, b) =>
+          sliceOk ctx n s dst fn body sh a b blk &&
+          decide (∀ sg, modeOf ctx n.irLoc.helperLabel? = some sg →
+            sg.out ∉ sh.writes (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 0)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 1)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 2)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 3)
+              (slot (blk.stmts.toList.drop n.irLoc.stmtIdx) (sh.len - 1)))
+      | none => false
+    | _, _ => false
+  | _, _ => false
+
+theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
+    (h : checkFactsWith production ctx n = true) : NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
+  simp only [checkFactsWith, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  split at h
+  next dst fn args body j hcode hsucc =>
+    split at h
+    next s f hn hfc =>
+      split at h
+      next blk hblkc =>
+        obtain ⟨⟨sh, a, b⟩, hplan, h⟩ := List.any_eq_true.mp h
+        obtain ⟨h, hprotect⟩ := Bool.and_eq_true_iff.mp h
+        have hout := of_decide_eq_true hprotect
+        simp only [sliceOk, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+        obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hdecl, hsafe⟩, hslice⟩, hloc⟩, hnd⟩, ha⟩, hb⟩, hbody⟩, hdepth⟩, hjps⟩,
+          hjp⟩, hvars⟩ := h
+        intro ks x ms ic cs hrel _
+        obtain ⟨code, env, k, mc, hms, hc, ⟨hk, hfacts⟩, hd, hf, hb', ⟨blk', hblk', hstmts⟩,
+          hm, hh, hsp, hro, hv, hj⟩ := hrel
+        have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb' hblk' hstmts
+        subst ms
+        rw [hc, hcode]
+        refine ⟨?_, ?_⟩
+        · intro y hstep
+          cases hstep
+        · intro code' env' k' mc' hstep
+          obtain ⟨xs, hxs, hprim⟩ := planWithFacts_sound hhere hv hplan
+          have hdecl' : findDecl ctx.source fn = none := Option.isNone_iff_eq_none.mp hdecl
+          cases hstep with
+          | letCall heval => simp [evalRhs, hxs, hdecl', hprim] at heval
+          | letVal heval =>
+            rename_i val
+            simp only [evalRhs, hxs, hdecl', hprim, RhsOut.val.injEq] at heval
+            obtain ⟨rfl, rfl⟩ := heval
+            have hff : f = ic.func := Option.some.inj (hfc.symm.trans hf)
+            subst hff
+            rw [← hb'] at hblkc
+            have hbb : blk = blk' := Option.some.inj (hblkc.symm.trans hblk')
+            subst hbb
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) (sh.len - 1) = rd
+              at hslice hnd ha hb hjp hvars hout
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 0 = w1
+              at hslice hnd ha hb hjp hvars hout
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 1 = w2
+              at hslice hnd ha hb hjp hvars hout
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 2 = w3
+              at hslice hnd ha hb hjp hvars hout
+            generalize slot (blk.stmts.toList.drop n.irLoc.stmtIdx) 3 = w4
+              at hslice hnd ha hb hjp hvars hout
+            have hlen := List.take_append_drop sh.len (blk.stmts.toList.drop n.irLoc.stmtIdx)
+            rw [hslice] at hlen
+            have hrest : ic.stmts = sh.stmts a b w1 w2 w3 w4 rd ++
+                blk.stmts.toList.drop s.irLoc.stmtIdx := by
+              rw [hstmts, ← hlen, hloc]
+              simp [List.drop_drop]
+            have halu := Shape.alu sh hsafe a b w1 w2 w3 w4 rd
+            obtain ⟨st', hev⟩ := eval_exists (sh.stmts a b w1 w2 w3 w4 rd) ic.st halu
+            have hseg := segs_of_eval ctx.target _ ic _ st' hrest halu hev
+            have hch := chain_of_eval _ _ _ halu hev
+            rw [Shape.writes_eq] at hch
+            have hval := Shape.val sh hsafe a b w1 w2 w3 w4 rd ic.st st' hnd ha hb hev
+            obtain ⟨hmem, hsptr, hrod⟩ := hch.fields
+            refine ⟨j, by simp [hsucc], s, ks, _, cs, hn, StackSegs.of_segs hseg cs, ?_⟩
+            refine ⟨body, env.bind dst (.scalar (sh.out (ic.st.vregs a) (ic.st.vregs b))), k, mc, rfl,
+              hbody.symm, ?_, hdepth.depth hd, ?_, ?_,
+              ⟨blk, hblkc, rfl⟩, ?_, hh, ?_, ?_, ?_, ?_⟩
+            · constructor
+              · change ABIFrames ctx x (modeOf ctx s.irLoc.helperLabel?) _ s.irLoc.helperLabel? s.kont k ks cs
+                have hlabel : s.irLoc.helperLabel? = n.irLoc.helperLabel? := by simp [hloc]
+                rw [hlabel, hdepth.1]
+                apply ABIFrames.transport hk (.of_segs hseg)
+                intro sg hsg
+                have hav : ∀ w ∈ sh.writes w1 w2 w3 w4 rd, avoids w (.reg sg.out) = true := by
+                  intro w hw
+                  have hn : w ≠ sg.out := fun he => hout sg hsg (he ▸ hw)
+                  simpa [avoids] using hn
+                exact (hch.matches (.reg sg.out) (.scalar (ic.st.vregs sg.out)) hav rfl).symm
+              · exact StackSegs_preserves_facts (compute_checked ctx.target)
+                  (StackSegs.of_segs hseg cs) hfacts
+            · simpa [hloc, IRLoc.func?] using hf
+            · simpa [hloc] using hb'
+            · simpa [hmem] using hm
+            · simpa [hsptr] using hsp
+            · simpa [hrod] using hro
+            · intro p hp
+              have hpv := hvars p hp
+              by_cases he : p.1 = dst
+              · simp only [he, ↓reduceIte, decide_eq_true_eq] at hpv
+                refine ⟨.scalar (sh.out (ic.st.vregs a) (ic.st.vregs b)), by simp [MonoEnv.bind, he], ?_⟩
+                rw [hpv]
+                exact hval
+              · simp only [he, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq,
+                  List.all_eq_true] at hpv
+                obtain ⟨v, hev', hmatch⟩ := hv p hpv.1
+                exact ⟨v, by simpa [MonoEnv.bind, he] using hev',
+                  hch.matches p.2 v (fun w hw => (avK_eq w p.2).symm.trans (hpv.2 w hw)) hmatch⟩
+            · exact hch.jp hjp (jp_subset hjps hj)
+      next => contradiction
+    next => contradiction
+  next => contradiction
+
+
+def checkFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkFactsWith false ctx n || checkFactsWith true ctx n
+
+theorem checkFacts_sound (ctx : LowerCtx) (n : LowerNode) (h : checkFacts ctx n = true) :
+    NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
+  obtain h | h := Bool.or_eq_true_iff.mp h
+  · exact facts_sound false ctx n h
+  · exact facts_sound true ctx n h
 
 end ScalarLift
 
@@ -4754,9 +4886,9 @@ end InlineLift
 /-- Complete syntax dispatcher. The ABI composition below checks which lifts are available. -/
 def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.rule with
-  | .val => LowerValue.checkValue ctx n
+  | .val => LowerValue.checkValue ctx n || LowerValue.checkReuse ctx n
   | .layout => LowerLayout.checkLayout ctx n || checkLayoutABI ctx n
-  | .scalar => LowerScalar.checkScalar ctx n
+  | .scalar => LowerScalar.checkScalar ctx n || LowerScalar.checkScalarFacts ctx n
   | .arith => false
   | .mem => LowerMemory.checkMemory ctx n || LowerStackAlloc.checkStackAllocNode ctx n
   | .syscall => LowerEffects.checkSyscall ctx n
@@ -4779,12 +4911,15 @@ open LeanSVM LeanSVM.Compiler LowerSource LowerSemantics LowerObservation LowerC
 open CompileProofs LowerIRBridge LowerProofs ProgramRefinement
 open LowerStackAlloc LowerStackAlloc.Cursor
 
-def Rel (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
+def RelWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
     (ms : MonoState) (ic : IRCursor) (cs : List IRCursor) : Prop :=
   ∃ code env k mc, ms = .running code env k mc ∧
     (AllocationCursor.mk mc.sp mc.host.stackSp ic.env.stackSp).Rel mc ic ∧
-    StateRel ctx n ks { x with privateRegion := fun _ => False }
+    StateRelWith K ctx n ks { x with privateRegion := fun _ => False }
       (.running code env k (rebaseMach ic.env.stackSp mc)) ic cs
+
+abbrev Rel := RelWith PlainK
+abbrev RelFacts := RelWith (withFacts PlainK)
 
 def AllocationReady (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
   ∀ code env k mc, ms = .running code env k mc →
@@ -4792,29 +4927,32 @@ def AllocationReady (ctx : LowerCtx) (x : Input) (ms : MonoState) : Prop :=
       ∀ site, nodeSite? ctx n = some site →
         ∀ d, n.callDepth? = some d → mc.sp = x.initStackSp + UInt64.ofNat (4096 * d)
 
-def Simulation (ctx : LowerCtx) (n : LowerNode) : Prop :=
-  ∀ ks x ms ic cs, Rel ctx n ks x ms ic cs → AllocationReady ctx x ms →
+def SimulationWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) : Prop :=
+  ∀ ks x ms ic cs, RelWith K ctx n ks x ms ic cs → AllocationReady ctx x ms →
     (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
       ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧
         CursorObsEq { x with privateRegion := fun _ => False } y z) ∧
     (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
       ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
         StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
-        Rel ctx n' ks' x (.running code env k mc) ic' cs')
+        RelWith K ctx n' ks' x (.running code env k mc) ic' cs')
 
-theorem rel_of_rebased {ctx n ks x code env k mc ic cs}
-    (hr : StateRel ctx n ks { x with privateRegion := fun _ => False }
+abbrev Simulation := SimulationWith PlainK
+abbrev SimulationFacts := SimulationWith (withFacts PlainK)
+
+theorem rel_of_rebased {K : KontSpec} {ctx n ks x code env k mc ic cs}
+    (hr : StateRelWith K ctx n ks { x with privateRegion := fun _ => False }
       (.running code env k (rebaseMach ic.env.stackSp mc)) ic cs) :
-    Rel ctx n ks x (.running code env k mc) ic cs := by
+    RelWith K ctx n ks x (.running code env k mc) ic cs := by
   refine ⟨code, env, k, mc, rfl, ?_, hr⟩
   obtain ⟨c, e, kont, mach, he, _, _, _, _, _, _, _, hh, _⟩ := hr
   cases he
   exact ⟨rfl, rfl, rfl, hh.symm⟩
 
 theorem ordinary {ctx n}
-    (hsim : NodeSimulationFor LowerEndToEnd.EmptyPrivate ctx n)
+    (hsim : NodeSimulationWith (withFacts PlainK) LowerEndToEnd.EmptyPrivate ctx n)
     (hsafe : SafeCode n.srcCode) :
-    Simulation ctx n := by
+    SimulationFacts ctx n := by
   intro ks x ms ic cs hr _
   obtain ⟨code, env, k, mc, hms, hc, hr⟩ := hr
   have hcode : code = n.srcCode := by
@@ -4926,7 +5064,7 @@ def checkAlloc (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkStackAllocNode ctx n && n.callDepth?.isSome
 
 theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
-    (h : checkAlloc ctx n = true) : Simulation ctx n := by
+    (h : checkAlloc ctx n = true) : SimulationFacts ctx n := by
   obtain ⟨hcheck, hdepth⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨dst, fn, args, body, j, site, f, s, hcode, hsucc, hsite, hfunc, hnode,
     hl, hfn, hdecl, hoff, hbody, hpres⟩ := checkStackAllocNode_sound hcheck
@@ -4974,7 +5112,8 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
       cases heval'
       refine ⟨j, by simp [hsucc], s, ks, ic', cs, hnode, StackSegs.of_segs hseg cs, ?_⟩
       apply rel_of_rebased
-      refine ⟨body, _, k, _, rfl, hbody.symm, hflow.move hk hseg, hflow.depth hd,
+      refine ⟨body, _, k, _, rfl, hbody.symm, ⟨hflow.move hk.1 hseg, StackSegs_preserves_facts
+          (compute_checked ctx.target) (StackSegs.of_segs hseg cs) hk.2⟩, hflow.depth hd,
         ?_, ?_, ⟨blk, hblk, ?_⟩, hm, ?_, hsp, hro, ?_, ?_⟩
       · simpa [hloc, IRLoc.func?, ic'] using hf
       · simpa [hloc, ic'] using hb
@@ -5004,26 +5143,30 @@ open LeanSVM LeanSVM.Compiler LowerSource LowerSemantics LowerObservation LowerC
 open CompileProofs LowerIRBridge LowerProofs ProgramRefinement LowerValue SBPF Proofs
 open LowerStackAlloc LowerStackAlloc.Cursor
 
-def Terminal (ctx : LowerCtx) (n : LowerNode) : Prop :=
-  ∀ ks x ms ic cs, Rel ctx n ks x ms ic cs → ∀ y,
+def TerminalWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) : Prop :=
+  ∀ ks x ms ic cs, RelWith K ctx n ks x ms ic cs → ∀ y,
     MonoStepStar ctx.source ctx.rodata ms (.halted y) →
       ∃ ic' z, IRSegs ctx.target (bottom ic cs) ic' ∧
         ic'.Ret z.retCode z.finalMem z.finalHost ∧ CursorObsEq { x with privateRegion := fun _ => False } y z
 
-theorem halt_nil {ctx n ks x ms ic cs y} (hr : Rel ctx n ks x ms ic cs)
+abbrev Terminal := TerminalWith PlainK
+abbrev TerminalFacts := TerminalWith (withFacts PlainK)
+
+theorem halt_nil {K : KontSpec} (hempty : EmptyOK K) {ctx n ks x ms ic cs y}
+    (hr : RelWith K ctx n ks x ms ic cs)
     (hs : MonoStep ctx.source ctx.rodata ms (.halted y)) : ks = [] ∧ cs = [] := by
   obtain ⟨code, env, k, mc, hms, _, hr⟩ := hr
   obtain ⟨c, e, kont, mach, he, _, hk, _⟩ := hr
   cases he
   subst ms
   cases hs
-  exact KontRel.nil_left hk
+  exact hempty hk
 
-theorem star (ctx : LowerCtx)
-    (hsim : ∀ n ∈ ctx.cert.nodes.toList, Simulation ctx n ∨ Terminal ctx n) :
+theorem star {K : KontSpec} (hempty : EmptyOK K) (ctx : LowerCtx)
+    (hsim : ∀ n ∈ ctx.cert.nodes.toList, SimulationWith K ctx n ∨ TerminalWith K ctx n) :
     ∀ {ms t}, MonoStepStar ctx.source ctx.rodata ms t →
       ∀ y, t = .halted y → ∀ n ks x ic cs,
-        n ∈ ctx.cert.nodes.toList → Rel ctx n ks x ms ic cs →
+        n ∈ ctx.cert.nodes.toList → RelWith K ctx n ks x ms ic cs →
         StackGood ctx.target (ic :: cs) →
         (∀ s, MonoStepStar ctx.source ctx.rodata ms s → AllocationReady ctx x s) →
         ∃ ic' z, IRSegs ctx.target (bottom ic cs) ic' ∧
@@ -5046,7 +5189,7 @@ theorem star (ctx : LowerCtx)
           | refl => injection he
           | step h _ => cases h
         subst o
-        obtain ⟨_, hcs⟩ := halt_nil hr hs
+        obtain ⟨_, hcs⟩ := halt_nil hempty hr hs
         subst cs
         exact hnSim.1 y hs
       | trapped =>
@@ -5063,11 +5206,11 @@ theorem star (ctx : LowerCtx)
     · subst c
       exact hterm ks x a ic cs hr y (.step hs hrest)
 
-theorem rel_of_exact {ctx n ks x ms ic cs}
-    (hr : StateRel ctx n ks { x with privateRegion := fun _ => False } ms ic cs) :
-    Rel ctx n ks x ms ic cs := by
+theorem relWith_of_exact {K : KontSpec} {ctx n ks x ms ic cs}
+    (hr : StateRelWith K ctx n ks { x with privateRegion := fun _ => False } ms ic cs) :
+    RelWith K ctx n ks x ms ic cs := by
   obtain ⟨code, env, k, mc, hms, hrest⟩ := hr
-  have hr : StateRel ctx n ks { x with privateRegion := fun _ => False }
+  have hr : StateRelWith K ctx n ks { x with privateRegion := fun _ => False }
       (.running code env k mc) ic cs := ⟨code, env, k, mc, rfl, hrest⟩
   obtain ⟨hc, hk, hd, hf, hb, hblk, hm, hh, hsp, hro, hv, hj⟩ := hrest
   have he : rebaseMach ic.env.stackSp mc = mc := by
@@ -5078,8 +5221,16 @@ theorem rel_of_exact {ctx n ks x ms ic cs}
   rw [he]
   exact hr
 
-theorem compose (ctx : LowerCtx) (he : EntryRel ctx)
-    (hsim : ∀ n ∈ ctx.cert.nodes.toList, Simulation ctx n ∨ Terminal ctx n)
+theorem rel_of_exact {ctx n ks x ms ic cs}
+    (hr : StateRel ctx n ks { x with privateRegion := fun _ => False } ms ic cs) :
+    Rel ctx n ks x ms ic cs := relWith_of_exact hr
+
+theorem relFacts_of_exact {ctx n ks x ms ic cs}
+    (hr : StateRelWith (withFacts PlainK) ctx n ks { x with privateRegion := fun _ => False } ms ic cs) :
+    RelFacts ctx n ks x ms ic cs := relWith_of_exact hr
+
+theorem composeWith {K : KontSpec} (hempty : EmptyOK K) (ctx : LowerCtx) (he : EntryRelWith K ctx)
+    (hsim : ∀ n ∈ ctx.cert.nodes.toList, SimulationWith K ctx n ∨ TerminalWith K ctx n)
     (x : Input)
     (hinv : ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
       AllocationReady ctx x s) :
@@ -5100,11 +5251,14 @@ theorem compose (ctx : LowerCtx) (he : EntryRel ctx)
   | running code env k mc =>
     obtain ⟨blk, hb, n, hn, hr⟩ := he { x with privateRegion := fun _ => False } code env k mc hinit
     have hm : n ∈ ctx.cert.nodes.toList := Array.mem_toList_iff.mpr (Array.mem_of_getElem? hn)
-    obtain ⟨last, z, hrun, hret, ho⟩ := star ctx hsim hy y rfl n [] x _ [] hm
-      (rel_of_exact hr) True.intro hinv
+    obtain ⟨last, z, hrun, hret, ho⟩ := star hempty ctx hsim hy y rfl n [] x _ [] hm
+      (relWith_of_exact hr) True.intro hinv
     refine ⟨z, irRun_to_halts ⟨blk, hb, last, hrun, hret⟩, ho.1, ho.2.1, ?_⟩
     intro a _
     exact ho.2.2 a (fun h => h)
+
+abbrev compose := composeWith (K := PlainK) plain_empty
+abbrev composeFacts := composeWith (K := withFacts PlainK) (withFacts_empty plain_empty)
 
 end Cursor
 namespace Cursor
@@ -5129,7 +5283,7 @@ def checkFoldedReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
       | _, _ => false
   | _, _ => false
 
-theorem foldedReturn_sound {ctx n} (h : checkFoldedReturn ctx n = true) : Terminal ctx n := by
+theorem foldedReturn_sound {ctx n} (h : checkFoldedReturn ctx n = true) : TerminalFacts ctx n := by
   unfold checkFoldedReturn at h
   split at h
   next addr p offset loaded arg out result returned f hcode hf =>
@@ -5147,6 +5301,8 @@ theorem foldedReturn_sound {ctx n} (h : checkFoldedReturn ctx n = true) : Termin
         cases he
         have hks : ks = [] := List.length_eq_zero_iff.mp (hd 0 hdepth)
         subst ks
+        have hk := hk.1
+        change KontRel _ _ _ n.kont _ _ _ at hk
         rw [hkont] at hk
         cases hk with
         | nil =>
@@ -5204,18 +5360,39 @@ open LeanSVM LeanSVM.Compiler LowerSource LowerSemantics LowerObservation LowerC
 open CompileProofs LowerIRBridge LowerProofs ProgramRefinement LowerValue SBPF Proofs
 open LowerStackAlloc LowerStackAlloc.Cursor
 
-def checkNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkNodeOrdinary (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkAlloc ctx n || (decide (SafeCode n.srcCode) && LowerEndToEnd.validateLowerNode ctx n) ||
     checkFoldedReturn ctx n
 
-theorem checkNode_sound {ctx n} (hn : n ∈ ctx.cert.nodes.toList) (h : checkNode ctx n = true) :
-    Simulation ctx n ∨ Terminal ctx n := by
+theorem ordinaryNode_sound {ctx n} (hn : n ∈ ctx.cert.nodes.toList) (h : checkNodeOrdinary ctx n = true) :
+    SimulationFacts ctx n ∨ TerminalFacts ctx n := by
   obtain ha | hf := Bool.or_eq_true_iff.mp h
   · obtain ha | ho := Bool.or_eq_true_iff.mp ha
     · exact Or.inl (allocation hn ha)
     · obtain ⟨hsafe, hold⟩ := Bool.and_eq_true_iff.mp ho
-      exact Or.inl (ordinary (LowerEndToEnd.validateLowerNode_sound ctx n hold) (of_decide_eq_true hsafe))
+      exact Or.inl (ordinary (lift_simulation (compute_checked ctx.target)
+        (LowerEndToEnd.validateLowerNode_sound ctx n hold)) (of_decide_eq_true hsafe))
   · exact Or.inr (foldedReturn_sound hf)
+
+def checkNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkNodeOrdinary ctx n || LowerValue.checkReuse ctx n ||
+    (decide (SafeCode n.srcCode) && LowerScalar.checkScalarFacts ctx n)
+
+theorem checkNode_sound {ctx n} (hn : n ∈ ctx.cert.nodes.toList) (h : checkNode ctx n = true) :
+    SimulationFacts ctx n ∨ TerminalFacts ctx n := by
+  obtain ho | hf := Bool.or_eq_true_iff.mp h
+  · have h := ho
+    obtain ho | hr := Bool.or_eq_true_iff.mp h
+    · exact ordinaryNode_sound hn ho
+    · apply Or.inl
+      apply ordinary (reuse_simulation (K := PlainK) (fun hloc hflow hk => ?_) hr)
+      · simp only [checkReuse] at hr
+        split at hr
+        next dst atom body j hcode _ => simp [hcode, SafeCode, SafeRhs]
+        next => simp at hr
+      · simpa only [PlainK, hflow.1] using hk
+  · obtain ⟨hsafe, hf⟩ := Bool.and_eq_true_iff.mp hf
+    exact Or.inl (ordinary (LowerScalar.checkScalarFacts_sound ctx n hf) (of_decide_eq_true hsafe))
 
 def validateProgram (m : MonoProgram) (ro : MonoRodata) (p : Program) (cert : LowerCert) : Bool :=
   checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
@@ -5231,7 +5408,8 @@ theorem validateProgram_sound_at {m ro p cert x}
     LowerScratchObs.LowerRefinesCursorAt LowerScratchObs.EmptyPrivate m ro p x := by
   simp only [validateProgram, Bool.and_eq_true, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hroot⟩, hnodes⟩ := h
-  apply compose ⟨m, ro, p, cert⟩ (LowerEndToEnd.checkRootBinding_sound m ro p cert hroot) ?_ x hr
+  apply composeFacts ⟨m, ro, p, cert⟩
+    (lift_entry (compute_checked p) (LowerEndToEnd.checkRootBinding_sound m ro p cert hroot)) ?_ x hr
   intro n hn
   exact checkNode_sound hn (hnodes n hn)
 
@@ -5339,10 +5517,30 @@ theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
     · exact InlineLift.checkInlineLoopExit_sound ctx n hkind hret
   | _ => simp [checkABICore, hr] at h
 
+/-- The ABI continuation includes facts about the actual operational stack. -/
+abbrev certifiedK := withFacts abiK
+
+def checkABICoreFacts (ctx : LowerCtx) (n : LowerNode)
+    (policy : ObservationPolicy := .exactHost) : Bool :=
+  match policy with
+  | .allocationCursor => Cursor.checkNode ctx n
+  | .exactHost => checkABICore ctx n || LowerValue.checkReuse ctx n || ScalarLift.checkFacts ctx n
+
+theorem checkABICoreFacts_sound (ctx : LowerCtx) (n : LowerNode)
+    (hkind : checkFunctionKinds ctx.target = true) (hn : n ∈ ctx.cert.nodes.toList)
+    (h : checkABICoreFacts ctx n = true) :
+    NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
+  obtain ho | hf := Bool.or_eq_true_iff.mp h
+  · obtain ho | hr := Bool.or_eq_true_iff.mp ho
+    · exact lift_simulation (compute_checked ctx.target) (checkABICore_sound ctx n hkind hn ho)
+    · apply reuse_simulation (K := abiK) (fun hloc hflow hk => ?_) hr
+      simpa only [abiK, hloc, hflow.1] using hk
+  · exact ScalarLift.checkFacts_sound ctx n hf
+
 /-- Preserve the legacy validator and additionally accept the proven ABI core. -/
 def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) (policy : ObservationPolicy := .exactHost) : Bool :=
-  match policy with
+  checkRegFacts p (computeRegFacts p) && match policy with
   | .allocationCursor => Cursor.validateProgram m ro p cert
   | .exactHost =>
     LowerEndToEnd.validateLowerProgram m ro p cert ||
@@ -5350,7 +5548,7 @@ def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
         checkRodataCert p p.rodataTables && checkFunctionKinds p &&
         checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
         cert.nodes.toList.all (fun n =>
-          validateLowerNodeABI ⟨m, ro, p, cert⟩ n && checkABICore ⟨m, ro, p, cert⟩ n))
+          validateLowerNodeABI ⟨m, ro, p, cert⟩ n && checkABICoreFacts ⟨m, ro, p, cert⟩ n))
 
 /-- Scratch ownership for the source states reachable from one actual runtime input. -/
 def ReachableScratchAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : Input) : Prop :=
@@ -5370,17 +5568,19 @@ theorem validateLowerProgramABI_sound_at (m : MonoProgram) (ro : MonoRodata) (p 
       LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
     LowerRefinesOutsideAt priv m ro p x := by
   intro y hsource
+  obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
   obtain hlegacy | habi := Bool.or_eq_true_iff.mp h
   · exact lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound m ro p cert hlegacy) priv x y hsource
   · simp only [Bool.and_eq_true, List.all_eq_true] at habi
     obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, hlinks⟩, hnodes⟩ := habi
-    have hentry := checkRootBindingABI_sound m ro p cert hroot
-    have hsim : ∀ n ∈ cert.nodes.toList, NodeSimulationABI ⟨m, ro, p, cert⟩ n := by
+    have hentry := lift_entry (compute_checked p) (checkRootBindingABI_sound m ro p cert hroot)
+    have hsim : ∀ n ∈ cert.nodes.toList,
+        NodeSimulationWith certifiedK (ABIInvariant ⟨m, ro, p, cert⟩) ⟨m, ro, p, cert⟩ n := by
       intro n hn
-      exact checkABICore_sound _ n hkind hn (hnodes n hn).2
+      exact checkABICoreFacts_sound _ n hkind hn (hnodes n hn).2
     let xa : Input := { x with privateRegion := priv x }
     have _hgraph := checkNodeLinksABI_graph ⟨m, ro, p, cert⟩ hlinks
-    obtain ⟨z, hz, ho⟩ := simulation_compose_with abi_empty (ABIInvariant ⟨m, ro, p, cert⟩)
+    obtain ⟨z, hz, ho⟩ := simulation_compose_with (withFacts_empty abi_empty) (ABIInvariant ⟨m, ro, p, cert⟩)
       ⟨m, ro, p, cert⟩ hentry hsim xa y hsource
       (fun state hs => ⟨hscratch state hs, haccess state hs⟩)
     exact ⟨z, hz, ho⟩
@@ -5392,7 +5592,7 @@ theorem validateLowerProgramABI_stackAlloc_sound_at (m : MonoProgram) (ro : Mono
     (h : validateLowerProgramABI m ro p cert .allocationCursor = true)
     (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
     LowerRefinesCursorAt EmptyPrivate m ro p x :=
-  Cursor.validateProgram_sound_at h hfrontier
+  Cursor.validateProgram_sound_at (Bool.and_eq_true_iff.mp h).2 hfrontier
 
 /-- Kernel composition with an explicit input-dependent lowering scratch policy. -/
 theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : Program)
@@ -5694,7 +5894,7 @@ end LeanSVM.Compiler.LowerABIEndToEnd
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.Cursor.allocation
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.Cursor.ordinary
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.Cursor.foldedReturn_sound
-#print axioms LeanSVM.Compiler.LowerABIEndToEnd.Cursor.compose
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.Cursor.composeFacts
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.validateLowerProgramABI_stackAlloc_sound_at
 
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkFoldedJoinedStepCases_sound
@@ -5706,3 +5906,5 @@ end LeanSVM.Compiler.LowerABIEndToEnd
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkJp_sound
 
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkJmp_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.ScalarLift.checkFacts_sound
