@@ -236,17 +236,35 @@ instance (ctx : LowerCtx) (r : VReg) (roots : List (MonoVar × Nat)) :
   unfold jpProtected
   infer_instance
 
+/-- Local execution with opaque hardware calls. Callee registers have a separate scope. -/
+inductive InlineFuture (p : Program) : IRCursor → IRCursor → Prop
+  | refl (c) : InlineFuture p c c
+  | step {a b c} : IRStep p a b → InlineFuture p b c → InlineFuture p a c
+  | call {c dst lbl args rest rv mem host} :
+      c.stmts = .call dst lbl args :: rest →
+      InlineFuture p c { c with stmts := rest, st := hostResult c.st dst rv mem, env := host }
+  | trans {a b c} : InlineFuture p a b → InlineFuture p b c → InlineFuture p a c
+
+theorem InlineFuture.of_segs {p a b} (h : IRSegs p a b) : InlineFuture p a b :=
+  match h with
+  | .refl c => .refl c
+  | .step hs tail => .step hs (InlineFuture.of_segs tail)
+
+/-- A saved value remains valid after every possible future execution in this register scope. -/
+def InlineSaved (ctx : LowerCtx) (c : IRCursor) (r : VarRep) (v : MonoVal) : Prop :=
+  ∀ c', InlineFuture ctx.target c c' → r.Matches c'.st v
+
 /-- Continuation correspondence: the source frame stack `k`, the certificate frame records `ks`
     and the waiting caller cursors `cs` have the same shape, each frame resumes at a certificate
     node whose source code is the frame body, located right after the caller's pending `.call`
     statement, and whose saved variables (all but the call destination) match the frame's
     captured environment and whose saved join points are related to the node's `jpMap`. -/
 inductive KontRel (ctx : LowerCtx) (x : Input) :
-    KontMode → MonoKont → List CallFrameRel → List IRCursor → Prop
-  | nil : KontRel ctx x (.direct none) [] [] []
+    IRCursor → KontMode → MonoKont → List CallFrameRel → List IRCursor → Prop
+  | nil {ic} : KontRel ctx x ic (.direct none) [] [] []
   | cons {dst : MonoVar} {body : MonoCode} {e0 : MonoEnv} {k : MonoKont} {fr : CallFrameRel}
       {ks : List CallFrameRel} {c : IRCursor} {cs : List IRCursor} {l : String}
-      {a : Array VReg} {rest : List Stmt} {n' : LowerNode} :
+      {a : Array VReg} {rest : List Stmt} {n' : LowerNode} {ic : IRCursor} :
       c.stmts = .call fr.dst? l a :: rest → ctx.cert.nodes[fr.retNode]? = some n' →
       n'.srcCode = body → n'.irLoc.func? ctx.target = some c.func →
       n'.irLoc.blockId = c.bid →
@@ -261,34 +279,50 @@ inductive KontRel (ctx : LowerCtx) (x : Input) :
       (∀ p ∈ n'.varMap, p.1 = dst → ∃ r, fr.dst? = some r ∧ p.2 = .reg r) →
       (∀ r, fr.dst? = some r →
         (∀ p ∈ n'.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r n'.jpMap) →
-      KontRel ctx x n'.kont k ks cs →
-      KontRel ctx x (.direct none) (.call dst body e0 :: k) (fr :: ks) (c :: cs)
+      KontRel ctx x c n'.kont k ks cs →
+      KontRel ctx x ic (.direct none) (.call dst body e0 :: k) (fr :: ks) (c :: cs)
   | inline {j : Nat} {dst : MonoVar} {body : MonoCode} {e0 : MonoEnv}
-      {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor} {t : LowerNode} :
+      {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor} {t : LowerNode} {ic : IRCursor} :
       ctx.cert.nodes[j]? = some t → t.srcCode = body → t.jpMap = [] →
       (∀ d, t.callDepth? = some d → ks.length = d) →
       (∀ p ∈ t.varMap, p.1 ≠ dst →
-        ∃ v, e0.vars p.1 = some v ∧ ∀ st, p.2.Matches st v) →
-      KontRel ctx x t.kont k ks cs →
-      KontRel ctx x (.direct (some (j, dst))) (.call dst body e0 :: k) ks cs
+        ∃ v, e0.vars p.1 = some v ∧ InlineSaved ctx ic p.2 v) →
+      KontRel ctx x ic t.kont k ks cs →
+      KontRel ctx x ic (.direct (some (j, dst))) (.call dst body e0 :: k) ks cs
   | lift {i : InlineSite} {ds : List MonoVar} {k : MonoKont}
-      {ks : List CallFrameRel} {cs : List IRCursor} :
-      KontRel ctx x (.direct i) k ks cs → KontRel ctx x (.loop i ds) k ks cs
+      {ks : List CallFrameRel} {cs : List IRCursor} {ic : IRCursor} :
+      KontRel ctx x ic (.direct i) k ks cs → KontRel ctx x ic (.loop i ds) k ks cs
   | tail {i : InlineSite} {ds : List MonoVar} {dst : MonoVar} {e0 : MonoEnv}
-      {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor} :
-      dst ∈ ds → KontRel ctx x (.loop i ds) k ks cs →
-      KontRel ctx x (.loop i ds) (.call dst (.ret dst) e0 :: k) ks cs
+      {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor} {ic : IRCursor} :
+      dst ∈ ds → KontRel ctx x ic (.loop i ds) k ks cs →
+      KontRel ctx x ic (.loop i ds) (.call dst (.ret dst) e0 :: k) ks cs
+
+theorem KontRel.transport {ctx x a b m k ks cs}
+    (h : KontRel ctx x a m k ks cs) (hr : InlineFuture ctx.target a b) :
+    KontRel ctx x b m k ks cs := by
+  induction h with
+  | nil => exact .nil
+  | cons h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 =>
+    exact .cons h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14
+  | inline ht hb hj hd hv _ ih =>
+    refine .inline ht hb hj hd ?_ (ih hr)
+    intro p hp hn
+    obtain ⟨v, he, hm⟩ := hv p hp hn
+    exact ⟨v, he, fun c hc => hm c (.trans hr hc)⟩
+  | lift _ ih => exact .lift (ih hr)
+  | tail hd _ ih => exact .tail hd (ih hr)
 
 /-- Ordinary edges preserve continuation mode and may forget the hardware depth. -/
 abbrev Flow (n s : LowerNode) : Prop :=
   s.kont = n.kont ∧ (s.callDepth? = none ∨ s.callDepth? = n.callDepth?)
 
 theorem Flow.move {n s : LowerNode} {ctx : LowerCtx} {x : Input}
-    {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor}
-    (h : Flow n s) (hk : KontRel ctx x n.kont k ks cs) :
-    KontRel ctx x s.kont k ks cs := by
+    {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor} {a b : IRCursor}
+    (h : Flow n s) (hk : KontRel ctx x a n.kont k ks cs)
+    (hr : IRSegs ctx.target a b := by first | exact .refl _ | assumption) :
+    KontRel ctx x b s.kont k ks cs := by
   rw [h.1]
-  exact hk
+  exact hk.transport (.of_segs hr)
 
 theorem Flow.depth {n s : LowerNode} {ks : List CallFrameRel}
     (h : Flow n s) (hd : ∀ d, n.callDepth? = some d → ks.length = d) :
@@ -299,9 +333,9 @@ theorem Flow.depth {n s : LowerNode} {ks : List CallFrameRel}
   · exact hd d (he ▸ hs)
 
 theorem KontRel.start {ctx : LowerCtx} {x : Input} {m : KontMode} {i : InlineSite}
-    {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor}
-    (he : m.site = i) (h : KontRel ctx x (.direct i) k ks cs) :
-    KontRel ctx x m k ks cs := by
+    {k : MonoKont} {ks : List CallFrameRel} {cs : List IRCursor} {ic : IRCursor}
+    (he : m.site = i) (h : KontRel ctx x ic (.direct i) k ks cs) :
+    KontRel ctx x ic m k ks cs := by
   subst i
   cases m with
   | direct => exact h
@@ -314,7 +348,7 @@ abbrev KontSpec :=
 
 /-- The existing continuation protocol, including the node continuation mode. -/
 abbrev PlainK : KontSpec :=
-  fun ctx n x _ => KontRel ctx x n.kont
+  fun ctx n x ic => KontRel ctx x ic n.kont
 
 /-- An empty source continuation has no saved IR callers. -/
 def EmptyOK (K : KontSpec) : Prop :=
@@ -343,7 +377,7 @@ def StateRelWith (K : KontSpec) (ctx : LowerCtx) (n : LowerNode) (ks : List Call
 abbrev StateRel (ctx : LowerCtx) (n : LowerNode) (ks : List CallFrameRel) (x : Input)
     (ms : MonoState) (ic : IRCursor) (cs : List IRCursor) : Prop :=
   ∃ code env k mc, ms = .running code env k mc ∧ code = n.srcCode ∧
-    KontRel ctx x n.kont k ks cs ∧ (∀ d, n.callDepth? = some d → ks.length = d) ∧
+    KontRel ctx x ic n.kont k ks cs ∧ (∀ d, n.callDepth? = some d → ks.length = d) ∧
     n.irLoc.func? ctx.target = some ic.func ∧ ic.bid = n.irLoc.blockId ∧
     (∃ blk, findBlock? ic.func.blocks.toList ic.bid = some blk ∧
       ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) ∧
@@ -634,8 +668,8 @@ abbrev RuleSound (check : LowerCtx → LowerNode → Bool) : Prop :=
 theorem ruleSound_plain : RuleSound = RuleSoundWith PlainK := rfl
 
 theorem KontRel.nil_left {ctx : LowerCtx} {x : Input}
-    {ks : List CallFrameRel} {cs : List IRCursor} {m : KontMode}
-    (h : KontRel ctx x m [] ks cs) : ks = [] ∧ cs = [] := by
+    {ks : List CallFrameRel} {cs : List IRCursor} {m : KontMode} {ic : IRCursor}
+    (h : KontRel ctx x ic m [] ks cs) : ks = [] ∧ cs = [] := by
   cases h with
   | nil => exact ⟨rfl, rfl⟩
   | lift h =>
@@ -1053,8 +1087,9 @@ theorem witness_node0 : NodeSimulation witnessCtx witnessNode0 := by
       refine ⟨1, (by simp [witnessNode0]), witnessNode1, ks, witnessAfter ic, cs, rfl, ?_, ?_⟩
       · refine .step (.local (IRStep.plain (s := .constImm 1 42) (rest := []) hs rfl rfl))
           (.refl _)
-      · refine ⟨_, _, _, _, rfl, rfl, hK, hD, hF, hB, ⟨witnessBlk, hBlk, rfl⟩, hMem, hEnv, hSp,
+      · refine ⟨_, _, _, _, rfl, rfl, ?_, hD, hF, hB, ⟨witnessBlk, hBlk, rfl⟩, hMem, hEnv, hSp,
           hRo, ?_, ?_⟩
+        · exact hK.transport (.step (IRStep.plain hs rfl rfl) (.refl _))
         · intro p hp
           have hp1 : p = (1, .reg 1) := List.mem_singleton.mp hp
           subst hp1

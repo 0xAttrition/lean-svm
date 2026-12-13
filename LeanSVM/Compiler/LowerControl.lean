@@ -367,7 +367,10 @@ theorem jump_rel {ctx : LowerCtx} {n s : LowerNode} {ks : List CallFrameRel} {x 
     (hcode : code' = s.srcCode)
     (hv : ∀ p ∈ s.varMap, ∃ val, env'.vars p.1 = some val ∧
       p.2.Matches (jumpCursor ic tb tgt args).st val)
-    (hj : JpEnvRel ctx s.jpMap env'.jps (jumpCursor ic tb tgt args).st) :
+    (hj : JpEnvRel ctx s.jpMap env'.jps (jumpCursor ic tb tgt args).st)
+    (hr : IRSegs ctx.target ic (jumpCursor ic tb tgt args) := by
+      apply IRSegs.single
+      assumption) :
     StateRel ctx s ks x (.running code' env' k mc) (jumpCursor ic tb tgt args) cs := by
   obtain ⟨code, env0, k0, mc0, hms, _, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro,
     _, _⟩ := hrel

@@ -3,7 +3,7 @@ import LeanSVM.Compiler.LowerScalar
 import LeanSVM.Compiler.LowerHelpers
 import LeanSVM.Compiler.LowerReturn
 
-/-! Step 17: finite continuation modes for direct inlining and unbounded tail recursion. -/
+/-! Steps 17 and 54: inline continuations, preserved live registers, and unbounded tail recursion. -/
 
 namespace LeanSVM.Compiler.LowerInline
 
@@ -25,6 +25,132 @@ theorem stable_sound {r : VarRep} {v : MonoVal} {st : IRState}
   cases r
   all_goals cases v
   all_goals first | contradiction | exact hm
+
+/-- Blocks that can be entered through an IR edge, including every branch arm. -/
+def targeted (f : Func) (bid : BlockId) : Bool :=
+  f.blocks.toList.any (fun b => b.term.succs.toList.contains bid)
+
+/-- A conservative preserved-register set for every possible future block entry.
+The current block's already executed prefix is excluded unless an edge can reenter it. -/
+def preserved (f : Func) (r : VReg) : Bool :=
+  f.blocks.toList.all (fun b => !targeted f b.id ||
+    (decide (r ∉ b.params.toList) && b.stmts.toList.all (fun s => decide (s.defReg? ≠ some r))))
+
+/-- Constants need no register frame. A saved register must survive the current suffix and
+all potential block entries, conservatively including execution beyond the inline return. -/
+def saved (ctx : LowerCtx) (n : LowerNode) : VarRep → Bool
+  | .reg r => match n.irLoc.func? ctx.target with
+    | some f => match findBlock? f.blocks.toList n.irLoc.blockId with
+      | some b => preserved f r &&
+        (b.stmts.toList.drop n.irLoc.stmtIdx).all (fun s => decide (s.defReg? ≠ some r))
+      | none => false
+    | none => false
+  | rep => stable rep
+
+private theorem jump_target {t : Term} {st : IRState} {bid args}
+    (h : evalIRTerm t st = .jump bid args) : bid ∈ t.succs.toList := by
+  cases t with
+  | jmp dst vs =>
+    cases h
+    simp [Term.succs]
+  | br cond yes ys no ns =>
+    simp only [evalIRTerm] at h
+    split at h
+    all_goals cases h
+    all_goals simp [Term.succs]
+  | brCmp op a b yes ys no ns =>
+    simp only [evalIRTerm] at h
+    split at h
+    all_goals cases h
+    all_goals simp [Term.succs]
+  | brCmpImm op a imm yes ys no ns =>
+    simp only [evalIRTerm] at h
+    split at h
+    all_goals cases h
+    all_goals simp [Term.succs]
+  | ret r => contradiction
+  | unreach => contradiction
+
+theorem hostResult_preserves {st : IRState} {dst : Option VReg} {r rv mem}
+    (h : dst ≠ some r) : (hostResult st dst rv mem).vregs r = st.vregs r := by
+  cases dst with
+  | none => rfl
+  | some d =>
+    exact IRState.setVReg_ne _ d r rv (fun he => h (by simp [he]))
+
+private theorem preserved_block {f : Func} {r : VReg} (h : preserved f r = true)
+    {bid : BlockId} {b : Block} (hb : findBlock? f.blocks.toList bid = some b) (ht : targeted f bid = true) :
+    r ∉ b.params.toList ∧ ∀ s ∈ b.stmts.toList, s.defReg? ≠ some r := by
+  have hm := List.mem_of_find?_eq_some hb
+  have hh := List.all_eq_true.mp h b hm
+  have hid : b.id = bid := by simpa [findBlock?] using List.find?_some hb
+  simpa only [hid, ht, Bool.not_true, Bool.false_or,
+    Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] using hh
+
+private theorem future_preserves {p : Program} {a b : IRCursor} {r : VReg}
+    (h : InlineFuture p a b) (hf : preserved a.func r = true)
+    (hs : ∀ s ∈ a.stmts, s.defReg? ≠ some r) : b.st.vregs r = a.st.vregs r ∧
+      preserved b.func r = true ∧ (∀ s ∈ b.stmts, s.defReg? ≠ some r) := by
+  induction h with
+  | refl => exact ⟨rfl, hf, hs⟩
+  | @step a mid b hstep htail ih =>
+    have hone : mid.st.vregs r = a.st.vregs r ∧ preserved mid.func r = true ∧
+        (∀ s ∈ mid.stmts, s.defReg? ≠ some r) := by
+      cases hstep with
+      | plain he _ hex =>
+        rw [he] at hs
+        exact ⟨evalIRStmt_vreg_of_defReg_ne _ _ _ r (hs _ List.mem_cons_self) hex,
+          hf, fun s hm => hs s (List.mem_cons_of_mem _ hm)⟩
+      | syscall he _ =>
+        rw [he] at hs
+        exact ⟨hostResult_preserves (hs _ List.mem_cons_self),
+          hf, fun s hm => hs s (List.mem_cons_of_mem _ hm)⟩
+      | call he _ _ _ _ _ =>
+        rw [he] at hs
+        exact ⟨hostResult_preserves (hs _ List.mem_cons_self),
+          hf, fun s hm => hs s (List.mem_cons_of_mem _ hm)⟩
+      | @jump c blk tb tgt args _ hb he ht _ =>
+        have htarget : targeted a.func tgt = true := by
+          apply List.any_eq_true.mpr
+          exact ⟨_, List.mem_of_find?_eq_some hb, List.contains_iff_mem.mpr (jump_target he)⟩
+        obtain ⟨hp, hh⟩ := preserved_block hf ht htarget
+        refine ⟨?_, hf, hh⟩
+        apply bindParallelVals_vregs_not_mem
+        intro v w hm
+        have hv := (List.of_mem_zip hm).1
+        exact fun he => hp (he ▸ hv)
+    obtain ⟨hv, hf', hs'⟩ := ih hone.2.1 hone.2.2
+    exact ⟨hv.trans hone.1, hf', hs'⟩
+  | call he =>
+    rw [he] at hs
+    exact ⟨hostResult_preserves (hs _ List.mem_cons_self),
+      hf, fun s hm => hs s (List.mem_cons_of_mem _ hm)⟩
+  | trans _ _ ih1 ih2 =>
+    obtain ⟨hv1, hf1, hs1⟩ := ih1 hf hs
+    obtain ⟨hv2, hf2, hs2⟩ := ih2 hf1 hs1
+    exact ⟨hv2.trans hv1, hf2, hs2⟩
+
+theorem saved_sound {ctx : LowerCtx} {n : LowerNode} {ic : IRCursor}
+    {rep : VarRep} {v : MonoVal}
+    (h : saved ctx n rep = true) (hm : rep.Matches ic.st v)
+    (hf : n.irLoc.func? ctx.target = some ic.func) (hb : ic.bid = n.irLoc.blockId)
+    (hl : ∃ blk, findBlock? ic.func.blocks.toList ic.bid = some blk ∧
+      ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) : InlineSaved ctx ic rep v := by
+  intro c hc
+  cases rep with
+  | reg r =>
+    obtain ⟨blk, hblk, hs⟩ := hl
+    have hchk : preserved ic.func r = true ∧
+        ∀ s ∈ ic.stmts, s.defReg? ≠ some r := by
+      simpa only [saved, hf, ← hb, hblk, Bool.and_eq_true, List.all_eq_true,
+        decide_eq_true_eq, ← hs] using h
+    have hv := (future_preserves hc hchk.1 hchk.2).1
+    cases v
+    all_goals first | contradiction | exact hv.trans hm
+  | constScalar w => exact stable_sound (r := .constScalar w) h hm c.st
+  | constNat w => exact stable_sound (r := .constNat w) h hm c.st
+  | erased => exact stable_sound (r := .erased) h hm c.st
+  | ctorTag tag fs => contradiction
 
 def checkUnique (m : VarMap) : Bool :=
   m.all (fun p => m.all (fun q => decide (p.1 ≠ q.1 ∨ p.2 = q.2)))
@@ -357,7 +483,7 @@ theorem checkDirect_sound : RuleSound checkDirect := by
                 cases hval.symm.trans hx
                 exact ⟨_, by simp [MonoEnv.bind, he], (hdst p hp he) ▸ hm⟩
               · obtain ⟨val, hval, hm⟩ := hsave p hp he
-                exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm ic.st⟩
+                exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm ic (.refl _)⟩
             · rw [htjp]
               exact JpEnvRel.nil _ _ _
     next => contradiction
@@ -376,7 +502,7 @@ def checkInlineBody (ctx : LowerCtx) (n : LowerNode) : Bool :=
       s.srcCode = decl.body ∧ retDst = dst ∧ s.irLoc = n.irLoc ∧ s.jpMap = [] ∧
       s.callDepth? = n.callDepth? ∧ decl.params.Nodup ∧
       (∀ p ∈ s.varMap, p.1 ∈ decl.params) ∧ t.srcCode = cont ∧ t.jpMap = [] ∧ Flow n t ∧
-      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ stable p.2 = true) ∧
+      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ saved ctx n p.2 = true) ∧
       checkUnique s.varMap = true ∧ checkParams n.varMap s.varMap decl.params args = true ∧
       headNotCall ctx n = true)
   | _, _ => false
@@ -424,7 +550,7 @@ theorem checkInlineBody_sound : RuleSound checkInlineBody := by
           intro p hp hpd
           obtain ⟨hp', hstable⟩ := hsave p hp hpd
           obtain ⟨v, hv, hm⟩ := hv p hp'
-          exact ⟨v, hv, stable_sound hstable hm⟩
+          exact ⟨v, hv, saved_sound hstable hm hf hb hl⟩
         · intro d hs
           exact hd d (hdep.symm.trans hs)
         · rw [hsjp]
@@ -714,7 +840,7 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
         refine ⟨_, _, _, _, rfl, hsrc.symm, ?_, ?_, ?_, ?_, ⟨hdrBlk, htarget, ?_⟩,
           ?_, henv, ?_, ?_, ?_, ?_⟩
         · rw [hmode']
-          exact .tail hdst hk
+          exact .tail hdst (hk.transport (.of_segs (IRSegs.single hjump)))
         · intro d hs
           exact hd d (hdepthS.symm.trans hs)
         · show s.irLoc.func? ctx.target = some ic.func
@@ -762,7 +888,7 @@ theorem unwind_sound {ctx : LowerCtx} {n : LowerNode} {i : InlineSite} {ds : Lis
   | lift h =>
     exact base ks x ms ic cs
       ⟨code, env, k, mc, he, hc, h, hd, hf, hb, hl, hmem, hen, hsp, hro, hv, hjp⟩
-  | @tail _ _ dst e0 k _ _ hdmem h =>
+  | @tail _ _ dst e0 k _ _ _ hdmem h =>
     simp only [checkUnwind] at hu
     split at hu
     next v hvcode =>

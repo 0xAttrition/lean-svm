@@ -123,7 +123,7 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
       rcases hresume.2.2.1 with hz | hz
       · simp [hz] at heq
       · exact hd d (hz ▸ heq)
-    have hk' : KontRel ctx x c.kont (.call dst body env :: k)
+    have hk' : KontRel ctx x (calleeInit ic callee cb regs) c.kont (.call dst body env :: k)
         (⟨jr, rd⟩ :: ks) (ic :: cs) := by
       apply KontRel.start hcsite
       apply KontRel.cons hcall' hs
@@ -298,7 +298,7 @@ theorem checkHelperReturn_sound : RuleSound checkHelperReturn := by
         rw [heval] at he
         cases he
         cases hk with
-        | @cons dst body e0 k fr ks caller cs lbl args rest s hcall hs hbody hfunc hb'
+        | @cons dst body e0 k fr ks caller cs lbl args rest s _ hcall hs hbody hfunc hb'
             hrest hstack hro' hvars hjps hdepth hdst hprotected hkont =>
           rename_i dst e0
           have hj : fr.retNode ∈ n.succs := by
@@ -306,7 +306,7 @@ theorem checkHelperReturn_sound : RuleSound checkHelperReturn := by
             exact List.contains_iff_mem.mp (hedges fr.retNode (List.mem_range.mpr hlt.1))
           refine ⟨fr.retNode, hj, s, ks, callRet caller fr.dst? rest rv ic.st.mem ic.env, cs,
             hs, (StackSegs.of_segs hseg _).trans (.step (.pop hcall hret) (.refl _)), ?_⟩
-          refine ⟨_, _, _, _, rfl, hbody.symm, hkont, hdepth, hfunc, hb'.symm,
+          refine ⟨_, _, _, _, rfl, hbody.symm, hkont.transport (.call hcall), hdepth, hfunc, hb'.symm,
             ?_, ?_, hh, ?_, ?_, ?_, ?_⟩
           · obtain ⟨b, hb, htail⟩ := hrest
             exact ⟨b, hb, htail⟩
