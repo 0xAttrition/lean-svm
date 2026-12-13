@@ -146,6 +146,54 @@ theorem pair_join_bad_branch_reg_rejected :
       | none => true) = false := by
   decide +kernel
 
+/-- Regression (Astra E2 P2): recursive inline loop returning `SvmStep (UInt64 × UInt64)`
+    through a 3-register pair join block (`.loop` unwind + `checkPairJoinReturn` in `checkBase`). -/
+def recPairJoinSource : MonoProgram :=
+  ⟨`entry, [
+    ⟨`entry, [0],
+      .letBind 1 (.app `recPair [.var 0])
+        (.cases 1 [
+          (0, [2, 3], .cases 2 [(LowerSource.pairTag, [4, 5], .ret 4)] none),
+          (1, [6, 7], .ret 6)
+        ] none)⟩,
+    ⟨`recPair, [8],
+      .cases 8 [
+        (0, [],
+          .letBind 9 (.app `UInt64.add [.var 8, .var 8])
+            (.letBind 10 (.app `UInt64.sub [.var 9, .var 8])
+              (.letBind 11 (.ctor LowerSource.pairTag [.var 9, .var 10])
+                (.letBind 12 (.ctor 0 [.var 11, .erased]) (.ret 12))))),
+        (1, [],
+          .letBind 13 (.app `UInt64.add [.var 8, .var 8])
+            (.letBind 14 (.ctor 1 [.var 13, .erased]) (.ret 14)))
+      ] (some (.letBind 17 (.atom (.lit (.uint64 1)))
+        (.letBind 15 (.app `UInt64.sub [.var 8, .var 17])
+          (.letBind 16 (.app `recPair [.var 15]) (.ret 16)))))⟩]⟩
+
+def recPairJoinTarget : Program :=
+  { entry := { name := "entry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[1], term := .brCmpImm .eq 1 0 2 #[] 3 #[] },
+      { id := 2, stmts := #[.binOp .add64 2 1 1, .binOp .sub64 3 2 1, .constImm 4 0],
+        term := .jmp 6 #[4, 2, 3] },
+      { id := 3, term := .brCmpImm .eq 1 1 4 #[] 5 #[] },
+      { id := 4, stmts := #[.binOp .add64 5 1 1, .constImm 6 0, .constImm 7 1],
+        term := .jmp 6 #[7, 5, 6] },
+      { id := 5, stmts := #[.constImm 8 1, .binOp .sub64 9 1 8], term := .jmp 1 #[9] },
+      { id := 6, params := #[10, 11, 12], term := .brCmpImm .eq 10 0 7 #[] 8 #[] },
+      { id := 7, term := .ret 11 },
+      { id := 8, term := .ret 11 }] }
+    helpers := #[]
+    rodata := ByteArray.empty }
+
+theorem recursive_pair_join_accepted :
+    (match LowerTrace.emitRaw recPairJoinSource.entry recPairJoinTarget
+        recPairJoinSource [] false with
+      | .ok ev =>
+        validateLowerProgramABI recPairJoinSource [] recPairJoinTarget ev.lowerCert .exactHost
+      | .error _ => false) = true := by
+  decide +kernel
+
 end LeanSVM.Compiler.LowerTracePairJoinRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTracePairJoinRegression."
@@ -158,3 +206,4 @@ end LeanSVM.Compiler.LowerTracePairJoinRegression
 #print axioms LeanSVM.Compiler.LowerTracePairJoinRegression.pair_join_swapped_ok_args_rejected
 #print axioms LeanSVM.Compiler.LowerTracePairJoinRegression.pair_join_missing_dst_rejected
 #print axioms LeanSVM.Compiler.LowerTracePairJoinRegression.pair_join_bad_branch_reg_rejected
+#print axioms LeanSVM.Compiler.LowerTracePairJoinRegression.recursive_pair_join_accepted

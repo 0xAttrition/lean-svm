@@ -5826,10 +5826,12 @@ theorem checkBoolJoinedStepReturnFacts_sound (ctx : LowerCtx) (n : LowerNode)
 
 
 def checkBase (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkScalarizedOkReturn ctx n || (checkJoinedStepReturn ctx n || checkDirect ctx n) || (checkBaseABI ctx n &&
-    (LowerReturn.checkReturn ctx {n with rule := .ret} ||
-      checkHelperReturnABI ctx {n with rule := .helperRet} ||
-      checkFallibleReturn ctx {n with rule := .fallibleRet}))
+  checkScalarizedOkReturn ctx n ||
+    (checkJoinedStepReturn ctx n || LowerPairJoinReturn.checkPairJoinReturn ctx n || checkDirect ctx n) ||
+    (checkBaseABI ctx n &&
+      (LowerReturn.checkReturn ctx {n with rule := .ret} ||
+        checkHelperReturnABI ctx {n with rule := .helperRet} ||
+        checkFallibleReturn ctx {n with rule := .fallibleRet}))
 
 theorem checkBase_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true) (h : checkBase ctx n = true) :
@@ -5837,8 +5839,10 @@ theorem checkBase_sound (ctx : LowerCtx) (n : LowerNode)
   obtain hnew | hb := Bool.or_eq_true_iff.mp h
   · obtain hok | hd := Bool.or_eq_true_iff.mp hnew
     · exact checkScalarizedOkReturn_sound ctx n hok
-    · obtain hj | hd := Bool.or_eq_true_iff.mp hd
-      · exact checkJoinedStepReturn_sound ctx n hj
+    · obtain hjp | hd := Bool.or_eq_true_iff.mp hd
+      · obtain hj | hp := Bool.or_eq_true_iff.mp hjp
+        · exact checkJoinedStepReturn_sound ctx n hj
+        · exact LowerPairJoinReturn.checkPairJoinReturn_sound ctx n hp
       · exact checkDirect_sound ctx n hd
   · obtain ⟨hg, hb⟩ := Bool.and_eq_true_iff.mp hb
     apply base_simulation hg
@@ -6329,8 +6333,8 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
   obtain ⟨dst', sizeAtom, stateAtom, bytes, body', hcode', hsize, herased, hbytes⟩ := site_code hsite
   cases hcode.symm.trans hcode'
   obtain ⟨hloc, hflow, hjps, hjprot, hout, hresult, hvars⟩ := hpres
-  have hinst : checkStackAlloc f site (.stackAddr site.dst site.off) = true := by
-    simp [checkStackAlloc, hl]
+  have hinst : checkStackAllocProg ctx.target f site (.stackAddr site.dst site.off) = true := by
+    simp [checkStackAllocProg, hl]
   intro ks x ms ic cs hr hready
   obtain ⟨code, env, k, mc, hms, hcursor, hr⟩ := hr
   obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
@@ -6351,7 +6355,7 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
     rw [UInt64.add_assoc, negative_offset hoff, UInt64.add_zero]
     rw [hready code env k mc hms n hn hc.symm site hsite d hd', hsp, hd d hd']
   let cursor := AllocationCursor.mk mc.sp mc.host.stackSp ic.env.stackSp
-  have hop := stackAlloc_simulationABI hinst ctx.rodata cursor mc ic ⟨hcursor, hfront⟩
+  have hop := stackAlloc_simulationABI_prog hinst ctx.rodata cursor mc ic ⟨hcursor, hfront⟩
   dsimp only at hop
   let ptr := ic.st.stackPtr + signExt16 site.off
   let ic' : IRCursor := { ic with stmts := rest, st := ic.st.setVReg site.dst ptr }

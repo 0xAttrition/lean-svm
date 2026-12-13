@@ -333,14 +333,159 @@ instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (site : Site) :
   split
   all_goals infer_instance
 
+/-- Byte width of a memory access size. -/
+def memSizeBytes : MemSize → Nat
+  | .b1 => 1
+  | .b2 => 2
+  | .b4 => 4
+  | .b8 => 8
+
+/-- A helper's packed-pointer parameter `ptr` never escapes and only loads/stores
+    within `[0, bound)` bytes relative to `ptr`. -/
+def helperPtrUsesBounded (hf : Func) (ptr : VReg) (bound : Int) : Bool :=
+  hf.blocks.toList.all fun b =>
+    !b.params.toList.contains ptr &&
+    !b.term.directUses.contains ptr &&
+    b.term.edges.all (fun e => !e.2.toList.contains ptr) &&
+    b.stmts.toList.all fun stmt =>
+      stmt.defReg? != some ptr &&
+      if !stmt.usedRegs.toList.contains ptr then true
+      else match stmt with
+        | .load w dst base off =>
+          base == ptr && dst != ptr && decide (0 ≤ off.toInt ∧ off.toInt + (memSizeBytes w : Int) ≤ bound)
+        | .store w base off val =>
+          base == ptr && val != ptr && decide (0 ≤ off.toInt ∧ off.toInt + (memSizeBytes w : Int) ≤ bound)
+        | _ => false
+
+/-- Check that `d` is defined once, used once, and never appears in params, terminators, or edges. -/
+def vregSinglePackDefUse (f : Func) (d : VReg) : Bool :=
+  !f.params.toList.contains d &&
+  let bs := f.blocks.toList
+  let allStmts := bs.flatMap (fun b => b.stmts.toList)
+  let defs := (allStmts.filter (fun st => st.defReg? == some d)).length
+  let uses := (allStmts.filter (fun st => st.usedRegs.toList.contains d)).length
+  let noTerm := bs.all fun b =>
+    !b.params.toList.contains d &&
+    !b.term.directUses.contains d &&
+    b.term.edges.all (fun e => !e.2.toList.contains d)
+  defs == 1 && uses == 1 && noTerm
+
+/-- Consume consecutive 8-byte `storeStack` writes starting at `off + 8 * k`. -/
+def matchConsecutiveStores (off : Int16) : Nat → List Stmt → Nat × List Stmt
+  | k, .storeStack .b8 o v :: rest =>
+    if o.toInt == off.toInt + (8 * k : Int) then matchConsecutiveStores off (k + 1) rest
+    else (k, .storeStack .b8 o v :: rest)
+  | k, rest => (k, rest)
+
+/-- Program-aware block reservation scan: single-use packed helper calls whose callee
+    accesses `[0, 8 * (k + 2))` reserve exactly their `k + 2` 8-byte words. Every other
+    address-taken `stackAddr` falls back to full `[off, 0)` reservation up to r10. -/
+def blockReservationsProg (p : Program) (f : Func) (s : Site) : Nat → List Stmt → List Int16
+  | 0, stmts => stmts.flatMap (stmtReservations s)
+  | _ + 1, [] => []
+  | fuel + 1, .stackAddr d off :: rest =>
+    if d = s.dst ∧ off = s.off then
+      blockReservationsProg p f s fuel rest
+    else
+      match matchConsecutiveStores off 0 rest with
+      | (k, .call _ lbl args :: tail) =>
+        let packedOk :=
+          args.toList.getLast? == some d &&
+          args.toList.count d == 1 &&
+          vregSinglePackDefUse f d &&
+          decide (off.toInt + (8 * (k + 2) : Int) ≤ 0) &&
+          match findHelper? p.helpers.toList lbl with
+          | some hf =>
+            match hf.params.back? with
+            | some ptr => helperPtrUsesBounded hf ptr (8 * (k + 2) : Int)
+            | none => false
+          | none => false
+        if packedOk then
+          (List.range (k + 2)).map (fun (i : Nat) => Int16.ofInt (off.toInt + (8 * i : Int))) ++
+            blockReservationsProg p f s fuel tail
+        else
+          stmtReservations s (.stackAddr d off) ++ blockReservationsProg p f s fuel rest
+      | _ => stmtReservations s (.stackAddr d off) ++ blockReservationsProg p f s fuel rest
+  | fuel + 1, stmt :: rest => stmtReservations s stmt ++ blockReservationsProg p f s fuel rest
+
+/-- Program-aware IR reservation scan preserving the single-exemption guarantee. -/
+def irReservationsProg (p : Program) (f : Func) (s : Site) : List Int16 :=
+  let stmts := f.blocks.toList.flatMap (fun b => b.stmts.toList)
+  let selected := stmts.filter (fun stmt => match stmt with
+    | .stackAddr d off => d == s.dst && off == s.off
+    | _ => false)
+  f.blocks.toList.flatMap (fun b => blockReservationsProg p f s b.stmts.size b.stmts.toList) ++
+    if selected.length ≤ 1 then [] else [s.off]
+
+def reservationsProg (p : Program) (f : Func) (s : Site) : List Int16 :=
+  s.spills ++ s.abi ++ irReservationsProg p f s
+
+/-- Program-aware frame layout predicate using bounded packed-call reservations. -/
+def LayoutProg (p : Program) (f : Func) (s : Site) : Prop :=
+  0 < s.bytes ∧ s.bytes ≤ align8 s.bytes ∧
+  slotInFrame f s.off ∧ s.off.toInt + (align8 s.bytes : Int) ≤ 0 ∧
+  ∀ r ∈ reservationsProg p f s,
+    s.off.toInt + (align8 s.bytes : Int) ≤ r.toInt ∨ r.toInt + 8 ≤ s.off.toInt
+
+instance (p : Program) (f : Func) (s : Site) : Decidable (LayoutProg p f s) := by
+  unfold LayoutProg
+  letI : Decidable (∀ r ∈ reservationsProg p f s,
+      s.off.toInt + (align8 s.bytes : Int) ≤ r.toInt ∨ r.toInt + 8 ≤ s.off.toInt) :=
+    List.decidableBAll _ _
+  infer_instance
+
+def checkStackAllocProg (p : Program) (f : Func) (s : Site) (stmt : Stmt) : Bool :=
+  decide (LayoutProg p f s) && match stmt with
+  | .stackAddr d off => d == s.dst && off == s.off
+  | _ => false
+
+theorem checkStackAllocProg_sound {p : Program} {f : Func} {s : Site} {stmt : Stmt}
+    (h : checkStackAllocProg p f s stmt = true) : LayoutProg p f s ∧ stmt = .stackAddr s.dst s.off := by
+  simp only [checkStackAllocProg, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨hl, hi⟩ := h
+  cases stmt
+  all_goals try contradiction
+  next d off =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at hi
+    rcases hi with ⟨rfl, rfl⟩
+    exact ⟨hl, rfl⟩
+
+theorem LayoutProg.size_bound {p : Program} {f : Func} {s : Site} (h : LayoutProg p f s) :
+    s.bytes ≤ 4096 := by
+  have hlo := h.2.2.1.2.2.1
+  have hhi := h.2.2.2.1
+  have hn := h.2.1
+  omega
+
+theorem frontier_result_prog {p : Program} {f : Func} {s : Site} {mc : MonoMach} {st : IRState}
+    (hl : LayoutProg p f s) (hf : Frontier s mc st) :
+    mc.sp - sourceAlign8 (UInt64.ofNat s.bytes) = st.stackPtr + signExt16 s.off := by
+  rw [hf, alignment_word s.bytes hl.size_bound, UInt64.add_sub_cancel]
+
+theorem allocation_correspondence_prog {p : Program} {f : Func} {s : Site} {stmt : Stmt}
+    (h : checkStackAllocProg p f s stmt = true) (ro : MonoRodata) (mc : MonoMach) (st : IRState)
+    (hf : Frontier s mc st) :
+    evalIRStmt stmt st = some (st.setVReg s.dst (mc.sp - sourceAlign8 (UInt64.ofNat s.bytes))) ∧
+    evalMemPrim ro `LeanSVM.rawStackAlloc [.scalar (UInt64.ofNat s.bytes), .erased] mc =
+      .val (okVal (.scalar (st.stackPtr + signExt16 s.off)))
+        { mc with
+          sp := st.stackPtr + signExt16 s.off
+          host := { mc.host with stackSp := st.stackPtr + signExt16 s.off } } := by
+  rw [(checkStackAllocProg_sound h).2]
+  have hp := frontier_result_prog (checkStackAllocProg_sound h).1 hf
+  constructor
+  · change some (st.setVReg s.dst _) = _
+    rw [hp]
+  · rw [source_allocation, hp]
+
 /-- Syntax evidence is independent of the operational frontier hypothesis. Reservations
-are scanned from the actual function, including zero stores and address-taken ABI packs. -/
+are scanned from the actual function, including zero stores and bounded packed-call ABI slots. -/
 def checkStackAllocNodeWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.srcCode, n.succs, nodeSiteWithFacts? fs ctx n, n.irLoc.func? ctx.target with
   | .letBind dst (.app fn _) body, [j], some site, some f =>
     match ctx.cert.nodes[j]? with
     | none => false
-    | some s => checkStackAlloc f site (.stackAddr site.dst site.off) &&
+    | some s => checkStackAllocProg ctx.target f site (.stackAddr site.dst site.off) &&
         decide (fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
           site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
           NodePreserves ctx n s dst site)
@@ -356,7 +501,7 @@ theorem checkStackAllocNode_sound {ctx : LowerCtx} {n : LowerNode}
     ∃ dst fn args body j site f s,
       n.srcCode = .letBind dst (.app fn args) body ∧ n.succs = [j] ∧
       nodeSite? ctx n = some site ∧ n.irLoc.func? ctx.target = some f ∧
-      ctx.cert.nodes[j]? = some s ∧ Layout f site ∧
+      ctx.cert.nodes[j]? = some s ∧ LayoutProg ctx.target f site ∧
       fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
       site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
       NodePreserves ctx n s dst site := by
@@ -368,7 +513,7 @@ theorem checkStackAllocNode_sound {ctx : LowerCtx} {n : LowerNode}
     next s hn =>
       obtain ⟨hl, hp⟩ := Bool.and_eq_true_iff.mp h
       exact ⟨dst, fn, args, body, j, site, f, s, hc, hs, hsite, hf, hn,
-        (checkStackAlloc_sound hl).1, of_decide_eq_true hp⟩
+        (checkStackAllocProg_sound hl).1, of_decide_eq_true hp⟩
   next => contradiction
 
 /-- Allocation writes only its destination register, including for nested live values. -/
@@ -401,6 +546,24 @@ theorem stackAlloc_simulationABI {f : Func} {site : Site} {stmt : Stmt}
   dsimp only
   have hc := allocation_correspondence h ro mc ic.st hr.2
   have hf := frontier_result (checkStackAlloc_sound h).1 hr.2
+  rw [hf] at hc
+  refine ⟨hc.1, hc.2, rfl, rfl, hr.1.2.2.1, ?_⟩
+  simpa only using hr.1.2.2.2
+
+theorem stackAlloc_simulationABI_prog {p : Program} {f : Func} {site : Site} {stmt : Stmt}
+    (h : checkStackAllocProg p f site stmt = true) (ro : MonoRodata)
+    (cursor : AllocationCursor) (mc : MonoMach) (ic : IRCursor)
+    (hr : StateRelABI site cursor mc ic) :
+    let ptr := ic.st.stackPtr + signExt16 site.off
+    let mc' : MonoMach := { mc with sp := ptr, host := { mc.host with stackSp := ptr } }
+    let ic' := { ic with st := ic.st.setVReg site.dst ptr }
+    evalIRStmt stmt ic.st = some ic'.st ∧
+    evalMemPrim ro `LeanSVM.rawStackAlloc [.scalar (UInt64.ofNat site.bytes), .erased] mc =
+      .val (okVal (.scalar ptr)) mc' ∧
+    (AllocationCursor.mk ptr ptr cursor.hostCursor).Rel mc' ic' := by
+  dsimp only
+  have hc := allocation_correspondence_prog h ro mc ic.st hr.2
+  have hf := frontier_result_prog (checkStackAllocProg_sound h).1 hr.2
   rw [hf] at hc
   refine ⟨hc.1, hc.2, rfl, rfl, hr.1.2.2.1, ?_⟩
   simpa only using hr.1.2.2.2

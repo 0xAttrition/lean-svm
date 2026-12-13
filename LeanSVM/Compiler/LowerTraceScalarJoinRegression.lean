@@ -235,6 +235,42 @@ theorem mixed_scalar_join_caller_jump_accepted :
       | .error _ => false) = true := by
   decide +kernel
 
+/-- Regression (Astra E2 P1): two nested outer identity wrappers preceding two caller-owned
+    jumps (`bb3 -> bb4` and `bb4 -> bb5`) while preserving the inner branching scalarJoin
+    from `bb1`/`bb2` into `bb3`. Cumulative BFS suppression must suppress both `bb3` and `bb4`. -/
+def doubleMixedScalarJoinSource : MonoProgram :=
+  ⟨`entry, [
+    ⟨`entry, [0],
+      .letBind 1 (.app `wrap1 [.var 0])
+        (.jp 2 [3] (.ret 3) (.jmp 2 [.var 1]))⟩,
+    ⟨`wrap1, [4],
+      .letBind 5 (.app `wrap2 [.var 4])
+        (.jp 6 [7] (.ret 7) (.jmp 6 [.var 5]))⟩,
+    ⟨`wrap2, [8], .letBind 9 (.app `branchHelper [.var 8]) (.ret 9)⟩,
+    ⟨`branchHelper, [10],
+      .cases 10 [(0, [], .letBind 11 (.atom (.lit (.uint64 10))) (.ret 11))]
+        (some (.letBind 12 (.atom (.lit (.uint64 20))) (.ret 12)))⟩]⟩
+
+def doubleMixedScalarJoinTarget : Program :=
+  { entry := { name := "entry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 1 10], term := .jmp 3 #[1] },
+      { id := 2, stmts := #[.constImm 2 20], term := .jmp 3 #[2] },
+      { id := 3, params := #[3], term := .jmp 4 #[3] },
+      { id := 4, params := #[4], term := .jmp 5 #[4] },
+      { id := 5, params := #[5], term := .ret 5 }] }
+    helpers := #[]
+    rodata := ByteArray.empty }
+
+theorem double_mixed_scalar_join_caller_jump_accepted :
+    (match LowerTrace.emitRaw doubleMixedScalarJoinSource.entry doubleMixedScalarJoinTarget
+        doubleMixedScalarJoinSource [] false with
+      | .ok ev =>
+        validateLowerProgramABI doubleMixedScalarJoinSource []
+          doubleMixedScalarJoinTarget ev.lowerCert .exactHost
+      | .error _ => false) = true := by
+  decide +kernel
+
 end LeanSVM.Compiler.LowerTraceScalarJoinRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceScalarJoinRegression."
@@ -251,3 +287,5 @@ end LeanSVM.Compiler.LowerTraceScalarJoinRegression
 #print axioms LeanSVM.Compiler.LowerTraceScalarJoinRegression.scalar_join_missing_dst_rejected
 #print axioms LeanSVM.Compiler.LowerTraceScalarJoinRegression.caller_owned_jump_fallback_accepted
 #print axioms LeanSVM.Compiler.LowerTraceScalarJoinRegression.nested_caller_owned_jump_fallback_accepted
+#print axioms LeanSVM.Compiler.LowerTraceScalarJoinRegression.mixed_scalar_join_caller_jump_accepted
+#print axioms LeanSVM.Compiler.LowerTraceScalarJoinRegression.double_mixed_scalar_join_caller_jump_accepted

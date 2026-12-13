@@ -835,20 +835,34 @@ private def replay (source : MonoProgram) (p : Program) :
               let addedCount := failed.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
               if addedCount > 0 then
                 let newLocs := failed.usedScalarJoinLocs.take addedCount
-                let candidates := (newLocs.map fun l => [l]) ++
+                let initQueue := (newLocs.map fun l => [l]) ++
                   (if newLocs.length > 1 then [newLocs] else [])
+                let mut queue := initQueue
+                let mut visited : List (List IRLoc) := []
                 let mut bestMsg := msg
                 let mut bestSt := failed
-                for drop in candidates do
-                  let retryState := { saved with noScalarJoinLocs := drop ++ saved.noScalarJoinLocs }
-                  match EStateM.run runInline retryState with
-                  | .ok id next =>
-                    set next
-                    return id
-                  | .error msg2 failed2 =>
-                    if failed2.progress > bestSt.progress then
-                      bestMsg := msg2
-                      bestSt := failed2
+                for _ in List.range 16 do
+                  match queue with
+                  | [] => break
+                  | drop :: rest =>
+                    queue := rest
+                    if !(drop ∈ visited) then
+                      visited := drop :: visited
+                      let retryState := { saved with noScalarJoinLocs := drop ++ saved.noScalarJoinLocs }
+                      match EStateM.run runInline retryState with
+                      | .ok id next =>
+                        set next
+                        return id
+                      | .error msg2 failed2 =>
+                        if failed2.progress > bestSt.progress then
+                          bestMsg := msg2
+                          bestSt := failed2
+                        let extraCount := failed2.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
+                        if extraCount > 0 then
+                          let extraLocs := failed2.usedScalarJoinLocs.take extraCount
+                          let more := extraLocs.filterMap fun l =>
+                            if l ∈ drop then none else some (l :: drop)
+                          queue := queue ++ more
                 set bestSt
                 throw bestMsg
               else
