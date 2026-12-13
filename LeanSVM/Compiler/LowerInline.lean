@@ -557,14 +557,6 @@ theorem checkInlineBody_sound : RuleSound checkInlineBody := by
           exact JpEnvRel.nil _ _ _
   next => contradiction
 
-/-- Only inline call nodes dispatch to the body-entry checker. -/
-def checkInline (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  n.rule == .inline && checkInlineBody ctx n
-
-theorem checkInline_sound : RuleSound checkInline := by
-  intro ctx n h
-  exact checkInlineBody_sound ctx n (Bool.and_eq_true_iff.mp h).2
-
 def checkTailParams (cm sm : VarMap) :
     List MonoVar → List MonoAtom → List VReg → List VReg → Bool
   | [], [], [], [] => true
@@ -756,6 +748,259 @@ theorem tail_params_match {cm sm : VarMap} {env : MonoEnv} {st st' : IRState}
       hLenA hNoDupHdr).1 i hi_hdr
     exact hbindlookup.trans hsir
 
+/-- Positional live bindings and source-only erased bindings for a recursive edge. -/
+def checkLoopParams (cm sm : VarMap) (ps : List MonoVar) (args : List MonoAtom)
+    (hps irs : List VReg) : Bool := Id.run do
+  let some rs := LowerHelpers.Support.argumentReps cm args irs | return false
+  let some bm := LowerHelpers.Support.bindReps [] ps rs | return false
+  return decide (ps.length = args.length ∧ hps.length = irs.length ∧
+    (∀ p ∈ ps, ∃ q ∈ sm, q.1 = p) ∧
+    ∀ q ∈ sm, (q.2 = .erased ∧ bm.lookup? q.1 = some .erased) ∨
+      ∃ i ∈ List.range hps.length, ∃ hp ∈ hps, ∃ ir ∈ irs,
+        hps[i]? = some hp ∧ irs[i]? = some ir ∧
+        q.2 = .reg hp ∧ bm.lookup? q.1 = some (.reg ir))
+
+/-- Rebind only live representations, retaining erased source positions. -/
+def loopReps : List VarRep → List VReg → Option (List VarRep)
+  | [], [] => some []
+  | .erased :: rs, hs => (loopReps rs hs).map (.erased :: ·)
+  | .reg _ :: rs, h :: hs => (loopReps rs hs).map (.reg h :: ·)
+  | _, _ => none
+
+/-- Replay and the independent checker share the erased-aware parameter binder. -/
+def loopParams? (cm : VarMap) (ps : List MonoVar) (args : List MonoAtom)
+    (hps irs : List VReg) : Option VarMap := do
+  let rs ← LowerHelpers.Support.argumentReps cm args irs
+  let hs ← loopReps rs hps
+  let sm ← LowerHelpers.Support.bindReps [] ps hs
+  let sm := sm.reverse
+  if checkLoopParams cm sm ps args hps irs then some sm else none
+
+theorem argumentReps_live_length {cm : VarMap} {args irs rs}
+    (h : LowerHelpers.Support.argumentReps cm args irs = some rs) :
+    (rs.filter (fun r => r != .erased)).length = irs.length := by
+  induction args generalizing irs rs with
+  | nil =>
+    cases irs
+    · cases h
+      rfl
+    · contradiction
+  | cons a args ih =>
+    simp only [LowerHelpers.Support.argumentReps] at h
+    split at h
+    · obtain ⟨rs', hr, rfl⟩ := Option.map_eq_some_iff.mp h
+      simpa using ih hr
+    · split at h
+      next ir irs =>
+        split at h
+        · obtain ⟨rs', hr, rfl⟩ := Option.map_eq_some_iff.mp h
+          simpa using congrArg Nat.succ (ih hr)
+        · contradiction
+      next => contradiction
+
+theorem checkLoopParams_live_length {cm sm ps args hps irs}
+    (h : checkLoopParams cm sm ps args hps irs = true) :
+    hps.length = irs.length ∧ ∀ rs, LowerHelpers.Support.argumentReps cm args irs = some rs →
+      (rs.filter (fun r => r != .erased)).length = hps.length := by
+  unfold checkLoopParams at h
+  dsimp only [Id.run, Bind.bind, Pure.pure] at h
+  split at h
+  all_goals try contradiction
+  split at h
+  all_goals try contradiction
+  have hlen := (of_decide_eq_true h).2.1
+  exact ⟨hlen, fun rs hr => (argumentReps_live_length hr).trans hlen.symm⟩
+
+theorem checkLoopParams_erased_preserved {cm sm ps args hps irs}
+    (h : checkLoopParams cm sm ps args hps irs = true) :
+    ∀ rs bm, LowerHelpers.Support.argumentReps cm args irs = some rs →
+      LowerHelpers.Support.bindReps [] ps rs = some bm →
+      (∀ q ∈ sm, q.2 = .erased ↔ bm.lookup? q.1 = some .erased) ∧
+      (∀ p ∈ ps, bm.lookup? p = some .erased → (p, .erased) ∈ sm) := by
+  intro rs bm hr hb
+  simp only [checkLoopParams, hr, hb] at h
+  have hh := of_decide_eq_true h
+  have heq : ∀ q ∈ sm, q.2 = .erased ↔ bm.lookup? q.1 = some .erased := by
+    intro q hq
+    rcases hh.2.2.2 q hq with ⟨he, hl⟩ | ⟨i, _, hp, _, ir, _, _, _, he, hl⟩
+    · simp [he, hl]
+    · simp [he, hl]
+  refine ⟨heq, ?_⟩
+  intro p hp hl
+  obtain ⟨q, hq, hk⟩ := hh.2.2.1 p hp
+  have hv := (heq q hq).mpr (by simpa only [hk] using hl)
+  have hpair : q = (p, .erased) := Prod.ext hk hv
+  exact hpair ▸ hq
+
+theorem checkLoopParams_sound {cm sm : VarMap} {env : MonoEnv} {st : IRState}
+    {ps args} {hps irs : Array VReg}
+    (hm : ∀ p ∈ cm, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (h : checkLoopParams cm sm ps args hps.toList irs.toList = true)
+    (hn : listNoDup hps.toList = true) :
+    ∃ xs e', evalAtoms env args = some xs ∧ bindAll MonoEnv.empty ps xs = some e' ∧
+      ∀ q ∈ sm, ∃ v, e'.vars q.1 = some v ∧
+        q.2.Matches (LowerProofs.bindBlockParams hps irs st) v := by
+  unfold checkLoopParams at h
+  dsimp only [Id.run, Bind.bind, Pure.pure] at h
+  split at h
+  all_goals try contradiction
+  rename_i rs hr
+  split at h
+  all_goals try contradiction
+  rename_i bm hb
+  have hh := of_decide_eq_true h
+  have heval := LowerHelpers.Support.arguments_sound hm hr
+  have hbind := LowerHelpers.Support.bind_source st hb
+  change bindAll MonoEnv.empty ps _ = some _ at hbind
+  refine ⟨_, _, heval, hbind, ?_⟩
+  intro q hq
+  rcases hh.2.2.2 q hq with ⟨he, hl⟩ | ⟨i, _, hp, _, ir, _, hhp, hir, he, hl⟩
+  · refine ⟨.erased, ?_, ?_⟩
+    · simp [LowerHelpers.Support.symbolicEnv, hl, LowerHelpers.Support.value]
+    · simp [he, VarRep.Matches]
+  · refine ⟨.scalar (st.vregs ir), ?_, ?_⟩
+    · simp [LowerHelpers.Support.symbolicEnv, hl, LowerHelpers.Support.value, LowerHelpers.Support.word]
+    · rw [he]
+      obtain ⟨hi, hpi⟩ := List.getElem?_eq_some_iff.mp hhp
+      obtain ⟨_, hii⟩ := List.getElem?_eq_some_iff.mp hir
+      have hlen : hps.size = irs.size := by simpa using hh.2.1
+      have hv := (ProgramRefinement.bindBlockParams_lookup st hps irs hlen hn).1 i hi
+      simpa only [VarRep.Matches, hpi, hii] using hv
+
+/-- View of the first value binding after an outlined recursive preheader. -/
+def headerView (n s : LowerNode) (dst : MonoVar) : LowerNode :=
+  { n with
+    irLoc := { s.irLoc with stmtIdx := 0 }
+    varMap := s.varMap.filter (fun q => q.1 != dst)
+    kont := s.kont
+    rule := .val }
+
+/-- The preheader consumes no source step. Its first value binding supplies that step. -/
+def checkRecursiveHeader (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .inline && match n.srcCode, n.succs with
+  | .letBind dst _ _, [j] => Id.run do
+    let some s := ctx.cert.nodes[j]? | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some blk := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let some hdr := findBlock? f.blocks.toList s.irLoc.blockId | return false
+    let .jmp tgt irs := blk.term | return false
+    let v := headerView n s dst
+    return decide (n.jpMap = [] ∧ n.kont = .direct n.kont.site ∧ s.kont.site = n.kont.site ∧
+      s.irLoc.helperLabel? = n.irLoc.helperLabel? ∧ n.irLoc.stmtIdx = blk.stmts.size ∧
+      tgt = s.irLoc.blockId ∧ listNoDup hdr.params.toList = true ∧
+      (n.varMap.map Prod.fst).Nodup ∧
+      (∀ q ∈ v.varMap, q.1 ∈ n.varMap.map Prod.fst)) &&
+      checkLoopParams n.varMap v.varMap (n.varMap.map Prod.fst)
+        (n.varMap.map (fun q => MonoAtom.var q.1)) hdr.params.toList irs.toList &&
+      checkValue ctx v
+  | _, _ => false
+
+theorem header_values {cm sm : VarMap} {env : MonoEnv} {st : IRState} {hps irs : Array VReg}
+    (hm : ∀ p ∈ cm, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (hc : checkLoopParams cm sm (cm.map Prod.fst)
+      (cm.map (fun q => MonoAtom.var q.1)) hps.toList irs.toList = true)
+    (hn : listNoDup hps.toList = true) (hp : (cm.map Prod.fst).Nodup)
+    (hs : ∀ q ∈ sm, q.1 ∈ cm.map Prod.fst) :
+    ∀ q ∈ sm, ∃ v, env.vars q.1 = some v ∧
+      q.2.Matches (LowerProofs.bindBlockParams hps irs st) v := by
+  obtain ⟨xs, e', ha, hb, hv⟩ := checkLoopParams_sound hm hc hn
+  intro q hq
+  obtain ⟨i, hi, he⟩ := List.mem_iff_getElem.mp (hs q hq)
+  have hpg : (cm.map Prod.fst)[i]? = some q.1 := List.getElem?_eq_some_iff.mpr ⟨hi, he⟩
+  have hag : (cm.map (fun q => MonoAtom.var q.1))[i]? = some (.var q.1) := by
+    simpa only [List.getElem?_map, Option.map_eq_some_iff] using
+      (show ∃ a, cm[i]? = some a ∧ MonoAtom.var a.1 = .var q.1 from by
+        obtain ⟨a, ha, he⟩ := Option.map_eq_some_iff.mp
+          (show (cm[i]?).map Prod.fst = some q.1 by simpa using hpg)
+        exact ⟨a, ha, congrArg MonoAtom.var he⟩)
+  have hlen := evalAtoms_length ha
+  have hxi : i < xs.length := by simpa [hlen] using hi
+  have hxg : xs[i]? = some xs[i] := List.getElem?_eq_some_iff.mpr ⟨hxi, rfl⟩
+  obtain ⟨v, hev, hmv⟩ := hv q hq
+  have hev' := bindAll_getElem hp hb i hpg hxg
+  cases Option.some.inj (hev.symm.trans hev')
+  exact ⟨_, evalAtoms_getElem ha i hag hxg, hmv⟩
+
+theorem checkRecursiveHeader_sound : RuleSound checkRecursiveHeader := by
+  intro ctx n h
+  obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
+  split at h
+  next dst rhs body j hcode hsucc =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i s hs
+    split at h
+    all_goals try contradiction
+    rename_i f hf
+    split at h
+    all_goals try contradiction
+    rename_i blk hb
+    split at h
+    all_goals try contradiction
+    rename_i hdr hh
+    split at h
+    all_goals try contradiction
+    rename_i tgt irs ht
+    obtain ⟨hpre, hval⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨hshape, hparams⟩ := Bool.and_eq_true_iff.mp hpre
+    obtain ⟨hjp, hmode, hsite, hlabel, hidx, htarget, hn, hp, hkeys⟩ := of_decide_eq_true hshape
+    intro ks x ms ic cs hr
+    obtain ⟨code, env, k, mc, he, hc, hk, hd, hfunc, hbid,
+      ⟨blk0, hb0, hstmts⟩, hm, hen, hsp, hro, hv, hj⟩ := hr
+    have hff : ic.func = f := Option.some.inj (hfunc.symm.trans hf)
+    have hbb : blk0 = blk := by
+      apply Option.some.inj
+      rw [hff, hbid] at hb0
+      exact hb0.symm.trans hb
+    subst blk0
+    have hempty : ic.stmts = [] := by simp [hstmts, hidx]
+    have hh' : findBlock? ic.func.blocks.toList tgt = some hdr := by
+      rw [hff, htarget]
+      exact hh
+    have hlen := (checkLoopParams_live_length hparams).1
+    have hsize : hdr.params.size = irs.size := by simpa using hlen
+    let out := { ic with
+      bid := tgt
+      stmts := hdr.stmts.toList
+      st := LowerProofs.bindBlockParams hdr.params irs ic.st }
+    have hjump : IRSegs ctx.target ic out := IRSegs.single
+      (.jump hempty hb0 (by simp [ht, evalIRTerm]) hh' (by simpa using hsize.symm))
+    have hv' := header_values hv hparams hn hp hkeys
+    have hr' : StateRel ctx (headerView n s dst) ks x ms out cs := by
+      refine ⟨code, env, k, mc, he, hc, ?_, hd, ?_, ?_, ⟨hdr, hh', ?_⟩,
+        ?_, hen, ?_, ?_, hv', ?_⟩
+      · apply KontRel.start hsite
+        rw [← hmode]
+        exact hk.transport (.of_segs hjump)
+      · simpa [headerView, IRLoc.func?, hlabel] using hfunc
+      · exact htarget
+      · simp [headerView, out]
+      · simpa [out, LowerProofs.bindBlockParams] using hm
+      · simpa [out, LowerProofs.bindBlockParams] using hsp
+      · simpa [out, LowerProofs.bindBlockParams] using hro
+      · rw [show (headerView n s dst).jpMap = [] from hjp]
+        exact JpEnvRel.nil _ _ _
+    obtain ⟨ha, hb⟩ := checkValue_sound ctx _ hval ks x ms out cs hr'
+    constructor
+    · intro y hy
+      obtain ⟨ic', z, hz, hret, hobs⟩ := ha y hy
+      exact ⟨ic', z, hjump.trans hz, hret, hobs⟩
+    · intro c e k m hm
+      obtain ⟨j', hj', n', ks', ic', cs', hn', hseg, hrel⟩ := hb c e k m hm
+      exact ⟨j', hj', n', ks', ic', cs', hn', (StackSegs.of_segs hjump cs).trans hseg, hrel⟩
+  next => contradiction
+
+/-- Inline calls and outlined recursive preheaders share the inline rule tag. -/
+def checkInline (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  (n.rule == .inline && checkInlineBody ctx n) || checkRecursiveHeader ctx n
+
+theorem checkInline_sound : RuleSound checkInline := by
+  intro ctx n h
+  obtain h | h := Bool.or_eq_true_iff.mp h
+  · exact checkInlineBody_sound ctx n (Bool.and_eq_true_iff.mp h).2
+  · exact checkRecursiveHeader_sound ctx n h
+
 def checkTailCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.srcCode, n.succs, n.kont with
   | .letBind dst (.app fn args) cont, [j], .loop i ds => Id.run do
@@ -773,7 +1018,7 @@ def checkTailCall (ctx : LowerCtx) (n : LowerNode) : Bool :=
       n.irLoc.stmtIdx = blk.stmts.size ∧ s.irLoc.stmtIdx = 0 ∧ tgt = s.irLoc.blockId ∧
       irArgs.size = hdr.params.size ∧ listNoDup hdr.params.toList = true ∧
       checkUnique s.varMap = true ∧
-      checkTailParams n.varMap s.varMap decl.params args hdr.params.toList irArgs.toList = true)
+      checkLoopParams n.varMap s.varMap decl.params args hdr.params.toList irArgs.toList = true)
   | _, _, _ => false
 
 theorem checkTailCall_sound : RuleSound checkTailCall := by
@@ -822,7 +1067,7 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
     · intro y hstep
       cases hstep
     · intro code' env' k' mc' hstep
-      obtain ⟨xs, e', hatoms, hbind⟩ := tail_exists hv htailparams
+      obtain ⟨xs, e', hatoms, hbind, hmatch⟩ := checkLoopParams_sound hv htailparams hnodupHdr
       have hcall := evalApp_call (ro := ctx.rodata) (mc := mc) hdecl hatoms hbind
       have hLenEq : hdrBlk.params.size = irArgs.size := hsize.symm
       have htarget : findBlock? ic.func.blocks.toList tgt = some hdrBlk := by
@@ -862,8 +1107,7 @@ theorem checkTailCall_sound : RuleSound checkTailCall := by
           exact hsp
         · change (LowerProofs.bindBlockParams hdrBlk.params irArgs ic.st).rodataBytes = _
           simpa [LowerProofs.bindBlockParams] using hro
-        · exact tail_params_match hv hnodupP huniqS htailparams hatoms hbind huns rfl
-            hnodupHdr hLenEq
+        · exact hmatch
         · rw [hjpS]
           exact JpEnvRel.nil _ _ _
   next => contradiction

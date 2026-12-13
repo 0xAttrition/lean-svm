@@ -139,10 +139,9 @@ private def tailSites : Nat → MonoCode → List (Lean.Name × MonoVar)
   | fuel + 1, .jp _ _ jb body => tailSites fuel jb ++ tailSites fuel body
   | _ + 1, _ => []
 
-private def loopMode (source : MonoProgram) (site : InlineSite) : KontMode :=
-  if source.decls.any (fun d => (tailSites 512 d.body).any (fun q => q.1 == d.name)) then
-    .loop site ((source.decls.flatMap fun d => (tailSites 512 d.body).map (·.2)).eraseDups)
-  else .direct site
+/-- Loop destinations belong to the declaration whose recursive region is entered. -/
+private def recursiveDests (d : MonoDecl) : List MonoVar :=
+  ((tailSites 512 d.body).filter (fun q => q.1 == d.name)).map (·.2) |>.eraseDups
 
 /-- Expand finite loop-unwind alternatives after replay. Helper returns cover the final graph
     because the saved hardware frame selects their actual successor dynamically. -/
@@ -160,7 +159,12 @@ private def finish (st : ReplayState) : ReplayState := Id.run do
               { n with id := nodes.size, srcCode := .ret d, varMap := [(d, rep)], jpMap := [], succs := succs }
   let size := nodes.size
   return { st with nodes := nodes.map fun n =>
-    if n.rule == .helperRet || n.rule == .fallibleRet then { n with succs := List.range size } else n }
+    let hardwareReturn := match n.rule, n.kont, n.srcCode with
+      | .inline, .loop none _, .ret _ => true
+      | _, _, _ => false
+    if n.rule == .helperRet || n.rule == .fallibleRet || hardwareReturn then
+      { n with succs := List.range size }
+    else n }
 
 /-- The hidden output pointer receives a payload immediately before each constant return tag. -/
 private def taggedHelper (hf : Func) (ptr : VReg) (extra : Nat) : Bool :=
@@ -203,6 +207,24 @@ private def replay (source : MonoProgram) (p : Program) :
     let reserved ← node code loc vars .control kont jpMap depth reuse
     modify fun st => { st with memo := (key, reserved) :: st.memo }
     let reuse := some reserved
+    if let .direct _ := kont then
+      if let some decl := source.decls.find? (fun d => d.body == code && !(recursiveDests d).isEmpty) then
+        let blk ← blockAt p loc
+        if loc.stmtIdx == blk.stmts.size then
+          if let .jmp tgt irArgs := blk.term then
+            let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
+            let ps := decl.params
+            let cm ← requireSome "replay recursive header parameters"
+              (LowerInline.loopParams? vars ps (ps.map MonoAtom.var) hdr.params.toList irArgs.toList)
+            let id ← node code loc vars .inline kont jpMap depth reuse
+            let start ← replay source p fuel code ⟨loc.helperLabel?, tgt, 0⟩ cm []
+              (.loop kont.site (recursiveDests decl)) depth none
+            let first ← requireSome "missing replay recursive first binding" (← get).nodes[start]?
+            link id first.succs
+            let ctx ← context source p
+            let n ← requireSome "missing replay recursive header" ctx.cert.nodes[id]?
+            unless LowerInline.checkRecursiveHeader ctx n do throw "replay recursive header rejected"
+            return id
     match code with
     | .letBind dst rhs body =>
       if let .app fn args := rhs then
@@ -295,9 +317,9 @@ private def replay (source : MonoProgram) (p : Program) :
                 if let .jmp tgt irArgs := blk.term then
                   if loc.stmtIdx == blk.stmts.size then
                     let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
-                    if hdr.params.size == decl.params.length && irArgs.size == hdr.params.size then
+                    if let some cm := LowerInline.loopParams? vars decl.params args
+                        hdr.params.toList irArgs.toList then
                       let id ← node code loc vars .inline kont jpMap depth reuse
-                      let cm := decl.params.zip (hdr.params.toList.map VarRep.reg)
                       let callee ← replay source p fuel decl.body ⟨loc.helperLabel?, tgt, 0⟩ cm [] kont depth none
                       link id [callee]
                       let ctx ← context source p
@@ -445,7 +467,7 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     match d.params with
     | [arg] =>
       match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
-          (loopMode m none)
+          (.direct none)
           (some 0) none).run {} with
       | .error msg => .error msg
       | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩⟩

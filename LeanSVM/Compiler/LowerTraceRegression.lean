@@ -147,9 +147,14 @@ elab "kernel_refl_before" : tactic => do
   goal.assign (← mkEqRefl rhs)
   replaceMainGoal []
 
-theorem evil_loop_entry_rejected_before :
-    EvilRejectedBefore (LowerTrace.emitRaw evilSource.entry evilTarget evilSource []) := by
-  unfold EvilRejectedBefore
+/-- Replay now passes the recursive header and comparison, reaching the split subtraction block. -/
+def evilErrorAfterHeader : String :=
+  let fn : Lean.Name := `UInt64.sub
+  let args : List MonoAtom := [.var 1, .var 7]
+  s!"unsupported replay application: {fn} {repr args}"
+
+theorem evil_header_reaches_recursive_subtraction :
+    LowerTrace.emitRaw evilSource.entry evilTarget evilSource [] = .error evilErrorAfterHeader := by
   kernel_refl_before
 
 def scalarVars : VarMap := [(0, .reg 5), (1, .reg 6), (2, .erased), (3, .reg 9)]
@@ -224,11 +229,16 @@ theorem governance_prefix_and_load_checked :
     LowerMemory.checkMemory governancePrefixContext (governancePrefixContext.cert.nodes[1]'(by decide)) = true := by
   decide
 
-/-- The former zero-prefix rejection now reaches the next skipAccounts loop-entry shape.
-    The dispatch load is checked at bb0:2, and the remaining failure is its callee's comparison. -/
-theorem governance_zero_prefix_rejected_before :
+/-- The initial header and comparison now replay. The next unsupported shape is the outlined
+    advance call, represented by scalar addition in this intentionally shortened source fixture. -/
+def governanceErrorAfterHeader : String :=
+  let fn : Lean.Name := `UInt64.add
+  let args : List MonoAtom := [.var 0, .var 5]
+  s!"unsupported replay application: {fn} {repr args}"
+
+theorem governance_header_reaches_outlined_advance :
     (LowerTrace.emitRaw governanceSource.entry governanceTarget governanceSource [] =
-      .error evilErrorBefore) ∧
+      .error governanceErrorAfterHeader) ∧
     zeroPrefix? governanceTarget.helpers[0]!
       governanceTarget.helpers[0]!.blocks[0]!.stmts.toList = some [-16, -8] ∧
     LowerMemory.checkMemory governancePrefixContext (governancePrefixContext.cert.nodes[1]'(by decide)) = true := by
@@ -311,6 +321,187 @@ theorem fallible_zero_prefix_checked :
       ((fallibleZeroContext 1).cert.nodes[0]'(by decide +kernel)) = true ∧
     LowerHelperABI.checkNodeLinksABI (fallibleZeroContext 0) = true ∧
     LowerHelperABI.checkNodeLinksABI (fallibleZeroContext 1) = true := by decide +kernel
+
+/-- The outlined helper enters with two machine arguments and one erased state token. -/
+def recursiveVars : VarMap := [(0, .reg 2), (1, .reg 3), (2, .erased)]
+
+def recursiveHeader : LowerNode :=
+  ⟨0, skipCode, ⟨some "fn_1_", 0, 0⟩, [(0, .reg 0), (1, .reg 1), (2, .erased)],
+    [], some 2, .inline, [1], .direct none⟩
+
+def recursiveCompare : LowerNode :=
+  ⟨1, skipCompare, ⟨some "fn_1_", 1, 1⟩, (3, .reg 4) :: recursiveVars,
+    [], some 2, .scalar, [2], .loop none [9]⟩
+
+def recursiveCases : LowerNode :=
+  { recursiveCompare with
+    id := 2
+    srcCode := skipCases
+    irLoc := ⟨some "fn_1_", 1, 2⟩
+    varMap := (4, .reg 5) :: recursiveCompare.varMap
+    rule := .control
+    succs := [] }
+
+def recursiveBackEdge : LowerNode :=
+  ⟨3, .letBind 9 (.app `LeanSVM.Input.skipAccounts [.var 6, .var 8, .var 2]) (.ret 9),
+    ⟨some "fn_1_", 2, 3⟩, [(6, .reg 6), (8, .reg 8), (2, .erased)],
+    [], some 2, .inline, [4], .loop none [9]⟩
+
+def recursiveBody : LowerNode :=
+  ⟨4, skipCode, ⟨some "fn_1_", 1, 0⟩, recursiveVars, [], some 2, .val, [1], .loop none [9]⟩
+
+def recursiveContext : LowerCtx :=
+  ⟨governanceSource, [], governanceTarget,
+    ⟨#[recursiveHeader, recursiveCompare, recursiveCases, recursiveBackEdge, recursiveBody], 0, #[]⟩⟩
+
+theorem governance_erased_header_binding :
+    LowerInline.loopParams? recursiveHeader.varMap [0, 1, 2]
+      [.var 0, .var 1, .var 2] [2, 3] [0, 1] = some recursiveVars ∧
+    LowerInline.loopParams? recursiveBackEdge.varMap [0, 1, 2]
+      [.var 6, .var 8, .var 2] [2, 3] [6, 8] = some recursiveVars := by decide
+
+/-- The initial jump executes the zero binding in bb1 and reaches the real comparison.
+    Production scalar-table acceptance remains the independent, frozen Step 91 observation. -/
+theorem governance_recursive_header_reaches_comparison :
+    LowerInline.checkRecursiveHeader recursiveContext recursiveHeader = true ∧
+    LowerInline.checkInline recursiveContext recursiveHeader = true ∧
+    LowerABIEndToEnd.InlineLift.checkRecursiveHeader recursiveContext recursiveHeader = true ∧
+    LowerABIEndToEnd.checkABICore recursiveContext recursiveHeader = true ∧
+    recursiveCompare.irLoc = ⟨some "fn_1_", 1, 1⟩ ∧
+    governanceTarget.helpers[1]!.blocks[1]!.stmts[1]? = some (.cmp .eq 5 3 4) ∧
+    LowerScalar.checkScalarWith false recursiveContext recursiveCompare = true := by decide
+
+theorem governance_recursive_back_edge_checked :
+    LowerInline.checkTailCall recursiveContext recursiveBackEdge = true ∧
+    LowerABIEndToEnd.InlineLift.checkTailCall recursiveContext recursiveBackEdge = true ∧
+    LowerABIEndToEnd.checkABICore recursiveContext recursiveBackEdge = true := by decide
+
+/-- Mutate the actual jump while retaining the expected source bindings and successor. -/
+def recursiveJumpMutation (block : Nat) (term : Term) : LowerCtx :=
+  { recursiveContext with target :=
+    { governanceTarget with helpers := governanceTarget.helpers.modify 1 fun f =>
+      { f with blocks := f.blocks.modify block fun b => { b with term } } } }
+
+def headerRejected (ctx : LowerCtx) : Bool :=
+  !LowerInline.checkInline ctx recursiveHeader &&
+    !LowerABIEndToEnd.checkABICore ctx recursiveHeader
+
+def backEdgeRejected (ctx : LowerCtx) : Bool :=
+  !LowerInline.checkTailCall ctx recursiveBackEdge &&
+    !LowerABIEndToEnd.checkABICore ctx recursiveBackEdge
+
+theorem swapped_recursive_arguments_rejected :
+    headerRejected (recursiveJumpMutation 0 (.jmp 1 #[1, 0])) = true ∧
+    backEdgeRejected (recursiveJumpMutation 2 (.jmp 1 #[8, 6])) = true := by decide
+
+theorem discarded_recursive_live_argument_rejected :
+    headerRejected (recursiveJumpMutation 0 (.jmp 1 #[0])) = true ∧
+    backEdgeRejected (recursiveJumpMutation 2 (.jmp 1 #[6])) = true := by decide
+
+theorem wrong_recursive_header_target_rejected :
+    headerRejected (recursiveJumpMutation 0 (.jmp 3 #[0, 1])) = true ∧
+    backEdgeRejected (recursiveJumpMutation 2 (.jmp 3 #[6, 8])) = true := by decide
+
+/-- Dropping a live binding from the certificate also fails, even with the original IR jump. -/
+def missingLiveHeader : LowerCtx :=
+  { recursiveContext with cert := { recursiveContext.cert with
+      nodes := recursiveContext.cert.nodes.modify 1 fun n =>
+        { n with varMap := n.varMap.filter (fun q => q.1 != 1) } } }
+
+theorem discarded_recursive_live_binding_rejected :
+    headerRejected missingLiveHeader = true := by decide
+
+/-- An unused recursive declaration must not change ordinary hardware-call conventions. -/
+def ordinaryModeSource : MonoProgram :=
+  ⟨`ordinaryEntry, [
+    ⟨`ordinaryEntry, [0], .letBind 1 (.app `ordinaryId [.var 0]) (.ret 1)⟩,
+    ⟨`ordinaryId, [10], .ret 10⟩,
+    ⟨`LeanSVM.Input.skipAccounts, [0, 1, 2], skipCode⟩]⟩
+
+def ordinaryModeTarget : Program :=
+  { entry := { name := "ordinaryEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.call (some 1) "ordinaryId" #[0]], term := .ret 1 }] }
+    helpers := #[{
+      name := "ordinaryId"
+      labelPrefix := "ordinaryId"
+      params := #[3]
+      isEntry := false
+      blocks := #[{ id := 0, term := .ret 3 }] }]
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "ordinary_mode_evidence" : term => do
+  match LowerTrace.emitRaw ordinaryModeSource.entry ordinaryModeTarget ordinaryModeSource [] with
+  | .error msg => throwError "ordinary mode replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def ordinaryModeEvidence : LowerEvidence := ordinary_mode_evidence
+
+theorem ordinary_hardware_replay_stays_direct :
+    LowerTrace.emitRaw ordinaryModeSource.entry ordinaryModeTarget ordinaryModeSource [] =
+      .ok ordinaryModeEvidence := by
+  kernel_refl_before
+
+theorem ordinary_hardware_call_with_recursive_neighbor_checked :
+    ordinaryModeEvidence.lowerCert.nodes.toList.all (fun n => decide (n.kont = .direct none)) = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI ordinaryModeSource [] ordinaryModeTarget
+      ordinaryModeEvidence.lowerCert = true := by decide
+
+
+/-- A nonzero input enters the loop body, calls fn_2_, then takes the recursive back-edge. -/
+def recursiveHardwareBody : MonoCode :=
+  .letBind 1 (.atom (.lit (.uint64 0)))
+    (.cases 0 [(0, [], .ret 0)] (some
+      (.letBind 2 (.app `recursiveAdvance [.var 0])
+        (.letBind 3 (.app `recursiveHardware [.var 2]) (.ret 3)))))
+
+def recursiveHardwareSource : MonoProgram :=
+  ⟨`recursiveHardwareEntry, [
+    ⟨`recursiveHardwareEntry, [0],
+      .letBind 1 (.app `recursiveHardware [.var 0]) (.ret 1)⟩,
+    ⟨`recursiveHardware, [0], recursiveHardwareBody⟩,
+    ⟨`recursiveAdvance, [10], .letBind 11 (.atom (.lit (.uint64 0))) (.ret 11)⟩]⟩
+
+/-- fn_1_ suspends its loop continuation across the hardware call to fn_2_. -/
+def recursiveHardwareTarget : Program :=
+  { entry := { name := "recursiveHardwareEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.call (some 1) "fn_1_" #[0]], term := .ret 1 }] }
+    helpers := #[
+      { name := "recursiveHardware", labelPrefix := "fn_1_", params := #[0], isEntry := false,
+        blocks := #[
+          { id := 0, term := .jmp 1 #[0] },
+          { id := 1, params := #[1], stmts := #[.constImm 2 0],
+            term := .brCmpImm .eq 1 0 3 #[] 2 #[] },
+          { id := 2, stmts := #[.call (some 3) "fn_2_" #[1]], term := .jmp 1 #[3] },
+          { id := 3, term := .ret 1 }] },
+      { name := "recursiveAdvance", labelPrefix := "fn_2_", params := #[0], isEntry := false,
+        blocks := #[{ id := 0, stmts := #[.constImm 1 0], term := .ret 1 }] }]
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "recursive_hardware_evidence" : term => do
+  match LowerTrace.emitRaw recursiveHardwareSource.entry recursiveHardwareTarget recursiveHardwareSource [] with
+  | .error msg => throwError "recursive hardware replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def recursiveHardwareEvidence : LowerEvidence := recursive_hardware_evidence
+
+/-- The checked hardware call really suspends a loop, enters directly, then resumes the loop. -/
+theorem recursive_hardware_call_frame_modes :
+    (recursiveHardwareEvidence.lowerCert.nodes[5]?.map (·.kont)) = some (.loop none [3]) ∧
+    (recursiveHardwareEvidence.lowerCert.nodes[6]?.map (·.kont)) = some (.direct none) ∧
+    (recursiveHardwareEvidence.lowerCert.nodes[8]?.map (·.kont)) = some (.loop none [3]) := by
+  decide
+
+/-- Replay and whole-program ABI validation accept the call from an active recursive region. -/
+theorem recursive_hardware_call_abi_checked :
+    LowerTrace.emitRaw recursiveHardwareSource.entry recursiveHardwareTarget recursiveHardwareSource [] =
+      .ok recursiveHardwareEvidence ∧
+    LowerABIEndToEnd.validateLowerProgramABI recursiveHardwareSource [] recursiveHardwareTarget
+      recursiveHardwareEvidence.lowerCert = true := by
+  constructor
+  · kernel_refl_before
+  · decide
 
 end LeanSVM.Compiler.LowerTraceRegression
 
