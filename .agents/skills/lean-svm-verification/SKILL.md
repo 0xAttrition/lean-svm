@@ -403,7 +403,7 @@ lake exe lean-svm build MyProtocol MyProtocol.entrypoint -o target/my_protocol.s
 
 ## 5. How to Prove Fast at Scale (Modular Architecture, Build Reuse & Small-Model Throughput)
 
-Full copy-pasteable guide: [references/scale-proving.md](references/scale-proving.md) · Bundled `<1s` CI/pre-review gate: `scripts/verify_gate.py`.
+Full copy-pasteable guide: [references/scale-proving.md](references/scale-proving.md) · Bundled SDK tools: `scripts/verify_gate.py` (`<1s` CI/pre-review gate) & `scripts/lean_prover.py` (parallel small-model Lean prover).
 
 Size every proof unit for a **small, fast prover** (e.g., local Qwen4 / 3B-active MoE). Small-model sizing forces clean module boundaries, minimal import cones, fast incremental builds, and high review velocity.
 

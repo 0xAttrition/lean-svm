@@ -92,9 +92,19 @@ This catches forbidden tokens (`sorry`, `admit`, `native_decide`, `bv_decide`, `
 
 ## 5. Architect / Prover / Reviewer Throughput Loop
 
-1. **Architect (frontier model):** design definitions/invariants, decompose into non-overlapping leaf modules or frozen theorem statements, and **precheck every frozen statement with `sorry`** before launching provers so typos never waste GPU/API turns.
+Use the bundled parallel small-model prover runner (`scripts/lean_prover.py`) with any OpenAI-compatible server (e.g., local vLLM Qwen4 at `http://localhost:8000/v1/chat/completions`):
+
+```bash
+python3 .lake/packages/lean-svm/scripts/lean_prover.py tasks.json \
+  --repo . --out /tmp/prover_out \
+  --agents 16 --lean-slots 16 --attempts 2 \
+  --think-tokens 3000 --max-tokens 12000 --precheck
+```
+
+1. **Architect (frontier model):** design definitions/invariants, decompose into non-overlapping leaf modules or frozen theorem statements, and run `--precheck` (`sorry`-checks all statements in ~1.5s each before burning GPU/API tokens).
 2. **Prover fleet (parallel small models, e.g., 8–16 local Qwen4 workers):**
-   - Enforce zero warnings, zero style issues, and `[propext, Classical.choice, Quot.sound]` **inside the tool's `check` gate**.
-   - Provide a read-only `eval_lean` (`#check`/`#print`/`#eval`) tool so provers inspect exact lemma types instead of guessing.
-   - Cap thinking tokens (e.g., `3k` think / `12k` output), early-stop after ~8 stagnant checks, and do **not** penalize short micro-proofs (`--min-proof-chars 0`).
+   - Caches `LEAN_PATH` once at startup for ~1–2s `lean -DwarningAsError=true` checks.
+   - Enforces zero warnings, zero style violations, and `[propext, Classical.choice, Quot.sound]` **inside the tool's `check` gate**.
+   - Provides read-only `eval_lean` (`#check`/`#print`/`#eval`) so provers inspect exact lemma types instead of guessing.
+   - Supports bounded thinking (`--think-tokens 3000`), `--act-first` stagnation bursts, cross-attempt best-attempt warm-start (`nerr <= 4`), early-stop after ~8 stagnant checks, and both single-theorem and `mode: "module"` leaf tasks.
 3. **Dual read-only review:** audit every final diff for non-circularity, edge cases, and isolated negative tests (every negative fixture differs from a passing positive fixture by **exactly one** defect) before pushing.

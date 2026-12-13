@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Parallel small-model Lean 4 proof & modular-leaf runner for lean-svm projects.
+
+Works with any OpenAI-compatible chat-completions endpoint (e.g., local vLLM Qwen4 on
+`http://localhost:8000/v1/chat/completions`, or hosted endpoints via `--api` / `--model`).
+
+Key optimizations for high-throughput proving at scale:
+1. Resolves `lake env printenv LEAN_PATH` / `LEAN_SRC_PATH` / `which lean` ONCE at startup
+   and invokes `lean -DwarningAsError=true` directly (~1-2s per check vs spawning `lake env`).
+2. `--precheck` typechecks every frozen theorem statement with `sorry` before spending GPU/API
+   tokens so signature typos fail in ~1.5s.
+3. Zero-tolerance mechanical gate inside `check`: rejects `sorry`, `admit`, `axiom`,
+   `native_decide`, `bv_decide`, `maxHeartbeats`, `maxRecDepth`, `dbg_trace`,
+   `mkPrivateNameCore`, `ofReduceBool`, `trustCompiler`, `;`/`<;>` (unless `--allow-semicolon`),
+   lines > 120 chars, trailing whitespace, any Lean warning, and any axiom outside
+   `{propext, Classical.choice, Quot.sound}`.
+4. Read-only `eval_lean` (`#check` / `#print` / `#eval`) against the frozen header so small
+   models inspect exact lemma signatures instead of guessing.
+5. Supports both single-theorem tasks (`header` + `statement`) and small leaf-module tasks
+   (`mode: "module"` with `header`, optional `footer`, and `check_axioms`).
+6. Cross-attempt best-attempt warm-start on even attempts (`nerr <= 4`), attempt-major
+   scheduling, bounded thinking + `--act-first` stagnation bursts, and early-stop.
+"""
+import argparse
+import asyncio
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+FORBIDDEN = re.compile(
+    r"\b(sorry|admit|axiom|native_decide|bv_decide|maxHeartbeats|maxRecDepth|"
+    r"ofReduceBool|implemented_by|extern|unsafe|opaque|trustCompiler|"
+    r"set_option\s+debug|dbg_trace|mkPrivateNameCore)\b"
+)
+OK_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
+SYSTEM_THEOREM = """You are an expert Lean 4 proof engineer working in PURE LEAN 4 CORE (NO Mathlib!).
+Rules:
+- Never use Mathlib tactics (`split_ifs`, `set`, `linarith`, `nlinarith`, `ring`, `norm_num`) or `lemma` (use `theorem`).
+- Zero-tolerance gate: NO `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `maxHeartbeats`, `maxRecDepth`,
+  `dbg_trace`, `;`, `<;>`, trailing whitespace, or lines > 120 chars.
+  (Put `all_goals` on a new line instead of `<;>`, and put sequential tactics on separate lines instead of `;`.)
+- Use `let x := e` (not `set`), `show P from pf` (no comma before `from`), `ite_eq_left`/`ite_eq_right` (not `if_pos`/`if_neg`).
+- Keep proofs succinct and modular: extract small `<60`-line `private theorem` helpers in `helpers` if needed.
+- You must prove ONE theorem whose statement is frozen. Do not emit `import` in `helpers` or `proof`.
+- Call `grep`/`read_file`/`eval_lean` briefly to verify exact lemma signatures, then call `check` early and iterate on Lean errors.
+- Pass ONLY the tactic body in `proof` (no leading `by`)."""
+
+SYSTEM_MODULE = """You are an expert Lean 4 proof engineer writing a small modular leaf file (<= 400 lines) in PURE LEAN 4 CORE (NO Mathlib!).
+Rules:
+- Never use Mathlib tactics or `lemma` (use `theorem`).
+- Zero-tolerance gate: NO `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `maxHeartbeats`, `maxRecDepth`,
+  `dbg_trace`, `;`, `<;>`, trailing whitespace, or lines > 120 chars.
+  (Use `all_goals` on a new line instead of `<;>`, and separate lines instead of `;`.)
+- Keep every theorem/def small (<80 lines), clean, and pure-kernel (`[propext, Classical.choice, Quot.sound]`).
+- Do NOT write `import` in `body` (all imports/namespace are in the frozen header).
+- All required declarations listed in the task prompt MUST appear with exact matching types.
+- Call `grep`/`read_file`/`eval_lean` briefly to inspect exact signatures, then call `check` early and iterate."""
+
+TOOLS_THEOREM = [
+    {"type": "function", "function": {
+        "name": "grep",
+        "description": "grep -rnE pattern over a repo path (dir or file). Max 60 lines.",
+        "parameters": {"type": "object", "properties": {
+            "pattern": {"type": "string"}, "path": {"type": "string"}
+        }, "required": ["pattern"]}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read lines [start, start+count) of a repo file (1-based, count <= 200).",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "start": {"type": "integer"}, "count": {"type": "integer"}
+        }, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "eval_lean",
+        "description": "Run read-only #eval / #check / #print queries against the frozen header (30s timeout).",
+        "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}}},
+    {"type": "function", "function": {
+        "name": "check",
+        "description": "Compile with Lean: helpers inserted before frozen theorem; proof is tactic body after `:= by`.",
+        "parameters": {"type": "object", "properties": {
+            "helpers": {"type": "string"}, "proof": {"type": "string"}
+        }, "required": ["proof"]}}},
+]
+
+TOOLS_MODULE = [
+    TOOLS_THEOREM[0], TOOLS_THEOREM[1], TOOLS_THEOREM[2],
+    {"type": "function", "function": {
+        "name": "check",
+        "description": "Compile the module body (appended after frozen header) with Lean + full style/axiom gate.",
+        "parameters": {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]}}},
+]
+
+
+class RunnerConfig:
+    repo: pathlib.Path = pathlib.Path.cwd()
+    read_roots: list[pathlib.Path] = []
+    lean_env: dict[str, str] = {}
+    lean_bin: str = "lean"
+    api: str = os.environ.get("PROVER_API", "http://localhost:8000/v1/chat/completions")
+    model: str = os.environ.get("PROVER_MODEL", "qwen")
+    api_key: str = ""
+    think: bool = True
+    max_tokens: int = 12000
+    think_tokens: int = 3000
+    budget: int = 120000
+    max_turns: int = 35
+    max_stagnant: int = 8
+    act_first: bool = False
+    lean_timeout: int = 60
+    allow_semicolon: bool = False
+    max_line_len: int = 120
+    send_think_kwarg: bool = True
+
+
+CFG = RunnerConfig()
+SOLVED: set[str] = set()
+BEST: dict[str, dict] = {}
+STATS: dict[str, int] = {}
+
+
+def init_lean_env(repo: pathlib.Path, extra_roots: list[str]):
+    CFG.repo = repo.resolve()
+    roots = [CFG.repo, CFG.repo / ".lake" / "packages"]
+    for r in extra_roots:
+        p = pathlib.Path(r).resolve()
+        if p.exists():
+            roots.append(p)
+    CFG.read_roots = roots
+    elan_bin = os.path.expanduser("~/.elan/bin")
+    base_env = dict(os.environ, PATH=f"{elan_bin}:{os.environ.get('PATH', '')}")
+    lp = subprocess.check_output(
+        ["lake", "env", "printenv", "LEAN_PATH"], cwd=CFG.repo, env=base_env, text=True
+    ).strip()
+    sp = subprocess.check_output(
+        ["lake", "env", "printenv", "LEAN_SRC_PATH"], cwd=CFG.repo, env=base_env, text=True
+    ).strip()
+    lean_which = subprocess.check_output(
+        ["lake", "env", "which", "lean"], cwd=CFG.repo, env=base_env, text=True
+    ).strip()
+    CFG.lean_bin = lean_which or "lean"
+    CFG.lean_env = dict(base_env, LEAN_PATH=lp, LEAN_SRC_PATH=sp)
+
+
+def resolve(path: str) -> pathlib.Path:
+    if os.path.isabs(path):
+        p = pathlib.Path(path).resolve()
+    else:
+        p = (CFG.repo / path).resolve()
+        if not p.exists():
+            for r in CFG.read_roots:
+                cand = (r / path).resolve()
+                if cand.exists():
+                    p = cand
+                    break
+    if not any(str(p).startswith(str(r.resolve())) for r in CFG.read_roots):
+        raise ValueError("path outside allowed repo roots")
+    return p
+
+
+def t_grep(pattern: str, path: str = ".") -> str:
+    p = resolve(path)
+    r = subprocess.run(
+        ["grep", "-rnHE", "--include=*.lean", pattern, str(p)],
+        capture_output=True, text=True, timeout=30
+    )
+    lines = [l.replace(str(CFG.repo) + "/", "") for l in r.stdout.splitlines()]
+    out = "\n".join(l[:300] for l in lines[:60])
+    return (out + (f"\n... ({len(lines)} matches total)" if len(lines) > 60 else "")) or "no matches"
+
+
+def t_read(path: str, start: int = 1, count: int = 120) -> str:
+    p = resolve(path)
+    lines = p.read_text().splitlines()
+    start = max(1, int(start))
+    count = max(1, min(200, int(count)))
+    seg = lines[start - 1:start - 1 + count]
+    return "\n".join(f"{start + i}: {l[:400]}" for i, l in enumerate(seg)) + f"\n[file has {len(lines)} lines]"
+
+
+def style_check(code: str) -> str | None:
+    if re.search(r"^\s*import\s+", code, re.M):
+        return "REJECTED: do not write `import`; all imports are in the frozen header."
+    bad = FORBIDDEN.search(code)
+    if bad:
+        return f"REJECTED: forbidden token `{bad.group(0)}`"
+    for idx, line in enumerate(code.splitlines(), 1):
+        if not CFG.allow_semicolon and (";" in line):
+            return f"REJECTED: line {idx} contains `;` (use newlines / `all_goals`): {line[:100]}"
+        if len(line) > CFG.max_line_len:
+            return f"REJECTED: line {idx} has length {len(line)} > {CFG.max_line_len}: {line[:100]}..."
+        if line != line.rstrip():
+            return f"REJECTED: line {idx} has trailing whitespace"
+    return None
+
+
+def assemble_theorem(task: dict, helpers: str, proof: str) -> str:
+    body = "\n".join("  " + l if l.strip() else l for l in proof.strip("\n").splitlines())
+    parts = [task["header"].rstrip()]
+    if helpers.strip():
+        parts.append(helpers.strip())
+    parts.append(f"{task['statement'].rstrip()} := by\n{body}\n")
+    return "\n\n".join(parts)
+
+
+def assemble_module(task: dict, body: str) -> str:
+    footer = task.get("footer", "").strip()
+    parts = [task["header"].rstrip(), body.strip()]
+    if footer:
+        parts.append(footer)
+    return "\n\n".join(parts) + "\n"
+
+
+async def lean_check(path: pathlib.Path, text: str, slots: asyncio.Semaphore, warn_as_err: bool = True):
+    path.write_text(text)
+    async with slots:
+        t = time.time()
+        cmd = [CFG.lean_bin] + (["-DwarningAsError=true"] if warn_as_err else []) + [str(path)]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=CFG.repo, env=CFG.lean_env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=CFG.lean_timeout)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return False, f"TIMEOUT (>{CFG.lean_timeout}s): proof too slow", CFG.lean_timeout
+        return proc.returncode == 0, out.decode(errors="replace"), time.time() - t
+
+
+def fmt_errors(out: str, per: int = 30, cap: int = 9000) -> str:
+    blocks, cur = [], None
+    for l in out.splitlines():
+        if re.match(r"^FILE:\d+:\d+: (error|warning)", l):
+            cur = [l]
+            blocks.append(cur)
+        elif cur is not None:
+            cur.append(l)
+    blocks = [b for b in blocks if ": error" in b[0]] or blocks
+    if not blocks:
+        return out[-cap:]
+    res = f"{len(blocks)} error(s).\n"
+    for b in blocks:
+        part = "\n".join(b[:per]) + (f"\n  ...[{len(b) - per} more goal lines]" if len(b) > per else "") + "\n"
+        if len(res) + len(part) > cap:
+            res += "\n".join(x[0] for x in blocks[blocks.index(b):])[:1500]
+            break
+        res += part
+    return res
+
+
+def err_score(res: str) -> int:
+    sc = len(re.findall(r"FILE:\d+:\d+: error", res))
+    if "unexpected token" in res or "expected command" in res:
+        sc += 50
+    return sc
+
+
+async def t_eval_lean(task: dict, code: str, workdir: pathlib.Path, slots: asyncio.Semaphore) -> str:
+    lines = [l for l in code.strip().splitlines() if l.strip()]
+    if not lines or not all(l.lstrip().startswith(("#eval", "#check", "#print", "--")) for l in lines):
+        return "eval_lean error: every non-empty line must start with `#eval`, `#check`, `#print`, or `--`."
+    f = workdir / f"{task['name']}.eval.lean"
+    f.write_text(f"{task['header'].rstrip()}\n\n{code.strip()}\n")
+    async with slots:
+        proc = await asyncio.create_subprocess_exec(
+            CFG.lean_bin, str(f), cwd=CFG.repo, env=CFG.lean_env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            return "eval_lean TIMEOUT (>30s)"
+        txt = out.decode(errors="replace").replace(str(f), "EVAL")
+        return txt[:8000] if txt.strip() else "(no output)"
+
+
+async def gate(task: dict, args: dict, workdir: pathlib.Path, slots: asyncio.Semaphore):
+    mode = task.get("mode", "theorem")
+    if mode == "module":
+        body = args.get("body", "")
+        err = style_check(body)
+        if err:
+            return False, err
+        text = assemble_module(task, body)
+        axiom_names = task.get("check_axioms", [])
+    else:
+        helpers = args.get("helpers", "")
+        proof = args.get("proof", "")
+        err = style_check(helpers + "\n" + proof)
+        if err:
+            return False, err
+        text = assemble_theorem(task, helpers, proof)
+        m = re.search(r"(?:theorem|lemma)\s+(\S+)", task["statement"])
+        axiom_names = [m.group(1)] if m else []
+
+    suffix = "\n".join(f"#print axioms {n}" for n in axiom_names)
+    f = workdir / f"{task['name']}.lean"
+    ok, out, dt = await lean_check(f, text + ("\n" + suffix + "\n" if suffix else ""), slots)
+    msgs = out.replace(str(f), "FILE")
+    if not ok or "error:" in out:
+        return False, f"Lean errors ({dt:.1f}s):\n" + fmt_errors(msgs)
+    if "warning:" in out:
+        return False, f"Compiles but has warnings ({dt:.1f}s):\n" + msgs[-4000:]
+    for chunk in out.split("depends on axioms:")[1:]:
+        line = chunk.split("\n\n")[0]
+        axs = set(re.findall(r"[\w.]+", line.split("]")[0]))
+        if not axs <= OK_AXIOMS:
+            return False, f"Non-standard axioms: {sorted(axs - OK_AXIOMS)}"
+    (workdir / f"{task['name']}.SOLVED.lean").write_text(text)
+    return True, f"SUCCESS ({dt:.1f}s)."
+
+
+def post(body: dict):
+    headers = {"Content-Type": "application/json"}
+    if CFG.api_key:
+        headers["Authorization"] = f"Bearer {CFG.api_key}"
+    req = urllib.request.Request(CFG.api, json.dumps(body).encode(), headers)
+    return json.load(urllib.request.urlopen(req, timeout=3600))
+
+
+def compact(msgs: list[dict], budget_chars: int = 120000, keep_ids=()):
+    size = lambda m: len(json.dumps(m))
+    total = sum(size(m) for m in msgs)
+    for i in range(2, len(msgs) - 6):
+        if total <= budget_chars:
+            break
+        m = msgs[i]
+        before = size(m)
+        if m["role"] == "tool" and len(m["content"]) > 400:
+            m["content"] = m["content"][:300] + "\n...[truncated]"
+        elif m["role"] == "assistant":
+            if len(m.get("content") or "") > 1500:
+                m["content"] = m["content"][:1000] + "\n...[truncated]"
+            for tc in m.get("tool_calls") or []:
+                if tc.get("id") in keep_ids:
+                    continue
+                if len(tc["function"]["arguments"]) > 1500:
+                    tc["function"]["arguments"] = json.dumps({"note": "[truncated old attempt]"})
+        total -= before - size(m)
+    return msgs
+
+
+async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore, log, att: int = 0):
+    mode = task.get("mode", "theorem")
+    sys_prompt = SYSTEM_MODULE if mode == "module" else SYSTEM_THEOREM
+    tools = TOOLS_MODULE if mode == "module" else TOOLS_THEOREM
+    if mode == "module":
+        user = (
+            f"FROZEN HEADER:\n```lean\n{task['header'][-50000:]}\n```\n\n"
+            f"TASK:\n{task.get('hint', '')}\n\n"
+            + (f"FROZEN FOOTER:\n```lean\n{task['footer']}\n```\n" if task.get("footer") else "")
+        )
+    else:
+        user = (
+            f"HEADER (frozen):\n```lean\n{task['header'][-50000:]}\n```\n\n"
+            f"THEOREM TO PROVE (frozen):\n```lean\n{task['statement']} := by\n  <your proof>\n```\n\n"
+            f"Hint:\n{task.get('hint', '(none)')}"
+        )
+        b = BEST.get(task["name"])
+        if b and att > 0 and att % 2 == 0 and b.get("nerr", 999) <= 4:
+            user += (
+                f"\n\nBEST PREVIOUS ATTEMPT ({b['nerr']} Lean errors) — fix from here:\n"
+                f"helpers:\n```lean\n{b['helpers'][-12000:]}\n```\n"
+                f"proof:\n```lean\n{b['proof'][-20000:]}\n```\n"
+                f"Errors:\n{b['res'][-4000:]}"
+            )
+    msgs = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}]
+    seen, checks, budget, errs, explore, stagnant, total_stagnant = {}, 0, CFG.budget, 0, 0, 0, 0
+    nothink_streak = 999999 if CFG.act_first else 0
+    best_local, keep_ids = None, set()
+    for turn in range(task.get("max_turns", CFG.max_turns)):
+        if task["name"] in SOLVED:
+            return {"name": task["name"], "solved": False, "skipped": True}
+        if turn >= 6 and checks == 0 and turn % 3 == 0:
+            msgs.append({"role": "user", "content": "Call `check` NOW with your best attempt and iterate from Lean errors."})
+        think = CFG.think and nothink_streak == 0
+        if think and CFG.act_first:
+            nothink_streak = 999999
+        elif nothink_streak > 0:
+            nothink_streak -= 1
+        payload = {
+            "model": CFG.model,
+            "messages": compact(msgs, budget, keep_ids),
+            "tools": tools,
+            "max_tokens": (CFG.think_tokens or CFG.max_tokens) if think else CFG.max_tokens,
+            "temperature": 0.6 if think else 0.7,
+            "top_p": 0.95 if think else 0.8,
+        }
+        if CFG.send_think_kwarg:
+            payload["chat_template_kwargs"] = {"enable_thinking": think}
+        try:
+            r = await asyncio.to_thread(post, payload)
+        except Exception as e:
+            log(f"[{task['name']}] api error {e}")
+            budget = int(budget * 0.7)
+            errs += 1
+            if errs >= 6:
+                break
+            await asyncio.sleep(5)
+            continue
+        m = r["choices"][0]["message"]
+        fin = r["choices"][0].get("finish_reason")
+        STATS[fin] = STATS.get(fin, 0) + 1
+        if fin == "length" and not m.get("tool_calls"):
+            rs = m.get("reasoning_content") or m.get("reasoning") or ""
+            ct = m.get("content") or ""
+            partial = any(x in ct for x in ("<tool_call>", "<function=", "<parameter="))
+            STATS["cut_partial" if partial else "cut_thinking"] = STATS.get("cut_partial" if partial else "cut_thinking", 0) + 1
+            if partial:
+                msgs.append({"role": "user", "content": f"Reply truncated ({CFG.max_tokens} tok). Make helpers shorter and call `check`."})
+                nothink_streak = max(nothink_streak, 2)
+                continue
+            rc = (rs or ct)[-3000:]
+            if rc:
+                msgs.append({"role": "assistant", "content": "(cut-off notes)\n" + rc})
+            msgs.append({"role": "user", "content": "Thinking hit token cap. Make one concrete tool call now (prefer `check`)."})
+            nothink_streak = 999999 if CFG.act_first else max(nothink_streak, 2)
+            continue
+        msgs.append({"role": "assistant", "content": m.get("content") or "", "tool_calls": m.get("tool_calls") or []})
+        if not msgs[-1]["tool_calls"]:
+            del msgs[-1]["tool_calls"]
+            msgs.append({"role": "user", "content": "Use tools and call `check` with a complete attempt."})
+            continue
+        for tc in m["tool_calls"]:
+            fn = tc["function"]["name"]
+            key = fn + tc["function"]["arguments"]
+            seen[key] = seen.get(key, 0) + 1
+            if fn == "check":
+                checks += 1
+                STATS["checks"] = STATS.get("checks", 0) + 1
+            try:
+                if fn != "check":
+                    explore += 1
+                    lim = 10 if checks == 0 else 8
+                    if explore > lim:
+                        raise ValueError("Exploration limit reached; call `check` NOW.")
+                else:
+                    explore = 0
+                if seen[key] > 2 and fn != "check":
+                    raise ValueError("Duplicate read/grep call; try something different or call `check`.")
+                a = json.loads(tc["function"]["arguments"] or "{}")
+                if fn == "grep":
+                    res = t_grep(a["pattern"], a.get("path", "."))
+                elif fn == "read_file":
+                    res = t_read(a["path"], a.get("start", 1), a.get("count", 120))
+                elif fn == "eval_lean":
+                    res = await t_eval_lean(task, a["code"], workdir, slots)
+                elif fn == "check":
+                    ok, res = await gate(task, a, workdir, slots)
+                    log(f"[{task['name']}] a{att} t{turn} check -> {res.splitlines()[0][:120]}")
+                    if ok:
+                        return {"name": task["name"], "solved": True, "turns": turn + 1, "checks": checks}
+                    nerr = err_score(res)
+                    if res.startswith("Lean errors") and nerr > 0:
+                        if best_local is None or nerr < best_local:
+                            best_local = nerr
+                            keep_ids = {tc.get("id")}
+                            stagnant = 0
+                            total_stagnant = 0
+                            if best_local <= 3:
+                                nothink_streak = max(nothink_streak, 2)
+                        else:
+                            stagnant += 1
+                            total_stagnant += 1
+                            if CFG.max_stagnant > 0 and total_stagnant >= CFG.max_stagnant:
+                                (workdir / f"{task['name']}.transcript.json").write_text(json.dumps(msgs, indent=1))
+                                return {"name": task["name"], "solved": False, "early_stop": True, "best_local": best_local, "checks": checks}
+                            if stagnant >= 2 and CFG.act_first and CFG.think:
+                                nothink_streak = 0
+                        g = BEST.get(task["name"])
+                        if mode == "theorem" and (g is None or nerr < g["nerr"]):
+                            BEST[task["name"]] = {"nerr": nerr, "helpers": a.get("helpers", ""), "proof": a.get("proof", ""), "res": res}
+                else:
+                    res = f"unknown tool {fn}"
+            except Exception as e:
+                res = f"tool error: {e}"
+            msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": res})
+    (workdir / f"{task['name']}.transcript.json").write_text(json.dumps(msgs, indent=1))
+    return {"name": task["name"], "solved": False, "best_local": best_local, "checks": checks}
+
+
+async def precheck_tasks(tasks: list[dict], out: pathlib.Path, slots: asyncio.Semaphore, log):
+    pdir = out / "_precheck"
+    pdir.mkdir(exist_ok=True)
+    async def check_one(t):
+        if t.get("mode", "theorem") == "module":
+            return t["name"], True
+        f = pdir / f"{t['name']}.lean"
+        ok, res, dt = await lean_check(f, assemble_theorem(t, "", "sorry"), slots, warn_as_err=False)
+        bad = (not ok) or ("error:" in res)
+        if bad:
+            log(f"[PRECHECK FAIL] {t['name']} ({dt:.1f}s):\n" + fmt_errors(res.replace(str(f), "FILE"), per=10, cap=1200))
+        return t["name"], not bad
+    results = await asyncio.gather(*(check_one(t) for t in tasks))
+    ok_n = sum(1 for _, ok in results if ok)
+    log(f"PRECHECK {ok_n}/{len(tasks)} tasks valid")
+    return [name for name, ok in results if not ok]
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="Parallel small-model Lean 4 prover for lean-svm projects.")
+    ap.add_argument("tasks", help="JSON file of proof/module tasks")
+    ap.add_argument("--repo", default=".", help="Lean repository root (default: cwd)")
+    ap.add_argument("--out", required=True, help="Output directory for solved files and logs")
+    ap.add_argument("--api", default=CFG.api, help="OpenAI-compatible chat/completions URL")
+    ap.add_argument("--model", default=CFG.model, help="Served model name (default: qwen)")
+    ap.add_argument("--api-key-env", default="", help="Optional env var holding Bearer API key")
+    ap.add_argument("--no-think-kwarg", action="store_true", help="Omit chat_template_kwargs.enable_thinking")
+    ap.add_argument("--extra-read-root", action="append", default=[], help="Additional read-only root dir")
+    ap.add_argument("--agents", type=int, default=16)
+    ap.add_argument("--lean-slots", type=int, default=16)
+    ap.add_argument("--attempts", type=int, default=2)
+    ap.add_argument("--no-think", action="store_true")
+    ap.add_argument("--max-tokens", type=int, default=12000)
+    ap.add_argument("--think-tokens", type=int, default=3000)
+    ap.add_argument("--budget", type=int, default=120000)
+    ap.add_argument("--max-turns", type=int, default=35)
+    ap.add_argument("--max-stagnant-checks", type=int, default=8)
+    ap.add_argument("--act-first", action="store_true")
+    ap.add_argument("--precheck", action="store_true")
+    ap.add_argument("--lean-timeout", type=int, default=60)
+    ap.add_argument("--allow-semicolon", action="store_true")
+    ap.add_argument("--max-line-len", type=int, default=120)
+    a = ap.parse_args()
+
+    CFG.api = a.api
+    CFG.model = a.model
+    CFG.api_key = os.environ.get(a.api_key_env, "") if a.api_key_env else ""
+    CFG.send_think_kwarg = not a.no_think_kwarg
+    CFG.think = not a.no_think
+    CFG.max_tokens = a.max_tokens
+    CFG.think_tokens = a.think_tokens
+    CFG.budget = a.budget
+    CFG.max_turns = a.max_turns
+    CFG.max_stagnant = a.max_stagnant_checks
+    CFG.act_first = a.act_first
+    CFG.lean_timeout = a.lean_timeout
+    CFG.allow_semicolon = a.allow_semicolon
+    CFG.max_line_len = a.max_line_len
+
+    init_lean_env(pathlib.Path(a.repo), a.extra_read_root)
+    tasks = json.load(open(a.tasks))
+    out = pathlib.Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    slots = asyncio.Semaphore(a.lean_slots)
+    agent_sem = asyncio.Semaphore(a.agents)
+    logf = open(out / "log.txt", "a")
+
+    def log(s: str):
+        line = time.strftime("%H:%M:%S ") + s
+        print(line, flush=True)
+        logf.write(line + "\n")
+        logf.flush()
+
+    if a.precheck:
+        bad = await precheck_tasks(tasks, out, slots, log)
+        if bad:
+            log(f"ABORTING: {len(bad)} tasks failed precheck: {bad}")
+            sys.exit(2)
+
+    t0 = time.time()
+    solve_turns: list[int] = []
+
+    async def one(task: dict, k: int):
+        async with agent_sem:
+            if task["name"] in SOLVED:
+                return None
+            wd = out / f"{task['name']}.a{k}"
+            wd.mkdir(exist_ok=True)
+            res = await run_agent(dict(task), wd, slots, log, att=k)
+            if res["solved"]:
+                SOLVED.add(task["name"])
+                solve_turns.append(res.get("turns", 0))
+                (out / f"{task['name']}.SOLVED.lean").write_text((wd / f"{task['name']}.SOLVED.lean").read_text())
+            dt_h = max((time.time() - t0) / 3600.0, 1e-6)
+            log(f"[{task['name']}] a{k} done: {res} | live={len(SOLVED)}/{len(tasks)} ({len(SOLVED)/dt_h:.1f}/hr)")
+            return res
+
+    await asyncio.gather(*(one(t, k) for k in range(a.attempts) for t in tasks))
+    wall_s = time.time() - t0
+    metrics = {
+        "wall_s": round(wall_s, 1),
+        "solved": len(SOLVED),
+        "total": len(tasks),
+        "proofs_per_hr": round(len(SOLVED) / max(wall_s / 3600.0, 1e-6), 1),
+        "checks": STATS.get("checks", 0),
+        "solved_names": sorted(SOLVED),
+        "finish_reasons": STATS,
+    }
+    (out / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    log(f"SUMMARY solved {len(SOLVED)}/{len(tasks)} in {wall_s:.1f}s: {sorted(SOLVED)}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
