@@ -398,3 +398,26 @@ lake exe lean-svm build MyProtocol MyProtocol.entrypoint -o target/my_protocol.s
 - **§39 Checked `UInt64`/`Int64` Refinement Normalizer (`LeanSVM.Verify.UInt64ArithAuto`):** [references/u64-arith-auto.md](references/u64-arith-auto.md) — `svm_u64_norm`, `svm_u64_arith`, `BiasedU64`, and exact `Nat`/`Int` checked-op + floor/ceil division bridges (437–1,353 hb).
 - **§41 Generic Agave multi-account handler wiring** covers checked slot descriptors, typed pre/post reads,
   signed SPL writeback and finite ledger sums. [HandlerWireAuto](references/handler-wire-auto.md)
+
+---
+
+## 5. Modular Proof Architecture & Small-Model Throughput Rules
+
+Design every verification effort so each unit fits a **small, fast prover** (e.g., local Qwen4 / 3B-active MoE). Sizing for a small model is a forcing function for clean boundaries, fast incremental builds, and high review velocity.
+
+1. **Strict unit sizing (no monoliths):**
+   - Keep each leaf proof file to **200–500 lines** (`<15s` `lean` check; hard split trigger at `>60s` compile or `>1,000` lines).
+   - Keep each `private theorem` / helper to **<60–80 lines** so no declaration approaches Lean's default 200k heartbeat cap.
+   - Partition large handler proofs by opcode group or pipeline stage (`Defs` -> `Stage1` / `Stage2` / `Stage3` -> thin `Composition` glue) with frozen, clean interfaces so leaf files have **zero overlap** and compile in parallel.
+2. **Architect / Prover / Reviewer split:**
+   - **Frontier architect:** design definitions, invariants, shared `LeanSVM.Verify` abstractions, and decompose into independent leaf files or frozen theorem statements (`sorry`-prechecked before farming out).
+   - **Small-model prover fleet (parallel fan-out):** prove independent leaf theorems/modules concurrently under a mechanical gate (`0 sorry`, `0 admit`, `0 warnings`, `0 ;`/`<;>`, lines `<=120`, strictly `[propext, Classical.choice, Quot.sound]`, `Hygiene.auditNamespace`).
+   - **Dual read-only commit review:** review every final diff for non-circularity, edge cases, and regression isolation before pushing.
+3. **Eliminate repeated slow work in the edit-check-push loop:**
+   - **Fast check loop:** resolve `lake env printenv LEAN_PATH` once at harness startup and invoke `lean -DwarningAsError=true` directly (~1–2s per check vs `lake env` overhead); use `lake env lean --stdin` slices for rapid local iteration on medium files.
+   - **Precheck before GPU fan-out:** typecheck every frozen statement with `sorry` first so typos never burn model turns.
+   - **Bounded thinking & early-stop:** cap thinking tokens (e.g. `3k` think / `12k` output) and early-stop stagnant attempts after ~8 non-improving checks; never penalize short micro-proofs.
+   - **Single-pass aggregate hygiene:** call `Hygiene.auditNamespaces` once over all prefixes (seconds) instead of looping `auditNamespace` N times (tens of minutes).
+   - **Fast pre-review gate (<1s):** mechanically verify style, doc anchors, and that every audited prefix matches an actual `namespace` declaration in the transitive import closure before building or reviewing.
+   - **Preserve warm builds on landing:** when copying from a worktree at `HEAD` into the main checkout, copy fresh `.olean`s with the `.lean` files (never `cp -al` `.lake/build` into concurrent worktrees — always `cp -a`) so push verification reuses warm artifacts instead of recompiling upstream graphs.
+
