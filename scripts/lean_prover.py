@@ -79,7 +79,7 @@ TOOLS_THEOREM = [
         }, "required": ["path"]}}},
     {"type": "function", "function": {
         "name": "eval_lean",
-        "description": "Run read-only #eval / #check / #print queries against the frozen header (30s timeout).",
+        "description": "Run read-only #eval / #check / #print queries or scratch `example ... := by ... trace_state` / `sorry` goal probes against the frozen header (30s timeout).",
         "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}}},
     {"type": "function", "function": {
         "name": "check",
@@ -268,12 +268,24 @@ def err_score(res: str) -> int:
     return sc
 
 
+EVAL_FORBIDDEN = re.compile(
+    r"\b(import|IO|System|FilePath|Process|unsafe|extern|implemented_by|"
+    r"builtin_initialize|initialize|elab|macro|syntax|run_cmd|run_meta)\b|#exit\b"
+)
+
+
 async def t_eval_lean(task: dict, code: str, workdir: pathlib.Path, slots: asyncio.Semaphore) -> str:
-    lines = [l for l in code.strip().splitlines() if l.strip()]
-    if not lines or not all(l.lstrip().startswith(("#eval", "#check", "#print", "--")) for l in lines):
-        return "eval_lean error: every non-empty line must start with `#eval`, `#check`, `#print`, or `--`."
+    stripped = code.strip()
+    lines = [l for l in stripped.splitlines() if l.strip()]
+    if not lines:
+        return "eval_lean error: empty snippet."
+    if EVAL_FORBIDDEN.search(stripped):
+        return "eval_lean error: disallowed command (`import`, `IO`, `System`, `unsafe`, `extern`, `elab`, `#exit`)."
+    top_lines = [l for l in lines if not l[0].isspace() and not l.startswith("--")]
+    if not top_lines or not all(l.startswith(("#eval", "#check", "#print", "example")) for l in top_lines):
+        return "eval_lean error: every top-level command must start with `#eval`, `#check`, `#print`, or `example` (indent proof body lines)."
     f = workdir / f"{task['name']}.eval.lean"
-    f.write_bytes(f"{task['header']}\n\n{code.strip()}\n".encode())
+    f.write_bytes(f"{task['header']}\n\n{stripped}\n".encode())
     async with slots:
         proc = await asyncio.create_subprocess_exec(
             CFG.lean_bin, str(f), cwd=CFG.repo, env=CFG.lean_env,
@@ -361,6 +373,7 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
     sys_prompt = SYSTEM_MODULE if mode == "module" else SYSTEM_THEOREM
     tools = TOOLS_MODULE if mode == "module" else TOOLS_THEOREM
     hint_text = task.get("hint") or task.get("hints") or ""
+    warm_started = False
     if mode == "module":
         user = (
             f"FROZEN HEADER:\n```lean\n{task['header'][-50000:]}\n```\n\n"
@@ -375,8 +388,9 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
         )
         b = BEST.get(task["name"])
         if b and att > 0 and b.get("nerr", 999) <= 4:
+            warm_started = True
             user += (
-                f"\n\nBEST PREVIOUS ATTEMPT ({b['nerr']} Lean errors) — fix from here:\n"
+                f"\n\nBEST PREVIOUS ATTEMPT ({b['nerr']} Lean errors) — fix from here and call `check` immediately:\n"
                 f"helpers:\n```lean\n{b['helpers'][-12000:]}\n```\n"
                 f"proof:\n```lean\n{b['proof'][-20000:]}\n```\n"
                 f"Errors:\n{b['res'][-4000:]}"
@@ -388,7 +402,7 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
     for turn in range(task.get("max_turns", CFG.max_turns)):
         if task["name"] in SOLVED:
             return {"name": task["name"], "solved": False, "skipped": True}
-        if turn >= 6 and checks == 0 and turn % 3 == 0:
+        if turn >= (2 if warm_started else 4) and checks == 0 and turn % 2 == 0:
             msgs.append({"role": "user", "content": "Call `check` NOW with your best attempt and iterate from Lean errors."})
         think = CFG.think and nothink_streak == 0
         if think and CFG.act_first:
@@ -442,16 +456,12 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
             fn = tc["function"]["name"]
             key = fn + tc["function"]["arguments"]
             seen[key] = seen.get(key, 0) + 1
-            if fn == "check":
-                checks += 1
             try:
                 if fn != "check":
                     explore += 1
-                    lim = 10 if checks == 0 else 8
+                    lim = (1 if warm_started else 5) if checks == 0 else 3
                     if explore > lim:
                         raise ValueError("Exploration limit reached; call `check` NOW.")
-                else:
-                    explore = 0
                 if seen[key] > 2 and fn != "check":
                     raise ValueError("Duplicate read/grep call; try something different or call `check`.")
                 a = json.loads(tc["function"]["arguments"] or "{}")
@@ -465,9 +475,10 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
                     ok, res = await gate(task, a, workdir, slots)
                     log(f"[{task['name']}] a{att} t{turn} check -> {res.splitlines()[0][:120]}")
                     if res.startswith("REJECTED:"):
-                        checks = max(0, checks - 1)
                         STATS["style_rejected"] = STATS.get("style_rejected", 0) + 1
                     else:
+                        checks += 1
+                        explore = 0
                         STATS["checks"] = STATS.get("checks", 0) + 1
                     if ok:
                         return {"name": task["name"], "solved": True, "turns": turn + 1, "checks": checks}
