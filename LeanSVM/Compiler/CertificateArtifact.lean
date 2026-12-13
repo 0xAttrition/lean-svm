@@ -213,7 +213,7 @@ def canIssue (r : CertifiedCompileResult) : Bool :=
     match r.lowerEvidence? with
     | none => false
     | some ev =>
-      LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata r.rawProg ev.lowerCert &&
+      LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert &&
         r.lowerValid && r.optValid && r.refinementValid &&
         (ofResult r).machineValid && (ofResult r).imageValid &&
         OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert &&
@@ -245,7 +245,7 @@ theorem checkCertificate_sound (r : CertifiedCompileResult) (bytes : ByteArray)
 theorem strict_evidence_required (r : CertifiedCompileResult)
     (ht : r.translationValid = true) (h : canIssue r = true) :
     ∃ ev, r.lowerEvidence? = some ev ∧
-      LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata r.rawProg ev.lowerCert = true := by
+      LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert = true := by
   unfold canIssue at h
   rw [ht] at h
   simp only [↓reduceIte] at h
@@ -270,7 +270,8 @@ theorem compile_withOptions (mode : CertificationMode) (env : Lean.Environment) 
     compileEntrypointCertifiedWith mode env entry opts =
       (compileEntrypointCertifiedWith mode env entry {}).map (fun r => r.withOptions opts) := by
   unfold compileEntrypointCertifiedWith
-  cases hc : compileEntrypointCertifiedCore env entry with
+  cases hc : compileEntrypointCertifiedCore env entry
+      mode.checkStaticSpills with
   | error msg => rfl
   | ok c =>
     dsimp only [bind, Except.bind]

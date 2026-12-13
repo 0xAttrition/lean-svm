@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerHelperABI
+import LeanSVM.Compiler.LowerScratchCore
 import LeanSVM.Compiler.CertifiedIR
 
 /-!
@@ -17,101 +17,6 @@ open LeanSVM.Compiler.ProgramMachine LeanSVM.Compiler.ProgramEndToEnd
 open LeanSVM.Compiler.Proofs LeanSVM.Compiler.LowerProofs
 open LeanSVM.Compiler.OptimizeProofs LeanSVM.Compiler.CertifiedEmission
 
-/-- An input-dependent memory privacy policy, independent of `Input.privateRegion`. -/
-def ObsEqOutside (priv : Input → Ptr → Prop) (x : Input) (a b : Output) : Prop :=
-  a.retCode = b.retCode ∧ a.finalHost = b.finalHost ∧
-    MemAgreeOutside (priv x) a.finalMem b.finalMem
-
-/-- Lowering ABI scratch and backend spill bytes have distinct owners. -/
-def CombinedPrivate (lowerPriv spillPriv : Input → Ptr → Prop) (x : Input) (a : Ptr) : Prop :=
-  lowerPriv x a ∨ spillPriv x a
-
-/-- The empty memory policy used by the current lowering composition. -/
-def EmptyPrivate (_ : Input) (_ : Ptr) : Prop := False
-
-theorem obsEqOutside_iff (priv : Input → Ptr → Prop) (x : Input) (a b : Output) :
-    ObsEqOutside priv x a b ↔ ObsEq { x with privateRegion := priv x } a b :=
-  Iff.rfl
-
-theorem ObsEqOutside.refl (priv : Input → Ptr → Prop) (x : Input) (a : Output) :
-    ObsEqOutside priv x a a :=
-  ⟨rfl, rfl, fun _ _ => rfl⟩
-
-theorem ObsEqOutside.symm {priv : Input → Ptr → Prop} {x : Input} {a b : Output}
-    (h : ObsEqOutside priv x a b) : ObsEqOutside priv x b a :=
-  ⟨h.1.symm, h.2.1.symm, MemAgreeOutside.symm h.2.2⟩
-
-theorem ObsEqOutside.trans {priv : Input → Ptr → Prop} {x : Input} {a b c : Output}
-    (hab : ObsEqOutside priv x a b) (hbc : ObsEqOutside priv x b c) :
-    ObsEqOutside priv x a c :=
-  ⟨hab.1.trans hbc.1, hab.2.1.trans hbc.2.1, MemAgreeOutside.trans hab.2.2 hbc.2.2⟩
-
-/-- Widening privacy weakens the memory equality obligation. -/
-theorem ObsEqOutside.weaken {P Q : Input → Ptr → Prop} {x : Input} {a b : Output}
-    (h : ObsEqOutside P x a b) (hsub : ∀ addr, P x addr → Q x addr) :
-    ObsEqOutside Q x a b :=
-  ⟨h.1, h.2.1, MemAgreeOutside.mono h.2.2 hsub⟩
-
-theorem ObsEqOutside.weaken_lower {P Q : Input → Ptr → Prop} {x : Input} {a b : Output}
-    (h : ObsEqOutside P x a b) : ObsEqOutside (CombinedPrivate P Q) x a b :=
-  h.weaken (fun _ hp => Or.inl hp)
-
-theorem ObsEqOutside.weaken_spill {P Q : Input → Ptr → Prop} {x : Input} {a b : Output}
-    (h : ObsEqOutside Q x a b) : ObsEqOutside (CombinedPrivate P Q) x a b :=
-  h.weaken (fun _ hq => Or.inr hq)
-
-/-- Transitivity across independently hidden regions requires only their union. -/
-theorem ObsEqOutside.trans_union {P Q : Input → Ptr → Prop} {x : Input} {a b c : Output}
-    (hab : ObsEqOutside P x a b) (hbc : ObsEqOutside Q x b c) :
-    ObsEqOutside (CombinedPrivate P Q) x a c :=
-  hab.weaken_lower.trans hbc.weaken_spill
-
-theorem obsEq_empty_weaken (priv : Input → Ptr → Prop) {x : Input} {a b : Output}
-    (h : ObsEq { x with privateRegion := fun _ => False } a b) : ObsEqOutside priv x a b :=
-  ObsEqOutside.weaken (P := EmptyPrivate) h (fun _ hp => False.elim hp)
-
-/-- Direct bridge from an input satisfying the legacy empty-private invariant. -/
-theorem obsEq_of_empty_private (priv : Input → Ptr → Prop) {x : Input} {a b : Output}
-    (he : ∀ addr, ¬ x.privateRegion addr) (h : ObsEq x a b) : ObsEqOutside priv x a b := by
-  refine ⟨h.1, h.2.1, ?_⟩
-  intro addr _
-  exact h.2.2 addr (he addr)
-
-theorem obsEq_empty_combined (P Q : Input → Ptr → Prop) {x : Input} {a b : Output}
-    (h : ObsEq { x with privateRegion := fun _ => False } a b) :
-    ObsEqOutside (CombinedPrivate P Q) x a b :=
-  obsEq_empty_weaken _ h
-
-/-- Every byte outside both private regions is preserved, whether user memory or otherwise. -/
-theorem ObsEqOutside.byte_eq {P Q : Input → Ptr → Prop} {x : Input} {a b : Output}
-    (h : ObsEqOutside (CombinedPrivate P Q) x a b) (addr : Ptr)
-    (hp : ¬ P x addr) (hq : ¬ Q x addr) : a.finalMem addr = b.finalMem addr :=
-  h.2.2 addr (fun hor => hor.elim hp hq)
-
-/-- Geometry premises only. No execution or refinement conclusion is hidden in separation. -/
-structure Separated (lowerPriv spillPriv visible : Input → Ptr → Prop) (x : Input) : Prop where
-  lower_spill : ∀ addr, lowerPriv x addr → ¬ spillPriv x addr
-  lower_visible : ∀ addr, visible x addr → ¬ lowerPriv x addr
-  spill_visible : ∀ addr, visible x addr → ¬ spillPriv x addr
-
-theorem Separated.visible_outside {P Q V : Input → Ptr → Prop} {x : Input}
-    (h : Separated P Q V x) {addr : Ptr} (hv : V x addr) : ¬ CombinedPrivate P Q x addr :=
-  fun hor => hor.elim (h.lower_visible addr hv) (h.spill_visible addr hv)
-
-/-- Source-to-IR refinement parameterized by lowering scratch, for the future ABI validator. -/
-def LowerRefinesOutside (priv : Input → Ptr → Prop)
-    (m : MonoProgram) (ro : MonoRodata) (p : Program) : Prop :=
-  ∀ x y, MonoHalts m ro x y → ∃ z, IRHalts p x z ∧ ObsEqOutside priv x y z
-
-/-- Legacy lowering can always be instantiated at empty privacy and then weakened.
-Changing the privacy annotation changes neither source nor IR execution. -/
-theorem lowerRefines_weaken {m : MonoProgram} {ro : MonoRodata} {p : Program}
-    (h : LowerRefines m ro p) (priv : Input → Ptr → Prop) :
-    LowerRefinesOutside priv m ro p := by
-  intro x y hy
-  obtain ⟨z, hz, heq⟩ := h { x with privateRegion := fun _ => False } y hy
-  exact ⟨z, hz, obsEq_empty_weaken priv heq⟩
-
 /-- Compose operational source, optimizer, and machine refinements at a fixed input.
 The optimizer transports the exact output. Separation ensures that every visible byte
 is outside the union, so the conclusion includes equality on all visible addresses.
@@ -120,8 +25,8 @@ theorem compose_lower_and_machine_obs
     {lowerPriv spillPriv visible : Input → Ptr → Prop}
     {m : MonoProgram} {ro : MonoRodata} {raw opt : Program}
     {insns : Array SBPF.Insn} {x : Input} {source : Output}
-    (hsep : Separated lowerPriv spillPriv visible x)
-    (hlower : LowerRefinesOutside lowerPriv m ro raw)
+    (hsep : ∀ addr, visible x addr → ¬ CombinedPrivate lowerPriv spillPriv x addr)
+    (hlower : LowerRefinesOutsideAt lowerPriv m ro raw x)
     (hopt : ∀ y, IRHalts raw x y → IRHalts opt x y)
     (hmachine : ∀ y, IRHalts opt x y →
       ∃ z, MachineHalts insns opt.rodata x z ∧ ObsEqOutside spillPriv x y z)
@@ -131,11 +36,11 @@ theorem compose_lower_and_machine_obs
       (∀ addr, ¬ lowerPriv x addr → ¬ spillPriv x addr →
         source.finalMem addr = machine.finalMem addr) ∧
       (∀ addr, visible x addr → source.finalMem addr = machine.finalMem addr) := by
-  obtain ⟨ir, hir, hl⟩ := hlower x source hsource
+  obtain ⟨ir, hir, hl⟩ := hlower source hsource
   obtain ⟨machine, hm, hs⟩ := hmachine ir (hopt ir hir)
   have hcombined := hl.trans_union hs
   exact ⟨machine, hm, hcombined, hcombined.byte_eq,
-    fun addr hv => hcombined.2.2 addr (hsep.visible_outside hv)⟩
+    fun addr hv => hcombined.2.2 addr (hsep addr hv)⟩
 
 /-- Instantiate composition with the existing checked optimizer and machine soundness.
 Admissibility is deliberately checked with `spillPriv x`, never with the union:
@@ -144,8 +49,8 @@ theorem compose_validated_lower_and_machine_obs
     {lowerPriv spillPriv visible : Input → Ptr → Prop}
     {m : MonoProgram} {ro : MonoRodata} {raw opt : Program} {cert : OptProgramCert}
     {ec : FuncCert} {hs : List FuncCert} {x : Input} {source : Output}
-    (hsep : Separated lowerPriv spillPriv visible x)
-    (hlower : LowerRefinesOutside lowerPriv m ro raw)
+    (hsep : ∀ addr, visible x addr → ¬ CombinedPrivate lowerPriv spillPriv x addr)
+    (hlower : LowerRefinesOutsideAt lowerPriv m ro raw x)
     (hopt : validateOptProgram raw opt cert = true)
     (hmac : validateMachineProgram opt ec hs = true)
     (hadm : MachineAdmissible opt ec hs { x with privateRegion := spillPriv x })

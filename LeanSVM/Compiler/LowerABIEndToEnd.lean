@@ -1,5 +1,5 @@
 import LeanSVM.Compiler.LowerEndToEnd
-import LeanSVM.Compiler.LowerScratchObs
+import LeanSVM.Compiler.LowerScratchCore
 
 /-!
 ABI whole-program composition with explicit reachable scratch ownership.
@@ -3385,10 +3385,38 @@ def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
       cert.nodes.toList.all (fun n =>
         validateLowerNodeABI ⟨m, ro, p, cert⟩ n && checkABICore ⟨m, ro, p, cert⟩ n))
 
-/-- Scratch ownership is required only at source states reachable from the real entry. -/
-def ReachableScratch (priv : Input → Ptr → Prop) (ctx : LowerCtx) : Prop :=
-  ∀ x s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
+/-- Scratch ownership for the source states reachable from one actual runtime input. -/
+def ReachableScratchAt (priv : Input → Ptr → Prop) (ctx : LowerCtx) (x : Input) : Prop :=
+  ∀ s, MonoStepStar ctx.source ctx.rodata (MonoState.init ctx.source x) s →
     ABIScratch ctx { x with privateRegion := priv x } s
+
+/-- Scratch ownership over every runtime input. -/
+def ReachableScratch (priv : Input → Ptr → Prop) (ctx : LowerCtx) : Prop :=
+  ∀ x, ReachableScratchAt priv ctx x
+
+/-- Kernel composition requires scratch ownership and source separation only at the actual input. -/
+theorem validateLowerProgramABI_sound_at (m : MonoProgram) (ro : MonoRodata) (p : Program)
+    (cert : LowerCert) (priv : Input → Ptr → Prop) (x : Input)
+    (h : validateLowerProgramABI m ro p cert = true)
+    (hscratch : ReachableScratchAt priv ⟨m, ro, p, cert⟩ x)
+    (haccess : ∀ s, MonoStepStar m ro (MonoState.init m x) s →
+      LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
+    LowerRefinesOutsideAt priv m ro p x := by
+  intro y hsource
+  obtain hlegacy | habi := Bool.or_eq_true_iff.mp h
+  · exact lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound m ro p cert hlegacy) priv x y hsource
+  · simp only [Bool.and_eq_true, List.all_eq_true] at habi
+    obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, hlinks⟩, hnodes⟩ := habi
+    have hentry := checkRootBindingABI_sound m ro p cert hroot
+    have hsim : ∀ n ∈ cert.nodes.toList, NodeSimulationABI ⟨m, ro, p, cert⟩ n := by
+      intro n hn
+      exact checkABICore_sound _ n hkind hn (hnodes n hn).2
+    let xa : Input := { x with privateRegion := priv x }
+    have _hgraph := checkNodeLinksABI_graph ⟨m, ro, p, cert⟩ hlinks
+    obtain ⟨z, hz, ho⟩ := simulation_compose_with abi_empty (ABIInvariant ⟨m, ro, p, cert⟩)
+      ⟨m, ro, p, cert⟩ hentry hsim xa y hsource
+      (fun state hs => ⟨hscratch state hs, haccess state hs⟩)
+    exact ⟨z, hz, ho⟩
 
 /-- Kernel composition with an explicit input-dependent lowering scratch policy. -/
 theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : Program)
@@ -3398,21 +3426,8 @@ theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : P
     (haccess : ∀ x s, MonoStepStar m ro (MonoState.init m x) s →
       LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) :
     LowerRefinesOutside priv m ro p := by
-  obtain hlegacy | habi := Bool.or_eq_true_iff.mp h
-  · exact lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound m ro p cert hlegacy) priv
-  · simp only [Bool.and_eq_true, List.all_eq_true] at habi
-    obtain ⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hkind⟩, hroot⟩, hlinks⟩, hnodes⟩ := habi
-    have hentry := checkRootBindingABI_sound m ro p cert hroot
-    have hsim : ∀ n ∈ cert.nodes.toList, NodeSimulationABI ⟨m, ro, p, cert⟩ n := by
-      intro n hn
-      exact checkABICore_sound _ n hkind hn (hnodes n hn).2
-    intro x y hsource
-    let xa : Input := { x with privateRegion := priv x }
-    have _hgraph := checkNodeLinksABI_graph ⟨m, ro, p, cert⟩ hlinks
-    obtain ⟨z, hz, ho⟩ := simulation_compose_with abi_empty (ABIInvariant ⟨m, ro, p, cert⟩)
-      ⟨m, ro, p, cert⟩ hentry hsim xa y hsource
-      (fun state hs => ⟨hscratch x state hs, haccess x state hs⟩)
-    exact ⟨z, hz, ho⟩
+  intro x
+  exact validateLowerProgramABI_sound_at m ro p cert priv x h (hscratch x) (haccess x)
 
 open LeanSVM.Compiler.LowerHelperABI.Examples
 

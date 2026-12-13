@@ -103,12 +103,43 @@ def TargetChecks (fc : FuncCert) (b tb : Block) (args : Array VReg) : Prop :=
   (∀ v ∈ tIn, vregLocValid base total alloc v = true) ∧
   (edgeCode fc tb.params args).all moveInsn = true
 
+/-- Evaluate finite target obligations as list traversals before deciding their scalar predicates. -/
+def targetChecksBool (fc : FuncCert) (b tb : Block) (args : Array VReg) : Bool :=
+  let alloc := fc.alloc
+  let base := alignedBaseStack fc.func.stackAllocBytes
+  let total := alloc.totalStackBytes
+  let bOut := liveAtTerm fc b
+  let tIn := lookupLive fc.inCert tb.id ++ tb.params.toList
+  decide (tb.params.size = args.size) &&
+  listNoDup tb.params.toList &&
+  tb.params.toList.all (fun p => decide (vregLocValid base total alloc p = true ∧
+    (match getLoc alloc p with | .imm _ => false | _ => true) = true)) &&
+  pairwiseDisjointLocs alloc tb.params.toList &&
+  tb.params.toList.all (fun p => tIn.all (fun v => decide (v ∉ tb.params.toList →
+    locsConflict (getLoc alloc p) (getLoc alloc v) = false))) &&
+  tIn.all (fun v => decide (v ∉ tb.params.toList → v ∈ bOut)) &&
+  args.toList.all (fun a => decide (a ∈ bOut ∧ vregLocValid base total alloc a = true)) &&
+  (if (tb.params.toList.zip args.toList).any (fun (p, a) =>
+      moveUsesMemTmpR5 (getLoc alloc p) (getLoc alloc a)) then
+    bOut.all (fun v => decide (getLoc alloc v ≠ .reg .r5)) &&
+      tb.params.toList.all (fun p => decide (getLoc alloc p ≠ .reg .r5))
+    else true) &&
+  tIn.all (fun v => vregLocValid base total alloc v) &&
+  (edgeCode fc tb.params args).all moveInsn
+
+/-- The finite Boolean evaluator retains every target, interference, and scratch obligation. -/
+theorem targetChecksBool_iff (fc : FuncCert) (b tb : Block) (args : Array VReg) :
+    targetChecksBool fc b tb args = true ↔ TargetChecks fc b tb args := by
+  simp only [targetChecksBool, TargetChecks, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
+  split
+  · rename_i h
+    simp only [h, true_implies, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq, and_assoc]
+  · rename_i h
+    simp only [h, Bool.false_eq_true, false_implies, and_true, and_assoc, true_and]
+
 instance (fc : FuncCert) (b tb : Block) (args : Array VReg) :
-    Decidable (TargetChecks fc b tb args) := by
-  dsimp only [TargetChecks]
-  repeat first
-    | refine @instDecidableAnd _ _ ?_ ?_
-    | infer_instance
+    Decidable (TargetChecks fc b tb args) :=
+  decidable_of_iff (targetChecksBool fc b tb args = true) (targetChecksBool_iff fc b tb args)
 
 /-- Resolve targets in the IR and in the actual generated symbolic program. -/
 def checkTarget (fc : FuncCert) (b : Block) (edge : BlockId × Array VReg) : Bool :=

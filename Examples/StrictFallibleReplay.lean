@@ -1,4 +1,5 @@
-import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.CertifiedAdmissibility
+import LeanSVM.Compiler.CertificateArtifact
 import LeanSVM.Compiler.LowerABIEndToEnd
 
 namespace Examples.StrictFallibleReplay
@@ -163,6 +164,309 @@ theorem evil_rules :
 
 theorem packed_rules :
     packedResult.2.lowerCert.nodes.toList.any (fun n => n.rule == .argPack) = true := by decide +kernel
+
+open Lean Elab Term in
+/-- Reify backend data separately so kernel normalization never traverses source replay syntax. -/
+elab "strict_backend_fixture" n:ident : term => do
+  let name ← realizeGlobalConstNoOverloadWithInfo n
+  let r ← match compileEntrypointCertifiedStrict (← getEnv) name {} with
+    | .ok r => pure r
+    | .error msg => throwError "strict backend fixture: {msg}"
+  return toExpr (r.optProg, r.entryCert, r.helperCerts, r.insns)
+
+deriving instance Lean.ToExpr for SBPF.AssembledText
+deriving instance DecidableEq for SBPF.AssembledText
+deriving instance DecidableEq for Except
+
+open Lean Elab Term in
+elab "strict_assembly_fixture" n:ident : term => do
+  let name ← realizeGlobalConstNoOverloadWithInfo n
+  let r ← match compileEntrypointCertifiedStrict (← getEnv) name {} with
+    | .ok r => pure r
+    | .error msg => throwError "strict assembly fixture: {msg}"
+  match SBPF.assemble r.insns (if r.optProg.rodata.size > 0 then 8 else 0) r.optProg.rodata.size with
+  | .ok asm => return toExpr asm
+  | .error msg => throwError "strict assembly fixture: {msg}"
+
+abbrev StrictBackend :=
+  Program × ProgramRefinement.FuncCert × List ProgramRefinement.FuncCert × Array SBPF.Insn
+
+/-- Production strict compilation, including the machine checker and exact ELF checker. -/
+def evilStrict : CertifiedCompileResult := strict_fixture evilEntry
+
+def packedStrict : CertifiedCompileResult := strict_fixture packedEntry
+
+def packedFallibleStrict : CertifiedCompileResult := strict_fixture packedFallibleEntry
+
+def evilBackend : StrictBackend := strict_backend_fixture evilEntry
+
+def evilAssembly : SBPF.AssembledText := strict_assembly_fixture evilEntry
+
+def evilStrictEvidence : LowerEvidence :=
+  evilStrict.lowerEvidence?.getD evilResult.2
+
+theorem evil_strict_lower :
+    validateLowerProgramABI evilStrictEvidence.monoProg evilStrictEvidence.rodata
+      evilStrict.rawProg evilStrictEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem evil_strict_machine :
+    ProgramEndToEnd.validateMachineProgram evilStrict.optProg evilStrict.entryCert
+      evilStrict.helperCerts = true := by
+  change ProgramEndToEnd.validateMachineProgram evilBackend.1 evilBackend.2.1
+    evilBackend.2.2.1 = true
+  cbv
+
+theorem evil_strict_assembly :
+    SBPF.assemble evilStrict.insns (if evilStrict.optProg.rodata.size > 0 then 8 else 0)
+      evilStrict.optProg.rodata.size = .ok evilAssembly := by
+  decide +kernel
+
+theorem evil_strict_readback :
+    verifyCertifiedElfBytes evilStrict.elfBytes evilAssembly.bytes
+      evilStrict.optProg.rodata = .ok () := by
+  decide +kernel
+
+theorem evil_strict_serialized :
+    SBPF.emitElf evilStrict.insns evilStrict.optProg.rodata =
+      .ok (evilStrict.elfBytes, evilAssembly) := by
+  decide +kernel
+
+theorem evil_strict_image :
+    CertifiedElf.checkElfImage evilStrict.elfBytes evilStrict.insns evilStrict.optProg.rodata = true := by
+  simp only [CertifiedElf.checkElfImage, evil_strict_assembly, evil_strict_readback,
+    evil_strict_serialized, beq_self_eq_true]
+
+/-- Independent kernel acceptance of all three strict validation stages. -/
+theorem evil_strict_checks :
+    validateLowerProgramABI evilStrictEvidence.monoProg evilStrictEvidence.rodata
+      evilStrict.rawProg evilStrictEvidence.lowerCert = true ∧
+    ProgramEndToEnd.validateMachineProgram evilStrict.optProg evilStrict.entryCert
+      evilStrict.helperCerts = true ∧
+    CertifiedElf.checkElfImage evilStrict.elfBytes evilStrict.insns evilStrict.optProg.rodata = true :=
+  ⟨evil_strict_lower, evil_strict_machine, evil_strict_image⟩
+
+/-- Complete ELF bytes and their SHA-256 identifier are bound together, without digest injectivity. -/
+theorem evil_strict_artifact :
+    ∃ a : CertifiedAdmissibility.LoadedArtifact, a.elfBytes = evilStrict.elfBytes ∧
+      a.sha256Hex = CertifiedAdmissibility.sha256Hex evilStrict.elfBytes ∧
+      CertifiedAdmissibility.ArtifactBinding a evilStrict.insns evilStrict.optProg.rodata := by
+  obtain ⟨a, he, hb⟩ := CertifiedAdmissibility.artifact_of_certifiedImage
+    (CertifiedElf.checkElfImage_sound _ _ _ evil_strict_checks.2.2)
+  exact ⟨a, he, hb.1.trans (congrArg CertifiedAdmissibility.sha256Hex he), hb⟩
+
+def packedBackend : StrictBackend := strict_backend_fixture packedEntry
+
+def packedAssembly : SBPF.AssembledText := strict_assembly_fixture packedEntry
+
+def packedStrictEvidence : LowerEvidence :=
+  packedStrict.lowerEvidence?.getD packedResult.2
+
+theorem packed_strict_lower :
+    validateLowerProgramABI packedStrictEvidence.monoProg packedStrictEvidence.rodata
+      packedStrict.rawProg packedStrictEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem packed_strict_machine :
+    ProgramEndToEnd.validateMachineProgram packedStrict.optProg packedStrict.entryCert
+      packedStrict.helperCerts = true := by
+  change ProgramEndToEnd.validateMachineProgram packedBackend.1 packedBackend.2.1
+    packedBackend.2.2.1 = true
+  cbv
+
+theorem packed_strict_assembly :
+    SBPF.assemble packedStrict.insns (if packedStrict.optProg.rodata.size > 0 then 8 else 0)
+      packedStrict.optProg.rodata.size = .ok packedAssembly := by
+  decide +kernel
+
+theorem packed_strict_readback :
+    verifyCertifiedElfBytes packedStrict.elfBytes packedAssembly.bytes
+      packedStrict.optProg.rodata = .ok () := by
+  decide +kernel
+
+theorem packed_strict_serialized :
+    SBPF.emitElf packedStrict.insns packedStrict.optProg.rodata =
+      .ok (packedStrict.elfBytes, packedAssembly) := by
+  decide +kernel
+
+theorem packed_strict_image :
+    CertifiedElf.checkElfImage packedStrict.elfBytes packedStrict.insns packedStrict.optProg.rodata = true := by
+  simp only [CertifiedElf.checkElfImage, packed_strict_assembly, packed_strict_readback,
+    packed_strict_serialized, beq_self_eq_true]
+
+/-- Independent kernel acceptance of all three strict validation stages. -/
+theorem packed_strict_checks :
+    validateLowerProgramABI packedStrictEvidence.monoProg packedStrictEvidence.rodata
+      packedStrict.rawProg packedStrictEvidence.lowerCert = true ∧
+    ProgramEndToEnd.validateMachineProgram packedStrict.optProg packedStrict.entryCert
+      packedStrict.helperCerts = true ∧
+    CertifiedElf.checkElfImage packedStrict.elfBytes packedStrict.insns packedStrict.optProg.rodata = true :=
+  ⟨packed_strict_lower, packed_strict_machine, packed_strict_image⟩
+
+/-- Complete ELF bytes and their SHA-256 identifier are bound together, without digest injectivity. -/
+theorem packed_strict_artifact :
+    ∃ a : CertifiedAdmissibility.LoadedArtifact, a.elfBytes = packedStrict.elfBytes ∧
+      a.sha256Hex = CertifiedAdmissibility.sha256Hex packedStrict.elfBytes ∧
+      CertifiedAdmissibility.ArtifactBinding a packedStrict.insns packedStrict.optProg.rodata := by
+  obtain ⟨a, he, hb⟩ := CertifiedAdmissibility.artifact_of_certifiedImage
+    (CertifiedElf.checkElfImage_sound _ _ _ packed_strict_checks.2.2)
+  exact ⟨a, he, hb.1.trans (congrArg CertifiedAdmissibility.sha256Hex he), hb⟩
+
+def packedFallibleBackend : StrictBackend := strict_backend_fixture packedFallibleEntry
+
+def packedFallibleAssembly : SBPF.AssembledText := strict_assembly_fixture packedFallibleEntry
+
+def packedFallibleStrictEvidence : LowerEvidence :=
+  packedFallibleStrict.lowerEvidence?.getD packedFallibleResult.2
+
+theorem packedFallible_strict_lower :
+    validateLowerProgramABI packedFallibleStrictEvidence.monoProg packedFallibleStrictEvidence.rodata
+      packedFallibleStrict.rawProg packedFallibleStrictEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem packedFallible_strict_machine :
+    ProgramEndToEnd.validateMachineProgram packedFallibleStrict.optProg packedFallibleStrict.entryCert
+      packedFallibleStrict.helperCerts = true := by
+  change ProgramEndToEnd.validateMachineProgram packedFallibleBackend.1 packedFallibleBackend.2.1
+    packedFallibleBackend.2.2.1 = true
+  cbv
+
+theorem packedFallible_strict_assembly :
+    SBPF.assemble packedFallibleStrict.insns (if packedFallibleStrict.optProg.rodata.size > 0 then 8 else 0)
+      packedFallibleStrict.optProg.rodata.size = .ok packedFallibleAssembly := by
+  decide +kernel
+
+theorem packedFallible_strict_readback :
+    verifyCertifiedElfBytes packedFallibleStrict.elfBytes packedFallibleAssembly.bytes
+      packedFallibleStrict.optProg.rodata = .ok () := by
+  decide +kernel
+
+theorem packedFallible_strict_serialized :
+    SBPF.emitElf packedFallibleStrict.insns packedFallibleStrict.optProg.rodata =
+      .ok (packedFallibleStrict.elfBytes, packedFallibleAssembly) := by
+  decide +kernel
+
+theorem packedFallible_strict_image :
+    CertifiedElf.checkElfImage packedFallibleStrict.elfBytes packedFallibleStrict.insns
+      packedFallibleStrict.optProg.rodata = true := by
+  simp only [CertifiedElf.checkElfImage, packedFallible_strict_assembly, packedFallible_strict_readback,
+    packedFallible_strict_serialized, beq_self_eq_true]
+
+/-- Independent kernel acceptance of all three strict validation stages. -/
+theorem packedFallible_strict_checks :
+    validateLowerProgramABI packedFallibleStrictEvidence.monoProg packedFallibleStrictEvidence.rodata
+      packedFallibleStrict.rawProg packedFallibleStrictEvidence.lowerCert = true ∧
+    ProgramEndToEnd.validateMachineProgram packedFallibleStrict.optProg packedFallibleStrict.entryCert
+      packedFallibleStrict.helperCerts = true ∧
+    CertifiedElf.checkElfImage packedFallibleStrict.elfBytes packedFallibleStrict.insns
+      packedFallibleStrict.optProg.rodata = true :=
+  ⟨packedFallible_strict_lower, packedFallible_strict_machine, packedFallible_strict_image⟩
+
+/-- Complete ELF bytes and their SHA-256 identifier are bound together, without digest injectivity. -/
+theorem packedFallible_strict_artifact :
+    ∃ a : CertifiedAdmissibility.LoadedArtifact, a.elfBytes = packedFallibleStrict.elfBytes ∧
+      a.sha256Hex = CertifiedAdmissibility.sha256Hex packedFallibleStrict.elfBytes ∧
+      CertifiedAdmissibility.ArtifactBinding a packedFallibleStrict.insns packedFallibleStrict.optProg.rodata := by
+  obtain ⟨a, he, hb⟩ := CertifiedAdmissibility.artifact_of_certifiedImage
+    (CertifiedElf.checkElfImage_sound _ _ _ packedFallible_strict_checks.2.2)
+  exact ⟨a, he, hb.1.trans (congrArg CertifiedAdmissibility.sha256Hex he), hb⟩
+
+/-- The canonical SHA-256 sidecar can be issued for the exact strict compiler output. -/
+theorem evil_strict_issuance : CertificateArtifact.canIssue evilStrict = true := by
+  have he : evilStrict.lowerEvidence? = some evilStrictEvidence := rfl
+  have ht : evilStrict.translationValid = true := rfl
+  have hf : evilStrict.lowerValid = true ∧ evilStrict.optValid = true ∧
+      evilStrict.refinementValid = true := ⟨rfl, rfl, rfl⟩
+  have ho : OptimizeProofs.validateOptProgram evilStrict.rawProg evilStrict.optProg
+      evilStrict.optCert = true := by decide +kernel
+  have hi : evilStrict.insns = CertifiedEmission.certifiedInsns evilStrict.optProg
+      evilStrict.entryCert evilStrict.helperCerts := by
+    change evilBackend.2.2.2 = CertifiedEmission.certifiedInsns evilBackend.1
+      evilBackend.2.1 evilBackend.2.2.1
+    cbv
+  simp only [CertificateArtifact.canIssue, ht, he, ↓reduceIte, evil_strict_checks.1,
+    hf.1, hf.2.1, hf.2.2, CertificateArtifact.ofResult, evil_strict_checks.2.1,
+    CertifiedElf.checkCertifiedImage, evil_strict_checks.2.2, ho]
+  change (evilStrict.insns == CertifiedEmission.certifiedInsns evilStrict.optProg
+    evilStrict.entryCert evilStrict.helperCerts) = true
+  rw [← hi]
+  change (evilBackend.2.2.2 == evilBackend.2.2.2) = true
+  cbv
+
+theorem evil_strict_sidecar :
+    CertificateArtifact.checkCertificate evilStrict (CertificateArtifact.certificateBytes evilStrict) = true :=
+  CertificateArtifact.checkCertificate_self _ evil_strict_issuance
+
+/-- The canonical SHA-256 sidecar can be issued for the exact strict compiler output. -/
+theorem packed_strict_issuance : CertificateArtifact.canIssue packedStrict = true := by
+  have he : packedStrict.lowerEvidence? = some packedStrictEvidence := rfl
+  have ht : packedStrict.translationValid = true := rfl
+  have hf : packedStrict.lowerValid = true ∧ packedStrict.optValid = true ∧
+      packedStrict.refinementValid = true := ⟨rfl, rfl, rfl⟩
+  have ho : OptimizeProofs.validateOptProgram packedStrict.rawProg packedStrict.optProg
+      packedStrict.optCert = true := by decide +kernel
+  have hi : packedStrict.insns = CertifiedEmission.certifiedInsns packedStrict.optProg
+      packedStrict.entryCert packedStrict.helperCerts := by
+    change packedBackend.2.2.2 = CertifiedEmission.certifiedInsns packedBackend.1
+      packedBackend.2.1 packedBackend.2.2.1
+    cbv
+  simp only [CertificateArtifact.canIssue, ht, he, ↓reduceIte, packed_strict_checks.1,
+    hf.1, hf.2.1, hf.2.2, CertificateArtifact.ofResult, packed_strict_checks.2.1,
+    CertifiedElf.checkCertifiedImage, packed_strict_checks.2.2, ho]
+  change (packedStrict.insns == CertifiedEmission.certifiedInsns packedStrict.optProg
+    packedStrict.entryCert packedStrict.helperCerts) = true
+  rw [← hi]
+  change (packedBackend.2.2.2 == packedBackend.2.2.2) = true
+  cbv
+
+theorem packed_strict_sidecar :
+    CertificateArtifact.checkCertificate packedStrict (CertificateArtifact.certificateBytes packedStrict) = true :=
+  CertificateArtifact.checkCertificate_self _ packed_strict_issuance
+
+/-- The canonical SHA-256 sidecar can be issued for the exact strict compiler output. -/
+theorem packedFallible_strict_issuance : CertificateArtifact.canIssue packedFallibleStrict = true := by
+  have he : packedFallibleStrict.lowerEvidence? = some packedFallibleStrictEvidence := rfl
+  have ht : packedFallibleStrict.translationValid = true := rfl
+  have hf : packedFallibleStrict.lowerValid = true ∧ packedFallibleStrict.optValid = true ∧
+      packedFallibleStrict.refinementValid = true := ⟨rfl, rfl, rfl⟩
+  have ho : OptimizeProofs.validateOptProgram packedFallibleStrict.rawProg packedFallibleStrict.optProg
+      packedFallibleStrict.optCert = true := by decide +kernel
+  have hi : packedFallibleStrict.insns = CertifiedEmission.certifiedInsns packedFallibleStrict.optProg
+      packedFallibleStrict.entryCert packedFallibleStrict.helperCerts := by
+    change packedFallibleBackend.2.2.2 = CertifiedEmission.certifiedInsns packedFallibleBackend.1
+      packedFallibleBackend.2.1 packedFallibleBackend.2.2.1
+    cbv
+  simp only [CertificateArtifact.canIssue, ht, he, ↓reduceIte, packedFallible_strict_checks.1,
+    hf.1, hf.2.1, hf.2.2, CertificateArtifact.ofResult, packedFallible_strict_checks.2.1,
+    CertifiedElf.checkCertifiedImage, packedFallible_strict_checks.2.2, ho]
+  change (packedFallibleStrict.insns == CertifiedEmission.certifiedInsns packedFallibleStrict.optProg
+    packedFallibleStrict.entryCert packedFallibleStrict.helperCerts) = true
+  rw [← hi]
+  change (packedFallibleBackend.2.2.2 == packedFallibleBackend.2.2.2) = true
+  cbv
+
+theorem packedFallible_strict_sidecar :
+    CertificateArtifact.checkCertificate packedFallibleStrict
+      (CertificateArtifact.certificateBytes packedFallibleStrict) = true :=
+  CertificateArtifact.checkCertificate_self _ packedFallible_strict_issuance
+
+/-- Pinned SHA-256 of every byte of the strict ELF, independently reduced in the kernel. -/
+theorem evil_strict_sha256 :
+    CertifiedAdmissibility.sha256Hex evilStrict.elfBytes =
+      "8acba9c883a51cb8476a7fa94fe77c357f49ab5743b5a80a5d49dca1c48eb2d9" := by
+  decide +kernel
+
+/-- Pinned SHA-256 of every byte of the strict ELF, independently reduced in the kernel. -/
+theorem packed_strict_sha256 :
+    CertifiedAdmissibility.sha256Hex packedStrict.elfBytes =
+      "9f4ae597729aeeca20218ed0f2fde1be253f98330ca9d288fff6da4c498232ab" := by
+  decide +kernel
+
+/-- Pinned SHA-256 of every byte of the strict ELF, independently reduced in the kernel. -/
+theorem packedFallible_strict_sha256 :
+    CertifiedAdmissibility.sha256Hex packedFallibleStrict.elfBytes =
+      "80a9dad7c42c14db5fb5fc7b50050d12fbcca378ad0cd8fd332d1f6550d6028b" := by
+  decide +kernel
 
 /-- Change only a helper's returned error tag, preserving its stored payload. -/
 def wrongErrorTag : Program :=

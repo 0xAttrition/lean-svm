@@ -11,6 +11,11 @@ inductive CertificationMode where
   | strict
   deriving BEq, DecidableEq
 
+/-- Compatibility uses static spill analysis. Strict proofs require runtime spill admissibility. -/
+def CertificationMode.checkStaticSpills : CertificationMode → Bool
+  | .compat => true
+  | .strict => false
+
 /-- Apply presentation options without changing any certified artifact. -/
 def CertifiedCompileResult.withOptions (r : CertifiedCompileResult) (opts : CompileOptions) :
     CertifiedCompileResult :=
@@ -27,6 +32,7 @@ def compileEntrypointCertifiedWith (mode : CertificationMode)
     (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
     Except String CertifiedCompileResult := do
   let r ← compileEntrypointCertifiedCore env entry
+    mode.checkStaticSpills
   let r := r.withOptions opts
   match mode with
   | .compat => return r
@@ -44,7 +50,11 @@ def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : Co
     Except String CertifiedCompileResult :=
   compileEntrypointCertifiedWith .compat env entryName opts
 
-/-- Require source replay, machine-program validation, and exact ELF image validation. -/
+/-- Certify source-bound lowering ABI validation, optimizer validation, machine refinement,
+and the exact ELF bytes bound to their SHA-256 by `strict_certification_evidence`.
+Full runtime refinement via `CertifiedAdmissibility.strict_runtime_outcome` additionally
+requires source correspondence, `LowerEvidence.RefinementConditions`, and `RuntimeAdmissibility`.
+Strict mode replaces conservative static spill pointer analysis with semantic runtime spill admissibility. -/
 def compileEntrypointCertifiedStrict (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
     Except String CertifiedCompileResult :=
   compileEntrypointCertifiedWith .strict env entry opts
@@ -88,12 +98,14 @@ def strictFailedLowerNodes (p : Program) (ev : LowerEvidence) :
     List (Nat × LowerCertificate.LowerRule) :=
   let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, p, ev.lowerCert⟩
   ev.lowerCert.nodes.toList.filterMap fun n =>
-    if LowerEndToEnd.validateLowerNode ctx n then none else some (n.id, n.rule)
+    if LowerEndToEnd.validateLowerNode ctx n ||
+        (LowerABIEndToEnd.validateLowerNodeABI ctx n && LowerABIEndToEnd.checkABICore ctx n) then
+      none else some (n.id, n.rule)
 
 /-- Read-only independent validators, also usable on deliberately mutated diagnostic fixtures. -/
 def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
     Except StrictStageError CertifiedCompileResult :=
-  if LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata r.rawProg ev.lowerCert then
+  if LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert then
     if OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert then
       if ProgramEndToEnd.validateMachineProgram r.optProg r.entryCert r.helperCerts then
         if CertifiedElf.checkCertifiedImage r then
@@ -107,7 +119,7 @@ def diagnoseStrictValidate (r : CertifiedCompileResult) (ev : LowerEvidence) :
 Core compilation errors retain their original message. Later checks report the first rejected stage. -/
 def diagnoseStrict (env : Environment) (entry : Name) (opts : CompileOptions := {}) :
     Except StrictStageError CertifiedCompileResult := do
-  let r ← (compileEntrypointCertifiedCore env entry).mapError StrictStageError.compileFailed
+  let r ← (compileEntrypointCertifiedCore env entry false).mapError StrictStageError.compileFailed
   let (m, ro) ← diagnoseStrictExtract env entry
   let ev ← diagnoseStrictReplay entry (r.withOptions opts).rawProg m ro
   diagnoseStrictValidate (r.withOptions opts) ev
@@ -134,7 +146,7 @@ theorem diagnoseStrictReplay_emit (env : Environment) (entry : Name) (p : Progra
     (m : LowerSource.MonoProgram) (ro : LowerSemantics.MonoRodata) (ev : LowerEvidence)
     (hx : LowerExtract.extractForLower env entry = .ok (m, ro))
     (hr : diagnoseStrictReplay entry p m ro = .ok ev)
-    (hv : LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata p ev.lowerCert = true) :
+    (hv : LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert = true) :
     LowerTrace.emit env entry p = .ok ev := by
   unfold diagnoseStrictReplay at hr
   cases he : LowerTrace.emitRaw entry p m ro with
@@ -149,7 +161,7 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
     (r : CertifiedCompileResult) (h : diagnoseStrict env entry opts = .ok r) :
     compileEntrypointCertifiedStrict env entry opts = .ok r := by
   unfold diagnoseStrict at h
-  cases hc : compileEntrypointCertifiedCore env entry with
+  cases hc : compileEntrypointCertifiedCore env entry false with
   | error msg => simp [hc, Except.mapError, bind, Except.bind] at h
   | ok c =>
     simp only [hc, Except.mapError, bind, Except.bind] at h
@@ -173,6 +185,7 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
                 have he := diagnoseStrictReplay_emit env entry _ m ro ev
                   (diagnoseStrictExtract_ok env entry m ro hx) hr hl
                 unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith
+                simp only [CertificationMode.checkStaticSpills]
                 simp only [hc, bind, Except.bind, he, Except.mapError]
                 simp only [hm, hi, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
                 cases h
@@ -185,7 +198,7 @@ theorem diagnoseStrict_implies_strict_ok (env : Environment) (entry : Name) (opt
 def CertifiedCompileResult.formatCertStats (r : CertifiedCompileResult) : String :=
   r.toCompileResult.formatStats ++
   "\n  ELF verify   : PASSED (sBPF v3 headers, load segments, and .text roundtrip)" ++
-  (if r.translationValid then "\n  translation  : CERTIFIED (validateLowerProgram = true)"
+  (if r.translationValid then "\n  translation  : CERTIFIED (validateLowerProgramABI = true)"
     else "\n  translation  : UNVERIFIED (compatibility mode)") ++
   s!"\n  lower cert   : CERTIFIED (certifyLoweredProg = {r.lowerValid})" ++
   s!"\n  opt cert     : CERTIFIED (validateOptProgram = {r.optValid}, {r.optStepsCount} verified pass steps)" ++
@@ -204,6 +217,7 @@ theorem compileEntrypointCertified_compat_core (env : Lean.Environment) (entry :
     compileEntrypointCertified env entry opts =
       (compileEntrypointCertifiedCore env entry).map (fun r => r.withOptions opts) := by
   unfold compileEntrypointCertified compileEntrypointCertifiedWith
+  simp only [CertificationMode.checkStaticSpills]
   cases compileEntrypointCertifiedCore env entry
   all_goals rfl
 
@@ -211,14 +225,16 @@ theorem compileEntrypointCertified_compat_core (env : Lean.Environment) (entry :
 theorem compileEntrypointCertifiedWith_facts
     (mode : CertificationMode) (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions)
     (r : CertifiedCompileResult) (h : compileEntrypointCertifiedWith mode env entry opts = .ok r) :
-    ∃ c, compileEntrypointCertifiedCore env entry = .ok c ∧
+    ∃ c, compileEntrypointCertifiedCore env entry
+        mode.checkStaticSpills = .ok c ∧
       r.rawProg = c.rawProg ∧ r.optProg = c.optProg ∧ r.optCert = c.optCert ∧
       r.entryCert = c.entryCert ∧ r.helperCerts = c.helperCerts ∧
       r.insns = c.insns ∧ r.elfBytes = c.elfBytes ∧
       r.prePeepholeInsns = c.prePeepholeInsns ∧ r.prePeepholeElf = c.prePeepholeElf ∧
       r.lowerValid = c.lowerValid ∧ r.optValid = c.optValid ∧ r.refinementValid = c.refinementValid := by
   unfold compileEntrypointCertifiedWith at h
-  cases hc : compileEntrypointCertifiedCore env entry with
+  cases hc : compileEntrypointCertifiedCore env entry
+      mode.checkStaticSpills with
   | error msg => simp [hc, bind, Except.bind] at h
   | ok c =>
     simp only [hc, bind, Except.bind] at h
@@ -308,10 +324,15 @@ theorem compileEntrypointCertified_certifies_lower
     ∃ ev : LowerEvidence,
       r.lowerEvidence? = some ev ∧ r.translationValid = true ∧
       LowerExtract.extractForLower env entry = .ok (ev.monoProg, ev.rodata) ∧
-      LowerEndToEnd.validateLowerProgram ev.monoProg ev.rodata r.rawProg ev.lowerCert = true ∧
-      LowerSemantics.LowerRefines ev.monoProg ev.rodata r.rawProg := by
+      LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata r.rawProg ev.lowerCert = true ∧
+      (∀ priv, LowerABIEndToEnd.ReachableScratch priv ⟨ev.monoProg, ev.rodata, r.rawProg, ev.lowerCert⟩ →
+        (∀ x s, LowerSemantics.MonoStepStar ev.monoProg ev.rodata
+          (LowerSemantics.MonoState.init ev.monoProg x) s →
+          LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } s) →
+        LowerScratchObs.LowerRefinesOutside priv ev.monoProg ev.rodata r.rawProg) := by
   unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith at h
-  cases hc : compileEntrypointCertifiedCore env entry with
+  simp only [CertificationMode.checkStaticSpills] at h
+  cases hc : compileEntrypointCertifiedCore env entry false with
   | error msg => simp [hc, bind, Except.bind] at h
   | ok c =>
     simp only [hc, bind, Except.bind] at h
@@ -326,7 +347,7 @@ theorem compileEntrypointCertified_certifies_lower
         · cases h
           have hv := LowerTrace.emit_valid env entry _ ev hev
           exact ⟨ev, rfl, rfl, LowerTrace.emit_extracted env entry _ ev hev, hv,
-            LowerEndToEnd.validateLowerProgram_sound _ _ _ _ hv⟩
+            fun priv hs ha => LowerABIEndToEnd.validateLowerProgramABI_sound _ _ _ _ priv hv hs ha⟩
 
 end LeanSVM.Compiler.Proofs
 

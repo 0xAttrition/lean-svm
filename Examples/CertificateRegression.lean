@@ -321,7 +321,8 @@ theorem noop_compile_refines (env : Lean.Environment) (opts : CompileOptions)
     CertifiedElf.CertifiedImage noopResult.elfBytes noopResult.insns noopResult.optProg.rodata ∧
       ∃ z, ProgramMachine.MachineHalts noopResult.insns noopResult.optProg.rodata x z ∧
         EntrypointSemantics.OutputRep x z 0 s :=
-  compileEntrypointCertified_refines env _ opts noopResult hc noop_shape.2.2.1 noop_correspondence ha hi
+  compileEntrypointCertified_refines env _ opts noopResult hc noop_shape.2.2.1 noop_correspondence
+    (Or.inl noop_checks.1) ha (fun _ h => h) hi
     (Examples.Noop.noop_always_succeeds x.ptr s)
 
 /-- Noop's exact production instruction sequence is the independently certified emission. -/
@@ -349,7 +350,10 @@ theorem noop_reproducible : noopData.2 = noopResult := rfl
 /-- Noop's canonical sidecar may be issued only with all compiler evidence accepted. -/
 theorem noop_accepted : canIssue noopResult = true := by
   simp only [canIssue, noop_shape.2.2.2, ↓reduceIte, noop_shape.2.2.1, ofResult]
-  rw [noop_checks.1, noop_checks.2.1, noop_checks.2.2.1, noop_checks.2.2.2, ← noop_emits]
+  have hl : LowerABIEndToEnd.validateLowerProgramABI noopEvidence.monoProg noopEvidence.rodata
+      noopResult.rawProg noopEvidence.lowerCert = true :=
+    Bool.or_eq_true_iff.mpr (Or.inl noop_checks.1)
+  rw [hl, noop_checks.2.1, noop_checks.2.2.1, noop_checks.2.2.2, ← noop_emits]
   decide +kernel
 
 def noopSHA256 : ByteArray := certificate_digest Examples.Noop.entrypoint

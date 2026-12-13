@@ -236,8 +236,8 @@ theorem validated_fault_free_outcome
       exact False.elim ha
     · intro a _ ha
       exact False.elim ha
-  obtain ⟨z, hz, hobs, _, hvis⟩ := compose_validated_lower_and_machine_obs hsep
-    (lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound m ro raw lc hlower) EmptyPrivate)
+  obtain ⟨z, hz, hobs, _, hvis⟩ := compose_validated_lower_and_machine_obs (fun _ hv => hsep.visible_outside hv)
+    (lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound m ro raw lc hlower) EmptyPrivate x)
     hopt hmac (machineAdmissible_of_runtime hruntime) hy
   refine ⟨z, hz, hobs.1.symm.trans hrep.1, hobs.2.1.symm.trans hrep.2.1, ?_, ?_⟩
   · intro a ha
@@ -731,9 +731,92 @@ theorem error_loaded_outcome {exec : ByteArray → Input → Output → Prop}
   obtain ⟨he, hd, _⟩ := loadedElf_execution htcb hab hb hlabels error_rodata_base.2 hz
   exact ⟨a, z, hab, hb, he, hd, hc, hh, hm⟩
 
-/-- Public strict compiler bridge. The reusable operational model discharges source
-correspondence and runtime conditions discharge machine admissibility. This theorem
-returns exact loaded-image identity, deterministic observations, and fault freedom.
+/-- Strict acceptance certifies source-bound lowering ABI validation, optimizer validation,
+machine refinement, and complete ELF bytes bound to their SHA-256 identifier.
+Equality of bytes is required independently of the digest. Full runtime refinement via
+`strict_runtime_outcome` additionally requires source correspondence, the explicit semantic
+`LowerEvidence.RefinementConditions`, and `RuntimeAdmissibility`. Strict mode replaces conservative
+static spill pointer analysis with semantic runtime spill admissibility. -/
+theorem strict_certification_evidence
+    (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions) (r : CertifiedCompileResult)
+    (hc : compileEntrypointCertifiedStrict env entry opts = .ok r) :
+    ∃ t a, r.lowerEvidence? = some t ∧
+      LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata r.rawProg t.lowerCert = true ∧
+      validateMachineProgram r.optProg r.entryCert r.helperCerts = true ∧
+      checkElfImage r.elfBytes r.insns r.optProg.rodata = true ∧
+      a.elfBytes = r.elfBytes ∧ a.sha256Hex = sha256Hex r.elfBytes ∧
+      ArtifactBinding a r.insns r.optProg.rodata := by
+  obtain ⟨t, ht, _, _, hl, _⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
+  obtain ⟨hm, hi⟩ := CertifiedEndToEnd.strict_checks env entry opts r hc
+  obtain ⟨a, he, hb⟩ := artifact_of_certifiedImage (checkCertifiedImage_sound r hi)
+  exact ⟨t, a, ht, hl, hm, hi, he, hb.1.trans (congrArg sha256Hex he), hb⟩
+
+/-- Output privacy covers lowering stack scratch and backend spills independently.
+Every byte at or above the account-memory base remains observable. -/
+def abiObservationInput (x : Input) : Input :=
+  { x with privateRegion := fun addr => addr.toNat < STACK_MEM_HI.toNat ∨ x.privateRegion addr }
+
+theorem abiObservationInput_account_visible {p ec hs x}
+    (ha : RuntimeAdmissibility p ec hs x) (addr : Ptr) (haddr : ACC_MEM_LO.toNat ≤ addr.toNat) :
+    ¬ (abiObservationInput x).privateRegion addr := by
+  intro hp
+  rcases hp with hlo | hprivate
+  · have hgap : STACK_MEM_HI.toNat < ACC_MEM_LO.toNat := by decide
+    omega
+  · exact ha.account_visible addr haddr hprivate
+
+/-- Checked compiler data suffices for exact loaded-image execution and fault freedom.
+The source and runtime obligations are independent of any compiler environment equation. -/
+theorem strict_runtime_outcome_of_checked
+    {r : CertifiedCompileResult} {t : LowerEvidence} {f : Entrypoint}
+    (hv : LowerABIEndToEnd.validateLowerProgramABI t.monoProg t.rodata r.rawProg t.lowerCert = true)
+    (ho : OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert = true)
+    (hm : validateMachineProgram r.optProg r.entryCert r.helperCerts = true)
+    (hg : CertifiedElf.checkCertifiedImage r = true)
+    (he : r.insns = certifiedInsns r.optProg r.entryCert r.helperCerts)
+    (hs : SourceCorrespondence f t.monoProg t.rodata)
+    {x : Input} {s post : SvmState} {rc : UInt64}
+    (hlower : CertifiedEndToEnd.LowerEvidence.RefinementConditions t r.rawProg (abiObservationInput x))
+    (ha : RuntimeAdmissibility r.optProg r.entryCert r.helperCerts x)
+    (hi : InputRep x s) (hr : SolanaM.runEntry (f x.ptr) s = (rc, post)) :
+    ∃ a z, a.elfBytes = r.elfBytes ∧ ArtifactBinding a r.insns r.optProg.rodata ∧
+      MachineHalts r.insns r.optProg.rodata x z ∧ z.retCode = rc ∧ z.finalHost = post.toMeta ∧
+      (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = post.mem addr) ∧
+      (∀ n, (machineRun r.insns r.optProg.rodata n (initState x)).status ≠ .trapped) ∧
+      (∀ other, MachineHalts r.insns r.optProg.rodata x other → other = z) := by
+  let xa := abiObservationInput x
+  obtain ⟨priv, hl, hprivate⟩ : ∃ priv : Input → Ptr → Prop,
+      LowerRefinesOutsideAt priv t.monoProg t.rodata r.rawProg xa ∧
+      (∀ addr, priv xa addr → xa.privateRegion addr) := by
+    rcases hlower with hlegacy | ⟨priv, hscratch, haccess, hprivate⟩
+    · exact ⟨EmptyPrivate,
+        lowerRefines_weaken (LowerEndToEnd.validateLowerProgram_sound _ _ _ _ hlegacy) _ xa,
+        fun _ h => False.elim h⟩
+    · exact ⟨priv, LowerABIEndToEnd.validateLowerProgramABI_sound_at _ _ _ _ priv xa hv hscratch haccess,
+        hprivate⟩
+  obtain ⟨y, hy, hrep⟩ := hs xa s hi rc post hr
+  have hsep : ∀ addr, ¬ xa.privateRegion addr →
+      ¬ CombinedPrivate priv (fun _ => x.privateRegion) xa addr := by
+    intro addr hvisible hp
+    exact hp.elim (fun h => hvisible (hprivate addr h)) (fun h => hvisible (Or.inr h))
+  obtain ⟨z, hz, hobs, _, _⟩ := compose_validated_lower_and_machine_obs
+    (visible := fun _ addr => ¬ xa.privateRegion addr) hsep hl ho hm
+    (machineAdmissible_of_runtime ha) hy
+  have hz' : MachineHalts r.insns r.optProg.rodata x z := by
+    rwa [he]
+  have hout := hrep.transport
+    ⟨hobs.1, hobs.2.1, fun addr hv => hobs.2.2 addr (hsep addr hv)⟩
+  obtain ⟨a, hab, hb⟩ := artifact_of_certifiedImage (checkCertifiedImage_sound r hg)
+  exact ⟨a, z, hab, hb, hz', hout.1, hout.2.1,
+    fun addr had => hout.mem_eq addr (abiObservationInput_account_visible ha addr had),
+    machineHalts_fault_free hz', fun other ho => machineHalts_deterministic _ _ _ _ _ ho hz'⟩
+
+/-- Public strict compiler bridge. The reusable operational model discharges source correspondence.
+Beyond strict certification of lowering ABI validation, optimizer validation, machine refinement,
+and exact ELF bytes/SHA-256, full runtime refinement requires the explicit semantic
+`LowerEvidence.RefinementConditions` and `RuntimeAdmissibility` premises. Strict mode replaces
+conservative static spill pointer analysis with semantic runtime spill admissibility.
+This theorem returns exact loaded-image identity, deterministic observations, and fault freedom.
 -/
 theorem strict_runtime_outcome
     (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions) (r : CertifiedCompileResult)
@@ -745,6 +828,7 @@ theorem strict_runtime_outcome
       ∃ y, MonoHalts t.monoProg t.rodata x y ∧
         ObsEq x ⟨result.1, result.2.mem, result.2.toMeta⟩ y)
     {x : Input} {s post : SvmState} {rc : UInt64}
+    (hlower : CertifiedEndToEnd.LowerEvidence.RefinementConditions t r.rawProg (abiObservationInput x))
     (ha : RuntimeAdmissibility r.optProg r.entryCert r.helperCerts x)
     (hi : InputRep x s) (hr : SolanaM.runEntry (f x.ptr) s = (rc, post)) :
     ∃ a z, a.elfBytes = r.elfBytes ∧ ArtifactBinding a r.insns r.optProg.rodata ∧
@@ -752,13 +836,18 @@ theorem strict_runtime_outcome
       (∀ addr, ACC_MEM_LO.toNat ≤ addr.toNat → z.finalMem addr = post.mem addr) ∧
       (∀ n, (machineRun r.insns r.optProg.rodata n (initState x)).status ≠ .trapped) ∧
       (∀ other, MachineHalts r.insns r.optProg.rodata x other → other = z) := by
-  obtain ⟨himage, z, hz, hrep⟩ := CertifiedEndToEnd.compileEntrypointCertified_refines
-    env entry opts r hc ht (sourceCorrespondence_of_runEntry_refines model hlean hmono)
-    (machineAdmissible_of_runtime ha) hi hr
-  obtain ⟨a, hab, hb⟩ := artifact_of_certifiedImage himage
-  exact ⟨a, z, hab, hb, hz, hrep.1, hrep.2.1,
-    fun addr had => hrep.mem_eq addr (ha.account_visible addr had),
-    machineHalts_fault_free hz, fun other ho => machineHalts_deterministic _ _ _ _ _ ho hz⟩
+  obtain ⟨ev, hev, _, _, hv, _⟩ := compileEntrypointCertified_certifies_lower env entry opts r hc
+  have hevt : ev = t := Option.some.inj (hev.symm.trans ht)
+  subst ev
+  have ho := (compileEntrypointCertifiedWith_certifies_all .strict env entry opts r hc).2.1
+  obtain ⟨hm, hg⟩ := CertifiedEndToEnd.strict_checks env entry opts r hc
+  obtain ⟨c, hcore, _, hp, _, hec, hhs, hi', _, _, _, _, _, _⟩ :=
+    compileEntrypointCertifiedWith_facts .strict env entry opts r hc
+  have he : r.insns = certifiedInsns r.optProg r.entryCert r.helperCerts := by
+    rw [hi', hp, hec, hhs]
+    exact (compileEntrypointCertifiedCore_facts env entry c hcore).2.2.2.2.2.2.2
+  exact strict_runtime_outcome_of_checked hv ho hm hg he
+    (sourceCorrespondence_of_runEntry_refines model hlean hmono) hlower ha hi hr
 
 end LeanSVM.Compiler.CertifiedAdmissibility
 

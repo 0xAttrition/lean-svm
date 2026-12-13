@@ -30,3 +30,6 @@ import Examples.Issue59Regression
 import Examples.Issue68Regression
 import Examples.Issue58Regression
 import Examples.CertificateRegression
+import Examples.StrictDiagnostics
+import Examples.StrictFallibleReplay
+import Examples.StrictFallibleRuntime

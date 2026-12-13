@@ -1,3 +1,4 @@
+import Examples.StrictFallibleReplay
 import Examples.Noop
 import Examples.CertifiedCounter
 import LeanSVM.Compiler.CertifiedEndToEnd
@@ -20,6 +21,29 @@ elab "diagnostic_fixture" n:ident : term => do
   | .ok strictResult =>
     unless r.elfBytes == strictResult.elfBytes do throwError "strict image differs"
   return toExpr r
+
+/-- Fallible and packed fixtures exercise both public strict entry points in the real environment. -/
+def evilDiagnostic : CertifiedCompileResult := diagnostic_fixture StrictFallibleReplay.evilEntry
+
+def packedDiagnostic : CertifiedCompileResult := diagnostic_fixture StrictFallibleReplay.packedEntry
+
+def packedFallibleDiagnostic : CertifiedCompileResult :=
+  diagnostic_fixture StrictFallibleReplay.packedFallibleEntry
+
+/-- Diagnostics preserve every result field, including complete ELF bytes and lowering evidence. -/
+theorem fallible_diagnostics_exact :
+    evilDiagnostic = StrictFallibleReplay.evilStrict ∧
+      packedDiagnostic = StrictFallibleReplay.packedStrict ∧
+      packedFallibleDiagnostic = StrictFallibleReplay.packedFallibleStrict := by
+  exact ⟨rfl, rfl, rfl⟩
+
+open Lean Elab Command in
+-- Compatibility retains its static pointer check for the same indirect-pointer fixture.
+run_elab do
+  match compileEntrypointCertified (← getEnv) ``StrictFallibleReplay.evilEntry {} with
+  | .error msg =>
+    unless msg.startsWith "TraceSpillSafe violation" do throwError "unexpected compatibility failure: {msg}"
+  | .ok _ => throwError "compatibility skipped its static spill check"
 
 /-- This checkout calls the requested checked entrypoint `strictCheckedCounter`. -/
 def counterResult : CertifiedCompileResult := diagnostic_fixture Examples.CertifiedCounter.strictCheckedCounter
@@ -82,7 +106,7 @@ theorem counter_function : checkFunction counterResult.optProg counterResult.ent
 
 /-- Data reification grants no trust to the elaborator: every acceptance check runs in the kernel. -/
 theorem counter_checks :
-    LowerEndToEnd.validateLowerProgram counterEvidence.monoProg counterEvidence.rodata
+    LowerABIEndToEnd.validateLowerProgramABI counterEvidence.monoProg counterEvidence.rodata
       counterResult.rawProg counterEvidence.lowerCert = true ∧
     OptimizeProofs.validateOptProgram counterResult.rawProg counterResult.optProg counterResult.optCert = true ∧
     ProgramEndToEnd.validateMachineProgram counterResult.optProg counterResult.entryCert
@@ -97,7 +121,7 @@ theorem counter_checks :
       · decide +kernel
 
 theorem noop_checks :
-    LowerEndToEnd.validateLowerProgram noopEvidence.monoProg noopEvidence.rodata
+    LowerABIEndToEnd.validateLowerProgramABI noopEvidence.monoProg noopEvidence.rodata
       noopResult.rawProg noopEvidence.lowerCert = true ∧
     OptimizeProofs.validateOptProgram noopResult.rawProg noopResult.optProg noopResult.optCert = true ∧
     ProgramEndToEnd.validateMachineProgram noopResult.optProg noopResult.entryCert
@@ -162,7 +186,7 @@ theorem exact_failed_node_and_rule :
 
 theorem lower_failure :
     diagnoseStrictValidate counterResult badLower = .error (.lowerValidateFailed [(0, .argPack)]) := by
-  have hl : LowerEndToEnd.validateLowerProgram badLower.monoProg badLower.rodata
+  have hl : LowerABIEndToEnd.validateLowerProgramABI badLower.monoProg badLower.rodata
       counterResult.rawProg badLower.lowerCert = false := by decide +kernel
   simp only [diagnoseStrictValidate, hl, Bool.false_eq_true, ↓reduceIte, exact_failed_node_and_rule]
 
@@ -174,7 +198,7 @@ def badFallibleLower : LowerEvidence :=
 theorem fallible_lower_failure :
     diagnoseStrictValidate counterResult badFallibleLower =
       .error (.lowerValidateFailed [(0, .fallibleRet)]) := by
-  have hl : LowerEndToEnd.validateLowerProgram badFallibleLower.monoProg badFallibleLower.rodata
+  have hl : LowerABIEndToEnd.validateLowerProgramABI badFallibleLower.monoProg badFallibleLower.rodata
       counterResult.rawProg badFallibleLower.lowerCert = false := by decide +kernel
   have hn : strictFailedLowerNodes counterResult.rawProg badFallibleLower = [(0, .fallibleRet)] := by
     decide +kernel
@@ -204,7 +228,7 @@ theorem global_lower_failure :
       diagnoseStrictValidate counterResult badRoot = .error (.lowerValidateFailed []) := by
   constructor
   · decide +kernel
-  · have hl : LowerEndToEnd.validateLowerProgram badRoot.monoProg badRoot.rodata
+  · have hl : LowerABIEndToEnd.validateLowerProgramABI badRoot.monoProg badRoot.rodata
         counterResult.rawProg badRoot.lowerCert = false := by decide +kernel
     have hn : strictFailedLowerNodes counterResult.rawProg badRoot = [] := by decide +kernel
     simp only [diagnoseStrictValidate, hl, hn, Bool.false_eq_true, ↓reduceIte]
@@ -216,7 +240,7 @@ theorem opt_failure :
     diagnoseStrictValidate badOpt counterEvidence = .error (.compileFailed "optimizer validation failed") := by
   have ho : OptimizeProofs.validateOptProgram badOpt.rawProg badOpt.optProg badOpt.optCert = false := by
     decide +kernel
-  have hl : LowerEndToEnd.validateLowerProgram counterEvidence.monoProg counterEvidence.rodata
+  have hl : LowerABIEndToEnd.validateLowerProgramABI counterEvidence.monoProg counterEvidence.rodata
       badOpt.rawProg counterEvidence.lowerCert = true := counter_checks.1
   simp only [diagnoseStrictValidate, hl, ho, Bool.false_eq_true, ↓reduceIte]
 
@@ -228,7 +252,7 @@ theorem machine_failure :
     diagnoseStrictValidate badMachine counterEvidence = .error .machineValidateFailed := by
   have hm : ProgramEndToEnd.validateMachineProgram badMachine.optProg badMachine.entryCert
       badMachine.helperCerts = false := by decide +kernel
-  have hl : LowerEndToEnd.validateLowerProgram counterEvidence.monoProg counterEvidence.rodata
+  have hl : LowerABIEndToEnd.validateLowerProgramABI counterEvidence.monoProg counterEvidence.rodata
       badMachine.rawProg counterEvidence.lowerCert = true := counter_checks.1
   have ho : OptimizeProofs.validateOptProgram badMachine.rawProg badMachine.optProg
       badMachine.optCert = true := counter_checks.2.1
@@ -252,13 +276,13 @@ theorem first_failure :
     diagnoseStrictValidate badImage badLower = .error (.lowerValidateFailed [(0, .argPack)]) := by
   change diagnoseStrictValidate { counterResult with elfBytes := counterResult.elfBytes.set! 0 0 }
     badLower = _
-  have hl : LowerEndToEnd.validateLowerProgram badLower.monoProg badLower.rodata
+  have hl : LowerABIEndToEnd.validateLowerProgramABI badLower.monoProg badLower.rodata
       counterResult.rawProg badLower.lowerCert = false := by decide +kernel
   simp only [diagnoseStrictValidate, hl, Bool.false_eq_true, ↓reduceIte, exact_failed_node_and_rule]
 
 /-- Core errors are preserved verbatim, before any extraction or replay is attempted. -/
 theorem compile_failure (env : Lean.Environment) (entry : Lean.Name) (opts : CompileOptions) (msg : String)
-    (h : compileEntrypointCertifiedCore env entry = .error msg) :
+    (h : compileEntrypointCertifiedCore env entry false = .error msg) :
     diagnoseStrict env entry opts = .error (.compileFailed msg) := by
   simp [diagnoseStrict, h, Except.mapError, bind, Except.bind]
 

@@ -1,4 +1,5 @@
 import LeanSVM.Compiler.CertifyDriver
+import LeanSVM.Compiler.LowerScratchObs
 
 namespace LeanSVM.Compiler.CertifiedEndToEnd
 
@@ -13,7 +14,8 @@ theorem strict_checks (env : Lean.Environment) (entry : Lean.Name)
     validateMachineProgram r.optProg r.entryCert r.helperCerts = true ∧
       checkCertifiedImage r = true := by
   unfold compileEntrypointCertifiedStrict compileEntrypointCertifiedWith at h
-  cases hc : compileEntrypointCertifiedCore env entry with
+  simp only [CertificationMode.checkStaticSpills] at h
+  cases hc : compileEntrypointCertifiedCore env entry false with
   | error msg => simp [hc, bind, Except.bind] at h
   | ok c =>
     simp only [hc, bind, Except.bind] at h
@@ -30,6 +32,17 @@ theorem strict_checks (env : Lean.Environment) (entry : Lean.Name)
           cases h
           exact ⟨by simpa using hm, by simpa [CertifiedElf.checkCertifiedImage] using hg⟩
 
+/-- ABI execution conditions are source reachability and memory geometry obligations.
+Legacy certificates need no scratch obligations. The containment preserves the public observation policy. -/
+def LowerEvidence.RefinementConditions (t : LowerEvidence) (raw : Program) (x : Input) : Prop :=
+  LowerEndToEnd.validateLowerProgram t.monoProg t.rodata raw t.lowerCert = true ∨
+    ∃ priv : Input → Ptr → Prop,
+      LowerABIEndToEnd.ReachableScratchAt priv ⟨t.monoProg, t.rodata, raw, t.lowerCert⟩ x ∧
+      (∀ state, LowerSemantics.MonoStepStar t.monoProg t.rodata
+        (LowerSemantics.MonoState.init t.monoProg x) state →
+        LowerMemory.LoadsOutsidePrivate { x with privateRegion := priv x } state) ∧
+      (∀ addr, priv x addr → x.privateRegion addr)
+
 /-- Every strict-certified ELF refines its extracted source, under source correspondence
     and the explicit runtime representation and machine admissibility obligations. -/
 theorem compileEntrypointCertified_refines
@@ -40,12 +53,15 @@ theorem compileEntrypointCertified_refines
     (ht : r.lowerEvidence? = some t)
     (hs : SourceCorrespondence f t.monoProg t.rodata)
     {x : Input} {s : SvmState} {code : UInt64} {s' : SvmState}
-    (ha : MachineAdmissible r.optProg r.entryCert r.helperCerts x)
+    (hlower : LowerEvidence.RefinementConditions t r.rawProg x)
+    {spillPriv : Ptr → Prop}
+    (ha : MachineAdmissible r.optProg r.entryCert r.helperCerts { x with privateRegion := spillPriv })
+    (hspill : ∀ addr, spillPriv addr → x.privateRegion addr)
     (hi : InputRep x s)
     (hr : SolanaM.runEntry (f x.ptr) s = (code, s')) :
     CertifiedImage r.elfBytes r.insns r.optProg.rodata ∧
       ∃ z, MachineHalts r.insns r.optProg.rodata x z ∧ OutputRep x z code s' := by
-  obtain ⟨ev, hev, _, _, _, hl⟩ :=
+  obtain ⟨ev, hev, _, _, hv, _⟩ :=
     Proofs.compileEntrypointCertified_certifies_lower env entry opts r hc
   have hevt : ev = t := Option.some.inj (hev.symm.trans ht)
   subst ev
@@ -56,8 +72,27 @@ theorem compileEntrypointCertified_refines
   have he : r.insns = certifiedInsns r.optProg r.entryCert r.helperCerts := by
     rw [hi', hp, hec, hhs]
     exact (Proofs.compileEntrypointCertifiedCore_facts env entry c hcore).2.2.2.2.2.2.2
-  rw [he]
-  exact CertifiedIR.entrypoint_to_certifiedImage_refines hs hl ho hm hg rfl he rfl ha hi hr
+  have hlow : ∃ priv : Input → Ptr → Prop,
+      LowerScratchObs.LowerRefinesOutsideAt priv t.monoProg t.rodata r.rawProg x ∧
+      (∀ addr, priv x addr → x.privateRegion addr) := by
+    rcases hlower with hlegacy | ⟨priv, hscratch, haccess, hprivate⟩
+    · exact ⟨LowerScratchObs.EmptyPrivate,
+        LowerScratchObs.lowerRefines_weaken
+          (LowerEndToEnd.validateLowerProgram_sound _ _ _ _ hlegacy) _ x, fun _ h => False.elim h⟩
+    · exact ⟨priv, LowerABIEndToEnd.validateLowerProgramABI_sound_at _ _ _ _ priv x hv hscratch haccess,
+        hprivate⟩
+  obtain ⟨priv, hl, hprivate⟩ := hlow
+  obtain ⟨y, hy, hrep⟩ := hs x s hi code s' hr
+  have hsep : ∀ addr, (¬ x.privateRegion addr) →
+      ¬ LowerScratchObs.CombinedPrivate priv (fun _ => spillPriv) x addr := by
+    intro addr hv hp
+    exact hp.elim (fun h => hv (hprivate addr h)) (fun h => hv (hspill addr h))
+  obtain ⟨z, hz, hobs, _, _⟩ := LowerScratchObs.compose_validated_lower_and_machine_obs
+    (visible := fun _ addr => ¬ x.privateRegion addr) hsep hl ho hm ha hy
+  refine ⟨checkCertifiedImage_sound r hg, z, ?_, ?_⟩
+  · rwa [he]
+  · apply hrep.transport
+    exact ⟨hobs.1, hobs.2.1, fun addr hv => hobs.2.2 addr (hsep addr hv)⟩
 
 /-! Data reification runs the production compiler. Only checker acceptance enters proofs. -/
 private instance : Lean.ToExpr ByteArray where
@@ -335,7 +370,8 @@ theorem checked_compile_refines (env : Lean.Environment) (opts : CompileOptions)
     (hr : SolanaM.runEntry (LowerTrace.checkedCounter x.ptr) s = (code, s')) :
     CertifiedImage checkedResult.elfBytes checkedResult.insns checkedResult.optProg.rodata ∧
       ∃ z, MachineHalts checkedResult.insns checkedResult.optProg.rodata x z ∧ OutputRep x z code s' :=
-  compileEntrypointCertified_refines env _ opts checkedResult hc rfl checked_correspondence ha hi hr
+  compileEntrypointCertified_refines env _ opts checkedResult hc rfl checked_correspondence
+    (Or.inl checked_frontend.1) ha (fun _ h => h) hi hr
 
 /-- Instantiation of the public compiler theorem on scalar constant success. -/
 theorem constant_compile_refines (env : Lean.Environment) (opts : CompileOptions)
@@ -345,7 +381,8 @@ theorem constant_compile_refines (env : Lean.Environment) (opts : CompileOptions
     (hi : InputRep x s) :
     CertifiedImage constantResult.elfBytes constantResult.insns constantResult.optProg.rodata ∧
       ∃ z, MachineHalts constantResult.insns constantResult.optProg.rodata x z ∧ OutputRep x z 0 s :=
-  compileEntrypointCertified_refines env _ opts constantResult hc rfl constant_correspondence ha hi
+  compileEntrypointCertified_refines env _ opts constantResult hc rfl constant_correspondence
+    (Or.inl constant_frontend.1) ha (fun _ h => h) hi
     (constOkEntry_run x.ptr s)
 
 /-! Non-vacuity of the explicit machine-admissibility premises for the two fixtures. -/

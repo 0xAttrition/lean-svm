@@ -19,8 +19,12 @@
        `OptimizeProofs.validateOptProgram = true` + `validateOptProgram_solana_sound`.
     3. Register allocation & sBPF v3 code generation (`RegAlloc`, `CodeGen`) via
        `validateProgramRefinement = true` + `validateSbpfProgram` + `EquivAsymmetricSvm.checkProgramBytesLoaded`.
-  - Strict mode additionally requires source-bound `LowerTrace.emit` acceptance, carrying
-    `LowerEvidence` and `LowerRefines`. Compatibility leaves translation explicitly unverified.
+  - Strict mode additionally certifies source-bound lowering ABI validation, optimizer validation,
+    machine refinement, and exact ELF bytes bound to their SHA-256 by `strict_certification_evidence`.
+    Full runtime refinement via `CertifiedAdmissibility.strict_runtime_outcome` additionally requires
+    source correspondence, `LowerEvidence.RefinementConditions`, and `RuntimeAdmissibility`.
+    Strict mode replaces conservative static spill pointer analysis with semantic runtime spill admissibility.
+    Compatibility leaves translation explicitly unverified.
   - **Remaining TCB**: Lean `MetaM` LCNF Mono extraction and its connection to source execution.
     Compatibility also trusts production lowering. ELF64 serialization is checked by reading
     back the loadable segments and text section. The external `Svm.Elf.load` and `Svm.verify`
@@ -147,12 +151,15 @@ private def firstFailingStepDiag (funcName : String) (trace : List (OptStep × O
     2. `OptimizeProofs.validateOptProgram = true` (whole-program SSA optimizer soundness)
     3. `ProgramRefinement.validateProgramRefinement = true` (RegAlloc + CodeGen soundness)
     4. ELF header, loadable segment, and `.text` check against an independent re-assembly of the
-       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning. -/
-def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) :
+       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning.
+
+Strict mode discharges spill privacy through explicit runtime admissibility.
+Compatibility retains the conservative static pointer analysis. Both check the call graph. -/
+def compileEntrypointCertifiedCore (env : Environment) (entryName : Name) (checkSpills : Bool := true) :
     Except String CertifiedCompileResult := do
   -- Stage 1: LCNF Mono → SbfIR
   let prog ← lowerEntrypoint env entryName
-  if let some err := validateTraceSpillSafe prog then
+  if let some err := (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) then
     throw err
 
   -- Stage 1b: Post-Lowering Structural & ABI Certification (`certifyLoweredProg`)
@@ -387,7 +394,8 @@ theorem compileEntrypoint_deterministic (env : Lean.Environment) (entryName : Le
 theorem compileEntrypointCertifiedCore_facts
     (env : Lean.Environment) (entryName : Lean.Name)
     (r : CertifiedCompileResult)
-    (h : compileEntrypointCertifiedCore env entryName = .ok r) :
+    {checkSpills : Bool}
+    (h : compileEntrypointCertifiedCore env entryName checkSpills = .ok r) :
     (OptimizeProofs.certifyLoweredProg r.rawProg = true ∧
     OptimizeProofs.validateOptProgram r.rawProg r.optProg r.optCert = true ∧
     ProgramRefinement.validateProgramRefinement r.optProg r.entryCert r.helperCerts = true ∧
@@ -416,8 +424,8 @@ theorem compileEntrypointCertifiedCore_facts
   | ok prog =>
     rw [hLow] at h
     dsimp only at h
-    have hSafe : validateTraceSpillSafe prog = none := by
-      cases hs : validateTraceSpillSafe prog with
+    have hSafe : (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) = none := by
+      cases hs : (if checkSpills then validateTraceSpillSafe prog else checkCallGraph prog) with
       | some _ =>
         rw [hs] at h
         cases h

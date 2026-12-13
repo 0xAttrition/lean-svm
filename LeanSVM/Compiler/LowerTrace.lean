@@ -4,7 +4,7 @@
 -/
 import LeanSVM.Compiler.Lower
 import LeanSVM.Compiler.LowerExtract
-import LeanSVM.Compiler.LowerEndToEnd
+import LeanSVM.Compiler.LowerABIEndToEnd
 import LeanSVM.Compiler.LowerHelperABI
 import LeanSVM.Compiler.Driver
 
@@ -453,13 +453,13 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
 def emit (env : Lean.Environment) (entry : Lean.Name) (p : Program) : Except String LowerEvidence := do
   let (m, ro) ← LowerExtract.extractForLower env entry
   let ev ← emitRaw entry p m ro
-  if validateLowerProgram ev.monoProg ev.rodata p ev.lowerCert then return ev
+  if LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert then return ev
   else throw "replayed lowering certificate rejected"
 
 /-- Successful emission always passes the independent checker. -/
 theorem emit_valid (env : Lean.Environment) (entry : Lean.Name) (p : Program)
     (ev : LowerEvidence) (h : emit env entry p = .ok ev) :
-    validateLowerProgram ev.monoProg ev.rodata p ev.lowerCert = true := by
+    LowerABIEndToEnd.validateLowerProgramABI ev.monoProg ev.rodata p ev.lowerCert = true := by
   unfold emit at h
   cases hx : LowerExtract.extractForLower env entry with
   | error msg => simp [hx, bind, Except.bind] at h
