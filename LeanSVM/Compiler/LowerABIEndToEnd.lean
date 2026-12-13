@@ -1,5 +1,6 @@
 import LeanSVM.Compiler.LowerABIFrames
 import LeanSVM.Compiler.LowerTailWrapper
+import LeanSVM.Compiler.LowerScalarJoin
 
 /-!
 ABI whole-program composition with explicit reachable scratch ownership.
@@ -6052,7 +6053,7 @@ def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
       (LowerInline.checkInline ctx n || LowerInline.checkTailCall ctx n ||
       LowerInline.checkInlineRet ctx n || InlineLift.checkInlineRet ctx n ||
       ScopedInlineLift.checkInlineBody ctx n || ScopedInlineLift.checkInlineLoopEntry ctx n ||
-      LowerTailWrapper.checkTailWrapper ctx n)
+      LowerTailWrapper.checkTailWrapper ctx n || LowerScalarJoin.checkScalarJoinReturn ctx n)
   | .helperCall => checkScalarizedOkResume ctx n || checkScalarHelperPrefix ctx n || checkFallibleCall ctx n
   | .helperRet => LowerHelpers.checkHelperReturn ctx n
   | .argPack => checkArgPack ctx n
@@ -6615,7 +6616,8 @@ def checkABICore (ctx : LowerCtx) (n : LowerNode)
     | .rodata => OrdinaryLift.Rodata.checkRodataGet ctx n
     | .syscall => OrdinaryLift.Effects.check ctx n
     | .inline => InlineLift.checkInline ctx n || InlineLift.checkTailCall ctx n ||
-        InlineLift.checkInlineRet ctx n || LowerTailWrapper.checkTailWrapper ctx n
+        InlineLift.checkInlineRet ctx n || LowerTailWrapper.checkTailWrapper ctx n ||
+        LowerScalarJoin.checkScalarJoinReturn ctx n
     | _ => false
 
 theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
@@ -6687,16 +6689,19 @@ theorem checkABICore_sound (ctx : LowerCtx) (n : LowerNode)
     exact ordinary_simulation (OrdinaryLift.Effects.sound ctx n
       (by simpa [checkABICore, hr] using h))
   | inline =>
-    have hc : ((InlineLift.checkInline ctx n || InlineLift.checkTailCall ctx n) ||
-        InlineLift.checkInlineRet ctx n) || LowerTailWrapper.checkTailWrapper ctx n = true := by
+    have hc : (((InlineLift.checkInline ctx n || InlineLift.checkTailCall ctx n) ||
+        InlineLift.checkInlineRet ctx n) || LowerTailWrapper.checkTailWrapper ctx n) ||
+        LowerScalarJoin.checkScalarJoinReturn ctx n = true := by
       simpa [checkABICore, hr] using h
-    obtain hprev | htw := Bool.or_eq_true_iff.mp hc
-    · obtain hentry | hret := Bool.or_eq_true_iff.mp hprev
-      · obtain hi | ht := Bool.or_eq_true_iff.mp hentry
-        · exact InlineLift.checkInline_sound ctx n hi
-        · exact InlineLift.checkInlineLoopBackEdge_sound ctx n ht
-      · exact InlineLift.checkInlineLoopExit_sound ctx n hkind hret
-    · exact LowerTailWrapper.checkTailWrapper_sound ctx n htw
+    obtain hprev | hsj := Bool.or_eq_true_iff.mp hc
+    · obtain hprev2 | htw := Bool.or_eq_true_iff.mp hprev
+      · obtain hentry | hret := Bool.or_eq_true_iff.mp hprev2
+        · obtain hi | ht := Bool.or_eq_true_iff.mp hentry
+          · exact InlineLift.checkInline_sound ctx n hi
+          · exact InlineLift.checkInlineLoopBackEdge_sound ctx n ht
+        · exact InlineLift.checkInlineLoopExit_sound ctx n hkind hret
+      · exact LowerTailWrapper.checkTailWrapper_sound ctx n htw
+    · exact LowerScalarJoin.checkScalarJoinReturn_sound ctx n hsj
   | _ => simp [checkABICore, hr] at h
 
 /-- The ABI continuation includes facts about the actual operational stack. -/

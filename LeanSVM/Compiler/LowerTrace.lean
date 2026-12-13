@@ -276,6 +276,8 @@ private structure ReplayState where
   regFacts : LowerRegFacts.RegFactsCert := []
   inlineResumes : List (Nat × IRLoc) := []
   boolResumes : List Nat := []
+  noScalarJoinLocs : List IRLoc := []
+  usedScalarJoinLocs : List IRLoc := []
   failedTailCalls : List (Lean.Name × IRLoc) := []
 
 private abbrev ReplayM := EStateM String ReplayState
@@ -794,17 +796,42 @@ private def replay (source : MonoProgram) (p : Program) :
                       let n ← requireSome "missing tail replay node" ctx.cert.nodes[id]?
                       unless LowerInline.checkTailCall ctx n do throw "replay tail call rejected"
                       return id
-            let id ← node code loc vars .inline kont jpMap depth reuse
-            let resumeId ← node body loc [] .ret kont [] depth
-            if hasBoolCtorReturn [] [] 64 decl.body then
-              modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
-            let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
-            let params := decl.params.zip reps
-            let callee ← replay source p fuel decl.body loc params [] (.direct (some (resumeId, dst))) depth none
-            link id [callee]
-            let resume ← inlineCaptures source p probe resumeId dst vars
-            let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
-            return id
+            let runInline : ReplayM Nat := do
+              let id ← node code loc vars .inline kont jpMap depth reuse
+              let resumeId ← node body loc [] .ret kont [] depth
+              if hasBoolCtorReturn [] [] 64 decl.body then
+                modify fun st => { st with boolResumes := resumeId :: st.boolResumes }
+              let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
+              let params := decl.params.zip reps
+              let callee ← replay source p fuel decl.body loc params [] (.direct (some (resumeId, dst))) depth none
+              link id [callee]
+              let resume ← inlineCaptures source p probe resumeId dst vars
+              let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
+              return id
+            let saved ← get
+            match EStateM.run runInline saved with
+            | .ok id next =>
+              set next
+              return id
+            | .error msg failed =>
+              let addedCount := failed.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
+              if addedCount > 0 then
+                let newLocs := failed.usedScalarJoinLocs.take addedCount
+                let retryState := { saved with noScalarJoinLocs := newLocs ++ saved.noScalarJoinLocs }
+                match EStateM.run runInline retryState with
+                | .ok id next =>
+                  set next
+                  return id
+                | .error msg2 failed2 =>
+                  if failed2.progress > failed.progress then
+                    set failed2
+                    throw msg2
+                  else
+                    set failed
+                    throw msg
+              else
+                set failed
+                throw msg
       if let .app fn _ := rhs then
         if let some _ := LowerArithmetic.arithTable.find? (fun t => t.1 == fn) then
           let blk ← blockAt p loc
@@ -988,9 +1015,16 @@ private def replay (source : MonoProgram) (p : Program) :
       match kont with
       | .direct (some (resumeId, dst)) =>
         let rep ← requireSome "missing replay return value" (vars.lookup? v)
-        let wantsBool := resumeId ∈ (← get).boolResumes
-        let (resumeLoc, resumeRep) :=
-          (joinedResume p (← get).regFacts loc rep wantsBool).getD (loc, rep)
+        let st ← get
+        let wantsBool := resumeId ∈ st.boolResumes
+        let (resumeLoc, resumeRep) ←
+          if !(loc ∈ st.noScalarJoinLocs) then
+            match LowerScalarJoin.scalarJoin? p loc rep with
+            | some res =>
+              modify fun s => { s with usedScalarJoinLocs := loc :: s.usedScalarJoinLocs }
+              pure res
+            | none => pure ((joinedResume p st.regFacts loc rep wantsBool).getD (loc, rep))
+          else pure ((joinedResume p st.regFacts loc rep wantsBool).getD (loc, rep))
         inlineReturn resumeId dst resumeLoc resumeRep
         let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
