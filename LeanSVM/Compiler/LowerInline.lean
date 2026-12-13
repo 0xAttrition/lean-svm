@@ -41,6 +41,7 @@ mutual
 def savedRegs (keep : VReg → Bool) : VarRep → Bool
   | .reg r | .boolReg r => keep r
   | .joinedStep tag payload => keep tag && keep payload
+  | .joinedPair tag v1 v2 => keep tag && keep v1 && keep v2
   | .ctorTag _ fs => savedFields keep fs
   | .constScalar _ | .constNat _ | .erased => true
 
@@ -70,6 +71,11 @@ theorem savedRegs_matches {keep : VReg → Bool} {a b : IRState}
     intro v hs hm
     obtain ⟨ht, hp⟩ := Bool.and_eq_true_iff.mp hs
     simpa only [VarRep.Matches, he tag ht, he payload hp] using hm
+  case joinedPair tag v1 v2 =>
+    intro v hs hm
+    obtain ⟨h1, h2⟩ := Bool.and_eq_true_iff.mp hs
+    obtain ⟨ht, hv1⟩ := Bool.and_eq_true_iff.mp h1
+    simpa only [VarRep.Matches, he tag ht, he v1 hv1, he v2 h2] using hm
   all_goals intros
   all_goals rename_i v hs hm
   all_goals cases v
@@ -850,6 +856,7 @@ theorem checkTailParams_getElem {cm sm : VarMap} {ps : List MonoVar}
               | boolReg _ => simp [hl] at h
               | erased => simp [hl] at h
               | joinedStep _ _ => simp [hl] at h
+              | joinedPair _ _ _ => simp [hl] at h
               | ctorTag a2 a3 => simp [hl] at h
           | succ i =>
             simp only [List.getElem?_cons_succ] at hpi hai hphi hii

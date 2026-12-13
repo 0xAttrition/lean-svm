@@ -466,6 +466,7 @@ mutual
 /-- Structurally recursive (kernel-reducible) variant of `avoids`. -/
 def avoidsB (r : VReg) : VarRep → Bool
   | .joinedStep t p => r != t && r != p
+  | .joinedPair t x y => r != t && r != x && r != y
   | .reg s | .boolReg s => r != s
   | .ctorTag _ fs => avoidsListB r fs
   | _ => true

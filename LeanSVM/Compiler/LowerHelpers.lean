@@ -100,6 +100,7 @@ theorem payloadReturn_sound {boolMode facts rep r st v}
   | constNat _ => simp [checkPayloadReturn] at hc
   | erased => simp [checkPayloadReturn] at hc
   | joinedStep _ _ => simp [checkPayloadReturn] at hc
+  | joinedPair _ _ _ => simp [checkPayloadReturn] at hc
 
 /- Scalarized successful steps retain their erased state field. -/
 def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg)
@@ -293,6 +294,7 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
           | constNat => simp [hr] at hvp
           | boolReg => simp [hr] at hvp
           | joinedStep => simp [hr] at hvp
+          | joinedPair => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
           exact JpEnvRel.nil _ _ _

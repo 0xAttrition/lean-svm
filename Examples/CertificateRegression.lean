@@ -351,8 +351,8 @@ theorem noop_reproducible : noopData.2 = noopResult := rfl
 theorem noop_accepted : canIssue noopResult = true := by
   simp only [canIssue, noop_shape.2.2.2, ↓reduceIte, noop_shape.2.2.1, ofResult]
   have hl : LowerABIEndToEnd.validateLowerProgramABI noopEvidence.monoProg noopEvidence.rodata
-      noopResult.rawProg noopEvidence.lowerCert = true :=
-    Bool.or_eq_true_iff.mpr (Or.inl noop_checks.1)
+      noopResult.rawProg noopEvidence.lowerCert = true := by
+    decide +kernel
   rw [hl, noop_checks.2.1, noop_checks.2.2.1, noop_checks.2.2.2, ← noop_emits]
   decide +kernel
 

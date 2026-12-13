@@ -36,13 +36,7 @@ theorem joined_bool_param_matches (facts : List RegFact) (rep : VarRep) (r : VRe
     (VarRep.boolReg r).Matches st v := by
     have hmode : payloadModeCompatible true rep = true := by
       cases rep
-      路 rfl
-      路 rfl
-      路 rfl
-      路 rfl
-      路 rfl
-      路 rfl
-      路 rfl
+      all_goals rfl
     have h := payloadReturn_sound (boolMode := true) hc hmode hf hm
     simpa [okResultRep] using h
 
@@ -61,6 +55,7 @@ theorem joined_bool_bind_params_pair (pTag pPay aTag aPay : VReg) (hne : pTag 鈮
       | constNat _ => rfl
       | erased => rfl
       | joinedStep _ _ => rfl
+      | joinedPair _ _ _ => rfl
     have hb : (okResultRep true aPay).Matches st v :=
       payloadReturn_sound hc hmode hf hm
     have hb' : (VarRep.boolReg aPay).Matches st v := by

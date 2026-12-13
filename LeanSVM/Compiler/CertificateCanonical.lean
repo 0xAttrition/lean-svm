@@ -252,6 +252,7 @@ private def varRep : VarRep → Bytes
   | .erased => [3]
   | .ctorTag t fs => tagged 4 [nat t, varReps fs]
   | .joinedStep t p => tagged 5 [nat t, nat p]
+  | .joinedPair t x y => tagged 7 [nat t, nat x, nat y]
 private def varReps : List VarRep → Bytes
   | [] => [0]
   | f :: fs => tagged 1 [varRep f, varReps fs]

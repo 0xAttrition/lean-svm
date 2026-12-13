@@ -578,6 +578,7 @@ mutual
 /-- Kernel-reducible twin of `LowerValue.avoids` (the original is well-founded, hence opaque). -/
 def avK (r : VReg) : VarRep → Bool
   | .joinedStep t p => r != t && r != p
+  | .joinedPair t x y => r != t && r != x && r != y
   | .reg s | .boolReg s => r != s
   | .ctorTag _ fs => avKs r fs
   | _ => true

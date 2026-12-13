@@ -203,6 +203,38 @@ theorem nested_caller_owned_jump_fallback_accepted :
       | .error _ => false) = true := by
   decide +kernel
 
+/-- Regression: inner branching helper requires scalarJoin into `bb3`, while an outer
+    inline identity wrapper precedes a caller-owned `.jp`/`.jmp` from `bb3` to `bb4`.
+    Selective fallback must preserve the required inner joins and suppress only `bb3`. -/
+def mixedScalarJoinCallerJumpSource : MonoProgram :=
+  ⟨`entry, [
+    ⟨`entry, [0],
+      .letBind 1 (.app `outerId [.var 0])
+        (.jp 2 [3] (.ret 3) (.jmp 2 [.var 1]))⟩,
+    ⟨`outerId, [4], .letBind 5 (.app `branchHelper [.var 4]) (.ret 5)⟩,
+    ⟨`branchHelper, [6],
+      .cases 6 [(0, [], .letBind 7 (.atom (.lit (.uint64 10))) (.ret 7))]
+        (some (.letBind 8 (.atom (.lit (.uint64 20))) (.ret 8)))⟩]⟩
+
+def mixedScalarJoinCallerJumpTarget : Program :=
+  { entry := { name := "entry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 1 10], term := .jmp 3 #[1] },
+      { id := 2, stmts := #[.constImm 2 20], term := .jmp 3 #[2] },
+      { id := 3, params := #[3], term := .jmp 4 #[3] },
+      { id := 4, params := #[4], term := .ret 4 }] }
+    helpers := #[]
+    rodata := ByteArray.empty }
+
+theorem mixed_scalar_join_caller_jump_accepted :
+    (match LowerTrace.emitRaw mixedScalarJoinCallerJumpSource.entry mixedScalarJoinCallerJumpTarget
+        mixedScalarJoinCallerJumpSource [] false with
+      | .ok ev =>
+        validateLowerProgramABI mixedScalarJoinCallerJumpSource []
+          mixedScalarJoinCallerJumpTarget ev.lowerCert .exactHost
+      | .error _ => false) = true := by
+  decide +kernel
+
 end LeanSVM.Compiler.LowerTraceScalarJoinRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceScalarJoinRegression."

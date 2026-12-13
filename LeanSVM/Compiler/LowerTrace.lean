@@ -146,8 +146,9 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
           return (.layout, rep, advance loc 1)
     if args.isEmpty && tag ≤ 1 && (kont.site.isSome || loc.helperLabel?.isSome) &&
         returnsBoolPayloadDeep dst 16 body then
-      if let .constImm r w :: _ := ss then
-        if w == UInt64.ofNat tag then
+      if let .constImm r w :: rest := ss then
+        if w == UInt64.ofNat tag &&
+            !(loc.helperLabel?.isNone && rest.isEmpty && blk.term == .ret r) then
           return (.layout, .boolReg r, advance loc 1)
     return (.layout, rep, loc)
   | .proj idx src =>
@@ -503,6 +504,19 @@ private def joinedResume (p : Program) (facts : LowerRegFacts.RegFactsCert)
               .ctorTag k [LowerHelpers.okResultRep boolMode payload, .erased])
   some (⟨loc.helperLabel?, tgt, 0⟩, .joinedStep tag payload)
 
+/-- Recognize either arm of a 3-register pair-valued inline return join. -/
+private def pairJoinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option (IRLoc × VarRep) :=
+  match LowerPairJoinReturn.pairOkArm? p loc rep with
+  | some arm =>
+    some (⟨loc.helperLabel?, arm.hdr.joinBlk, 0⟩,
+      .joinedPair arm.hdr.tagParam arm.hdr.val1Param arm.hdr.val2Param)
+  | none =>
+    match LowerPairJoinReturn.pairErrArm? p loc rep with
+    | some arm =>
+      some (⟨loc.helperLabel?, arm.hdr.joinBlk, 0⟩,
+        .joinedPair arm.hdr.tagParam arm.hdr.val1Param arm.hdr.val2Param)
+    | none => none
+
 /-- Prioritize join destinations with actual incoming IR edges. Preserve block order. -/
 def joinCandidates (f : Func) (arity : Nat) : List Block :=
   let incoming := f.blocks.toList.flatMap (fun b => b.term.succs.toList)
@@ -546,6 +560,7 @@ private def incomingJoinMask (j : MonoVar) (exact : Bool) :
       | .proj idx src => match vars.lookup? src with
         | some (.ctorTag _ fs) => fs[idx]?
         | some (.joinedStep _ _) => if idx == 1 then some .erased else none
+        | some (.joinedPair _ _ _) => if idx == 1 then some .erased else none
         | _ => none
       | .app fn _ => primitiveJoinLayout fn
       | _ => none
@@ -555,10 +570,13 @@ private def incomingJoinMask (j : MonoVar) (exact : Bool) :
     incomingJoinMask j exact fuel vars jb <|>
       if k == j then none else incomingJoinMask j exact fuel vars body
   | fuel + 1, vars, .cases discr alts dflt =>
-    let arms := alts.findSome? fun (_, ps, body) =>
+    let arms := alts.findSome? fun (ctor, ps, body) =>
       let fields := match vars.lookup? discr with
         | some (.ctorTag _ fs) => fs
         | some (.joinedStep _ payload) => [.reg payload, .erased]
+        | some (.joinedPair _ v1 v2) =>
+          if ctor == 0 then [.ctorTag LowerSource.pairTag [.reg v1, .reg v2], .erased]
+          else [.reg v1, .erased]
         | _ => []
       let armVars := ps.zip fields ++ vars.filter (fun q => !ps.contains q.1)
       incomingJoinMask j exact fuel armVars body
@@ -817,18 +835,22 @@ private def replay (source : MonoProgram) (p : Program) :
               let addedCount := failed.usedScalarJoinLocs.length - saved.usedScalarJoinLocs.length
               if addedCount > 0 then
                 let newLocs := failed.usedScalarJoinLocs.take addedCount
-                let retryState := { saved with noScalarJoinLocs := newLocs ++ saved.noScalarJoinLocs }
-                match EStateM.run runInline retryState with
-                | .ok id next =>
-                  set next
-                  return id
-                | .error msg2 failed2 =>
-                  if failed2.progress > failed.progress then
-                    set failed2
-                    throw msg2
-                  else
-                    set failed
-                    throw msg
+                let candidates := (newLocs.map fun l => [l]) ++
+                  (if newLocs.length > 1 then [newLocs] else [])
+                let mut bestMsg := msg
+                let mut bestSt := failed
+                for drop in candidates do
+                  let retryState := { saved with noScalarJoinLocs := drop ++ saved.noScalarJoinLocs }
+                  match EStateM.run runInline retryState with
+                  | .ok id next =>
+                    set next
+                    return id
+                  | .error msg2 failed2 =>
+                    if failed2.progress > bestSt.progress then
+                      bestMsg := msg2
+                      bestSt := failed2
+                set bestSt
+                throw bestMsg
               else
                 set failed
                 throw msg
@@ -949,6 +971,25 @@ private def replay (source : MonoProgram) (p : Program) :
           succs := succs ++ [arm]
         link id succs
         return id
+      | some (.joinedPair tag v1 v2) =>
+        let blk ← blockAt p loc
+        let .brCmpImm .eq r imm ok ys err ns := blk.term
+          | throw s!"missing joined pair replay branch at {loc.helperLabel?}:{loc.blockId}:{loc.stmtIdx}"
+        unless r == tag && imm == 0 && ys.isEmpty && ns.isEmpty do
+          throw "invalid joined pair replay branch"
+        let mut succs := []
+        for (ctor, tgt, reps) in ([
+            (0, ok, [VarRep.ctorTag LowerSource.pairTag [.reg v1, .reg v2], VarRep.erased]),
+            (1, err, [VarRep.reg v1, VarRep.erased])] : List (Nat × BlockId × List VarRep)) do
+          let some (_, ps, body) := alts.find? (fun a => a.1 == ctor)
+            | throw "missing joined pair replay alternative"
+          unless ps.length == 2 do throw "joined pair replay field arity"
+          let fields := ps.zip reps
+          let armVars := fields ++ vars.filter (fun q => !ps.contains q.1)
+          let arm ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
+          succs := succs ++ [arm]
+        link id succs
+        return id
       | some (.reg r) | some (.boolReg r) =>
         let blk ← blockAt p loc
         if let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term then
@@ -1023,8 +1064,12 @@ private def replay (source : MonoProgram) (p : Program) :
             | some res =>
               modify fun s => { s with usedScalarJoinLocs := loc :: s.usedScalarJoinLocs }
               pure res
-            | none => pure ((joinedResume p st.regFacts loc rep wantsBool).getD (loc, rep))
-          else pure ((joinedResume p st.regFacts loc rep wantsBool).getD (loc, rep))
+            | none =>
+              pure ((joinedResume p st.regFacts loc rep wantsBool <|>
+                pairJoinedResume p loc rep).getD (loc, rep))
+          else
+            pure ((joinedResume p st.regFacts loc rep wantsBool <|>
+              pairJoinedResume p loc rep).getD (loc, rep))
         inlineReturn resumeId dst resumeLoc resumeRep
         let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
@@ -1034,7 +1079,8 @@ private def replay (source : MonoProgram) (p : Program) :
           let rep ← requireSome "missing replay loop return" (vars.lookup? v)
           let wantsBool := resumeId ∈ (← get).boolResumes
           let (resumeLoc, resumeRep) :=
-            (joinedResume p (← get).regFacts loc rep wantsBool).getD (loc, rep)
+            (joinedResume p (← get).regFacts loc rep wantsBool <|>
+              pairJoinedResume p loc rep).getD (loc, rep)
           inlineReturn resumeId dst resumeLoc resumeRep
         node code loc vars .inline kont jpMap depth reuse
       | _ =>

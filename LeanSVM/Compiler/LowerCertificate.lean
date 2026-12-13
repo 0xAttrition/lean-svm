@@ -39,6 +39,8 @@ inductive VarRep where
   | boolReg (r : VReg)
   /-- Zero selects ok, nonzero selects err. Both carry a scalar payload and an erased state. -/
   | joinedStep (tag payload : VReg)
+  /-- Zero selects ok with pair `(v1, v2)`, nonzero selects err with scalar `v1`. -/
+  | joinedPair (tag v1 v2 : VReg)
   | constScalar (v : UInt64)
   | constNat (n : Nat)
   | erased
@@ -169,6 +171,11 @@ mutual
 def VarRep.Matches (st : IRState) : VarRep → MonoVal → Prop
   | .joinedStep tag payload, v =>
     v = .ctor (if st.vregs tag = 0 then 0 else 1) [.scalar (st.vregs payload), .erased]
+  | .joinedPair tag v1 v2, v =>
+    if st.vregs tag = 0 then
+      v = .ctor 0 [.ctor LowerSource.pairTag [.scalar (st.vregs v1), .scalar (st.vregs v2)], .erased]
+    else
+      v = .ctor 1 [.scalar (st.vregs v1), .erased]
   | .boolReg r, .scalar v => st.vregs r = v ∧ (v = 0 ∨ v = 1)
   | .boolReg r, .ctor t fs => fs = [] ∧ t ≤ 1 ∧ st.vregs r = UInt64.ofNat t
   | .reg r, .scalar v => st.vregs r = v
@@ -212,6 +219,7 @@ mutual
 /-- Registers recursively occurring in constructor representations must also survive. -/
 def avoids (r : VReg) : VarRep → Bool
   | .joinedStep tag payload => r != tag && r != payload
+  | .joinedPair tag v1 v2 => r != tag && r != v1 && r != v2
   | .reg s | .boolReg s => r != s
   | .ctorTag _ fs => avoidsFields r fs
   | _ => true

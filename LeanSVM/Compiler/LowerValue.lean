@@ -13,6 +13,7 @@ open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerCertificate
 mutual
 private def repEq : VarRep → VarRep → Bool
   | .joinedStep a b, .joinedStep c d => a == c && b == d
+  | .joinedPair a b c, .joinedPair d e f => a == d && b == e && c == f
   | .reg a, .reg b => a == b
   | .boolReg a, .boolReg b => a == b
   | .constScalar a, .constScalar b => a == b
@@ -32,7 +33,7 @@ theorem rep_beq (a : VarRep) : ∀ b, repEq a b = true ↔ a = b := by
   all_goals intros
   all_goals rename_i b
   all_goals cases b
-  all_goals simp_all [repEq, repsEq]
+  all_goals simp_all [repEq, repsEq, and_assoc]
 
 local instance : LawfulBEq VarRep where
   eq_of_beq := (rep_beq _ _).mp
@@ -199,6 +200,9 @@ theorem matches_write (r : VReg) (w : UInt64) (st : IRState) (rep : VarRep) :
   case joinedStep t p v ha hm =>
     have hn : r ≠ t ∧ r ≠ p := by simpa [avoids] using ha
     simpa [VarRep.Matches, IRState.setVReg, Ne.symm hn.1, Ne.symm hn.2] using hm
+  case joinedPair t x y v ha hm =>
+    have hn : r ≠ t ∧ r ≠ x ∧ r ≠ y := by simpa [avoids, Bool.and_eq_true, and_assoc] using ha
+    simpa [VarRep.Matches, IRState.setVReg, Ne.symm hn.1, Ne.symm hn.2.1, Ne.symm hn.2.2] using hm
   case boolReg s v ha hm =>
     cases v
     all_goals simp_all [avoids, VarRep.Matches, IRState.setVReg, Ne.symm]
