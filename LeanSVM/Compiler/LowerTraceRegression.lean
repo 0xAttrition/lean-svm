@@ -3354,6 +3354,79 @@ theorem outlined_bool_validated :
 
 end Step98f3a
 
+namespace Step98f3c
+
+/-- Arm 0 jumps to join `10` from an inner join `11` whose parameter `4` is statically unknown
+    to `incomingJoinMask` (`atomRep vars (.var 4) = none`), while arm 1 jumps with known
+    `[reg, reg, erased]`. Exact-first `incomingJoinMask` skips arm 0, recovers `[false, false, true]`
+    from arm 1, and matches the 2-param IR join block `3`. -/
+def unknownFirstSource : MonoProgram :=
+  ⟨`unknownFirst, [
+    ⟨`unknownFirst, [0],
+      .jp 10 [20, 21, 22]
+        (.letBind 30 (.app `UInt64.add [.var 20, .var 21]) (.ret 30))
+        (.letBind 2 (.app `UInt64.decEq [.var 0, .var 0])
+          (.cases 2
+            [(0, [],
+              .jp 11 [4]
+                (.jmp 10 [.var 0, .var 0, .var 4])
+                (.jmp 11 [.erased])),
+             (1, [],
+              .jmp 10 [.var 0, .var 0, .erased])]
+            none))⟩]⟩
+
+def unknownFirstTarget : Program :=
+  { entry := { name := "unknownFirst", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.cmp .eq 2 0 0],
+        term := .brCmpImm .eq 2 0 1 #[] 2 #[] },
+      { id := 1, term := .jmp 4 #[] },
+      { id := 2, term := .jmp 3 #[0, 0] },
+      { id := 3, params := #[10, 11], stmts := #[.binOp .add64 12 10 11], term := .ret 12 },
+      { id := 4, term := .jmp 3 #[0, 0] }] },
+    helpers := #[],
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98f3c_unknown_first_evidence" : term => do
+  match LowerTrace.emitRaw unknownFirstSource.entry unknownFirstTarget unknownFirstSource [] with
+  | .error msg => throwError "Step98f3c unknown-first erased join replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def unknownFirstEvidence : LowerEvidence := step98f3c_unknown_first_evidence
+
+theorem unknown_first_replay :
+    LowerTrace.emitRaw unknownFirstSource.entry unknownFirstTarget unknownFirstSource [] =
+      .ok unknownFirstEvidence := by
+  kernel_refl_before
+
+theorem later_erased_join_accepted :
+    LowerABIEndToEnd.validateLowerProgramABI unknownFirstSource [] unknownFirstTarget
+      unknownFirstEvidence.lowerCert .exactHost = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI unknownFirstSource [] unknownFirstTarget
+      unknownFirstEvidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+/-- Negative test: isolating `LowerControl.checkJmp` on both incoming jump nodes to join `10`
+    confirms the original erased third arg is accepted (`true`) while substituting a live
+    register (`.var 0`) for the erased third arg is rejected (`false`). -/
+theorem live_erased_join_rejected :
+    (let ctx : LowerCtx :=
+      ⟨unknownFirstSource, [], unknownFirstTarget, unknownFirstEvidence.lowerCert⟩
+    let jmps := ctx.cert.nodes.toList.filter fun n =>
+      match n.srcCode with
+      | .jmp 10 _ => true
+      | _ => false
+    jmps.length == 2 &&
+    jmps.all fun n =>
+      match n.srcCode with
+      | .jmp 10 args =>
+        LowerControl.checkJmp ctx n 10 args &&
+        !LowerControl.checkJmp ctx n 10 [.var 0, .var 0, .var 0]
+      | _ => false) = true := by
+  decide +kernel
+
+end Step98f3c
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -3586,3 +3659,6 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2eZeroStep.replay_zero_step
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2eZeroStep.masked_zero_step_accepted
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2eZeroStep.unmasked_zero_step_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3c.unknown_first_replay
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3c.later_erased_join_accepted
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3c.live_erased_join_rejected

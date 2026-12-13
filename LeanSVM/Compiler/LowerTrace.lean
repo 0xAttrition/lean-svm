@@ -592,8 +592,11 @@ private def primitiveJoinLayout (fn : Lean.Name) : Option VarRep :=
   else none
 
 /-- Infer a source-order erasure mask from an incoming jump, following static aliases and fields.
-    Unknown values remain live. The checker independently verifies every incoming edge. -/
-private def incomingJoinMask (j : MonoVar) : Nat → VarMap → MonoCode → Option (List Bool)
+    When `exact` is true, require every jump argument representation to be known so an earlier
+    arm with unknown representations does not hide a later erased argument. The checker
+    independently verifies every incoming edge. -/
+private def incomingJoinMask (j : MonoVar) (exact : Bool) :
+    Nat → VarMap → MonoCode → Option (List Bool)
   | 0, _, _ => none
   | fuel + 1, vars, .letBind dst rhs body =>
     let rep : Option VarRep := match rhs with
@@ -607,9 +610,10 @@ private def incomingJoinMask (j : MonoVar) : Nat → VarMap → MonoCode → Opt
       | .app fn _ => primitiveJoinLayout fn
       | _ => none
     let saved := vars.filter (fun q => q.1 != dst)
-    incomingJoinMask j fuel (rep.toList.map (dst, ·) ++ saved) body
+    incomingJoinMask j exact fuel (rep.toList.map (dst, ·) ++ saved) body
   | fuel + 1, vars, .jp k _ jb body =>
-    incomingJoinMask j fuel vars jb <|> if k == j then none else incomingJoinMask j fuel vars body
+    incomingJoinMask j exact fuel vars jb <|>
+      if k == j then none else incomingJoinMask j exact fuel vars body
   | fuel + 1, vars, .cases discr alts dflt =>
     let arms := alts.findSome? fun (_, ps, body) =>
       let fields := match vars.lookup? discr with
@@ -617,10 +621,13 @@ private def incomingJoinMask (j : MonoVar) : Nat → VarMap → MonoCode → Opt
         | some (.joinedStep _ payload) => [.reg payload, .erased]
         | _ => []
       let armVars := ps.zip fields ++ vars.filter (fun q => !ps.contains q.1)
-      incomingJoinMask j fuel armVars body
-    arms <|> dflt.bind (incomingJoinMask j fuel vars)
+      incomingJoinMask j exact fuel armVars body
+    arms <|> dflt.bind (incomingJoinMask j exact fuel vars)
   | _ + 1, vars, .jmp k args =>
-    if k == j then some (args.map fun a => (atomRep vars a).toOption == some .erased) else none
+    if k == j then
+      if exact then args.mapM fun a => (atomRep vars a).toOption.map (· == .erased)
+      else some (args.map fun a => (atomRep vars a).toOption == some .erased)
+    else none
   | _ + 1, _, _ => none
 
 /-- Assign registers only to live source positions, rejecting any leftover or missing slot. -/
@@ -959,7 +966,7 @@ private def replay (source : MonoProgram) (p : Program) :
     | .jp j ps jb body =>
       let id := reserved
       let f ← requireSome "missing replay join function" (loc.func? p)
-      let mask := incomingJoinMask j 512 vars body
+      let mask := incomingJoinMask j true 512 vars body <|> incomingJoinMask j false 512 vars body
       let liveArity := mask.map (fun bs => bs.count false)
       let prune := (← get).pruneJoins && usesJoin j 512 body
       let ordered (arity : Nat) : List Block :=
