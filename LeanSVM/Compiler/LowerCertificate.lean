@@ -258,6 +258,157 @@ theorem InlineFuture.of_segs {p a b} (h : IRSegs p a b) : InlineFuture p a b :=
   | .refl c => .refl c
   | .step hs tail => .step hs (InlineFuture.of_segs tail)
 
+/-- A static resume location matches the cursor after any incoming parameter writes. -/
+def IRLoc.AtCursor (loc : IRLoc) (p : Program) (c : IRCursor) : Prop :=
+  loc.func? p = some c.func ∧ c.bid = loc.blockId ∧
+    ∃ blk, findBlock? c.func.blocks.toList c.bid = some blk ∧
+      c.stmts = blk.stmts.toList.drop loc.stmtIdx
+
+/-- Execution in one register scope stops on first reaching the matching resume cursor.
+A jump into the resume block still executes its incoming parameter writes. -/
+inductive InlineFutureTo (p : Program) (resume : IRLoc) : IRCursor → IRCursor → Prop
+  | refl (c) : InlineFutureTo p resume c c
+  | step {a b c} : ¬ resume.AtCursor p a → IRStep p a b →
+      InlineFutureTo p resume b c → InlineFutureTo p resume a c
+  | call {c dst lbl args rest rv mem host} :
+      ¬ resume.AtCursor p c → c.stmts = .call dst lbl args :: rest →
+      InlineFutureTo p resume c
+        { c with stmts := rest, st := hostResult c.st dst rv mem, env := host }
+  | trans {a b c} : InlineFutureTo p resume a b → InlineFutureTo p resume b c →
+      InlineFutureTo p resume a c
+
+/-- Forgetting the stopping condition yields an ordinary local execution. -/
+theorem InlineFutureTo.toFuture {p resume a b} (h : InlineFutureTo p resume a b) :
+    InlineFuture p a b := by
+  induction h with
+  | refl c => exact .refl c
+  | step _ hs _ ih => exact .step hs ih
+  | call _ hs => exact .call hs
+  | trans _ _ ih ih' => exact .trans ih ih'
+
+/-- Once the matching cursor is reached, even transitive execution cannot step past it. -/
+theorem InlineFutureTo.eq_of_atResume {p resume a b} (h : InlineFutureTo p resume a b)
+    (ha : resume.AtCursor p a) : b = a := by
+  induction h with
+  | refl => rfl
+  | step hn _ _ => exact False.elim (hn ha)
+  | call hn _ => exact False.elim (hn ha)
+  | trans _ _ ih ih' =>
+    have hb := ih ha
+    have hc := ih' (hb ▸ ha)
+    exact hc.trans hb
+
+/-- All resume locations suspended in a source-only continuation chain. -/
+inductive Pending (ctx : LowerCtx) : Option (Nat × MonoVar) → IRLoc → Prop
+  | head {j dst t} : ctx.cert.nodes[j]? = some t → Pending ctx (some (j, dst)) t.irLoc
+  | parent {j dst t l} : ctx.cert.nodes[j]? = some t → Pending ctx t.kont.site l →
+      Pending ctx (some (j, dst)) l
+
+/-- Local execution stops before departing any suspended inline resume location. -/
+def GuardedFuture (ctx : LowerCtx) (site : Option (Nat × MonoVar)) (a b : IRCursor) : Prop :=
+  InlineFuture ctx.target a b ∧ ∀ l, Pending ctx site l → InlineFutureTo ctx.target l a b
+
+theorem GuardedFuture.refl {ctx site} (a : IRCursor) : GuardedFuture ctx site a a :=
+  ⟨.refl a, fun _ _ => .refl a⟩
+
+theorem GuardedFuture.single {ctx site a b}
+    (hn : ∀ l, Pending ctx site l → ¬ l.AtCursor ctx.target a) (hs : IRStep ctx.target a b) :
+    GuardedFuture ctx site a b :=
+  ⟨.step hs (.refl b), fun l hl => .step (hn l hl) hs (.refl b)⟩
+
+theorem GuardedFuture.call {ctx site c dst lbl args rest rv mem host}
+    (hn : ∀ l, Pending ctx site l → ¬ l.AtCursor ctx.target c)
+    (hs : c.stmts = .call dst lbl args :: rest) :
+    GuardedFuture ctx site c
+      { c with stmts := rest, st := hostResult c.st dst rv mem, env := host } :=
+  ⟨.call hs, fun l hl => .call (hn l hl) hs⟩
+
+theorem GuardedFuture.trans {ctx site a b c}
+    (hab : GuardedFuture ctx site a b) (hbc : GuardedFuture ctx site b c) :
+    GuardedFuture ctx site a c :=
+  ⟨.trans hab.1 hbc.1, fun l hl => .trans (hab.2 l hl) (hbc.2 l hl)⟩
+
+theorem GuardedFuture.pop {ctx j dst t a b} (ht : ctx.cert.nodes[j]? = some t)
+    (h : GuardedFuture ctx (some (j, dst)) a b) : GuardedFuture ctx t.kont.site a b :=
+  ⟨h.1, fun l hl => h.2 l (.parent ht hl)⟩
+
+/-- Compare resolved cursor shapes rather than labels or possibly aliased statement indices. -/
+def locationsApart (p : Program) (a b : IRLoc) : Bool :=
+  match a.func? p, b.func? p with
+  | some f, some g =>
+    match findBlock? f.blocks.toList a.blockId, findBlock? g.blocks.toList b.blockId with
+    | some ab, some bb => decide (f.blocks ≠ g.blocks ∨ a.blockId ≠ b.blockId ∨
+        ab.stmts.toList.drop a.stmtIdx ≠ bb.stmts.toList.drop b.stmtIdx)
+    | _, _ => false
+  | _, _ => false
+
+theorem locationsApart_sound {p a b c} (h : locationsApart p a b = true)
+    (hb : b.AtCursor p c) : ¬ a.AtCursor p c := by
+  intro ha
+  obtain ⟨haf, hab, ab, hablk, has⟩ := ha
+  obtain ⟨hbf, hbb, bb, hbblk, hbs⟩ := hb
+  have hablk' : findBlock? c.func.blocks.toList a.blockId = some ab := hab ▸ hablk
+  have hbblk' : findBlock? c.func.blocks.toList b.blockId = some bb := hbb ▸ hbblk
+  simp only [locationsApart, haf, hbf, hablk', hbblk', ne_eq, not_true_eq_false,
+    false_or, decide_eq_true_eq] at h
+  exact h.elim (fun hn => hn (hab.symm.trans hbb)) (fun hn => hn (has.symm.trans hbs))
+
+/-- Fuel bounds traversal even for malformed cyclic certificates. -/
+def pendingNotAtAux (ctx : LowerCtx) : Nat → Option (Nat × MonoVar) → IRLoc → Bool
+  | 0, _, _ => false
+  | _ + 1, none, _ => true
+  | fuel + 1, some (j, _), loc => match ctx.cert.nodes[j]? with
+    | none => false
+    | some t => locationsApart ctx.target t.irLoc loc && pendingNotAtAux ctx fuel t.kont.site loc
+
+/-- Check every suspended resume, rejecting missing nodes and cyclic chains. -/
+def pendingNotAt (ctx : LowerCtx) (site : Option (Nat × MonoVar)) (loc : IRLoc) : Bool :=
+  pendingNotAtAux ctx (ctx.cert.nodes.size + 1) site loc
+
+theorem pendingNotAtAux_sound {ctx fuel site loc c} (h : pendingNotAtAux ctx fuel site loc = true)
+    (hc : loc.AtCursor ctx.target c) : ∀ l, Pending ctx site l → ¬ l.AtCursor ctx.target c := by
+  induction fuel generalizing site with
+  | zero => simp [pendingNotAtAux] at h
+  | succ fuel ih =>
+    intro l hl
+    cases hl with
+    | head ht =>
+      have hh := Bool.and_eq_true_iff.mp (by simpa only [pendingNotAtAux, ht] using h)
+      exact locationsApart_sound hh.1 hc
+    | parent ht hp =>
+      have hh := Bool.and_eq_true_iff.mp (by simpa only [pendingNotAtAux, ht] using h)
+      exact ih hh.2 l hp
+
+/-- A successful check covers every location in the inductive pending chain. -/
+theorem pendingNotAt_sound {ctx site loc c} (h : pendingNotAt ctx site loc = true)
+    (hc : loc.AtCursor ctx.target c) : ∀ l, Pending ctx site l → ¬ l.AtCursor ctx.target c :=
+  pendingNotAtAux_sound h hc
+
+/-- Construct a guarded single step from the executable full-chain check. -/
+theorem GuardedFuture.single_checked {ctx site loc a b}
+    (hn : pendingNotAt ctx site loc = true) (hloc : loc.AtCursor ctx.target a)
+    (hs : IRStep ctx.target a b) : GuardedFuture ctx site a b :=
+  .single (pendingNotAt_sound hn hloc) hs
+
+/-- Hardware return effects stay in the caller register scope. -/
+theorem GuardedFuture.call_checked {ctx site loc c dst lbl args rest rv mem host}
+    (hn : pendingNotAt ctx site loc = true) (hloc : loc.AtCursor ctx.target c)
+    (hs : c.stmts = .call dst lbl args :: rest) :
+    GuardedFuture ctx site c
+      { c with stmts := rest, st := hostResult c.st dst rv mem, env := host } :=
+  .call (pendingNotAt_sound hn hloc) hs
+
+/-- Saved captures are required only up to the matching inline resume location. -/
+def InlineSavedTo (ctx : LowerCtx) (resume : IRLoc) (c : IRCursor) (r : VarRep) (v : MonoVal) : Prop :=
+  ∀ c', InlineFutureTo ctx.target resume c c' → r.Matches c'.st v
+
+/-- Scoped captures transport along an execution that has not passed their own resume. -/
+theorem InlineSavedTo.transport {ctx resume a b r v}
+    (h : InlineSavedTo ctx resume a r v) (hr : InlineFutureTo ctx.target resume a b) :
+    InlineSavedTo ctx resume b r v := by
+  intro c hc
+  exact h c (.trans hr hc)
+
 /-- A saved value remains valid after every possible future execution in this register scope. -/
 def InlineSaved (ctx : LowerCtx) (c : IRCursor) (r : VarRep) (v : MonoVal) : Prop :=
   ∀ c', InlineFuture ctx.target c c' → r.Matches c'.st v
@@ -1329,3 +1480,20 @@ theorem nested_jmp_preserves (st : IRState) :
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerCertificate."
 
 end LeanSVM.Compiler.LowerCertificate
+
+#print axioms LeanSVM.Compiler.LowerCertificate.InlineFutureTo.toFuture
+#print axioms LeanSVM.Compiler.LowerCertificate.InlineSavedTo.transport
+
+#print axioms LeanSVM.Compiler.LowerCertificate.InlineFutureTo.eq_of_atResume
+
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.refl
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.single
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.call
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.trans
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.pop
+#print axioms LeanSVM.Compiler.LowerCertificate.locationsApart_sound
+#print axioms LeanSVM.Compiler.LowerCertificate.pendingNotAtAux_sound
+#print axioms LeanSVM.Compiler.LowerCertificate.pendingNotAt_sound
+
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.single_checked
+#print axioms LeanSVM.Compiler.LowerCertificate.GuardedFuture.call_checked

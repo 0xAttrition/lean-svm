@@ -542,7 +542,7 @@ theorem evil_non_tail_loop_entry_checked :
     LowerScalar.checkScalarWith false evilLoopContext (evilLoopContext.cert.nodes[1]'(by decide)) = true ∧
     LowerInline.checkTailCall evilLoopContext (evilLoopContext.cert.nodes[5]'(by decide)) = true ∧
     LowerABIEndToEnd.checkABICore evilLoopContext (evilLoopContext.cert.nodes[5]'(by decide)) = true := by
-  decide
+  decide +kernel
 
 /-- A closed recursive region returns to code that still needs the original input register. -/
 def inlineLoopResume : MonoCode :=
@@ -591,7 +591,7 @@ theorem inline_loop_both_validator_cores_checked :
     inlineLoopEvidence.lowerCert.nodes.toList.all (fun n =>
       LowerABIEndToEnd.checkABICore
         ⟨inlineLoopSource, [], inlineLoopTarget, inlineLoopEvidence.lowerCert⟩ n) = true := by
-  decide
+  decide +kernel
 
 /-- The header reservation closes the recursive edge without changing site or hardware depth. -/
 theorem inline_loop_reserved_back_edge :
@@ -2136,7 +2136,7 @@ theorem chain_emitRaw :
   dsimp only
   kernel_refl_before
 
-/-- Exactly one certificate node per binding plus return; the final binding selects r7. -/
+/-- Exactly one certificate node per binding plus return. The final binding selects r7. -/
 theorem chain_validated :
     LowerABIEndToEnd.validateLowerProgramABI (chainSource (.ret 1)) [] chainTarget
       chainEvidence.lowerCert = true ∧ chainEvidence.lowerCert.nodes.size = 25 := by
@@ -2166,7 +2166,7 @@ theorem delayed_validated :
       delayedEvidence.lowerCert = true := by
   decide +kernel
 
-/-- b stays static across c's materialization; aliases choose only at the syscall use.
+/-- b stays static across c's materialization. Aliases choose only at the syscall use.
     Two registers hold 1, and the second argument specifically demands r34. -/
 def aliasSource : MonoProgram :=
   ⟨`aliasConsumer, [⟨`aliasConsumer, [0],
@@ -2297,7 +2297,7 @@ end Step98e1
 
 namespace Step98f1
 
-/-- bb1 accepts the incoming jump then fails inside its body; bb2 fails at the jump. -/
+/-- bb1 accepts the incoming jump then fails inside its body. bb2 fails at the jump. -/
 def source : MonoProgram :=
   ⟨`deepestJoin, [⟨`deepestJoin, [0],
     .jp 10 [1]
@@ -2343,6 +2343,298 @@ theorem short_reordered_deepest_failure :
   kernel_refl_before
 
 end Step98f1
+
+namespace Step98e2
+
+/-- Both the Bool and its enclosing constructor are live across the inline identity call. -/
+def captureSource : MonoProgram :=
+  ⟨`boolCaller, [⟨`boolCaller, [0],
+    .letBind 1 (.app `pubkeyEq [.var 0, .var 0])
+      (.cases 1 [(0, [2, 3],
+        .letBind 4 (.ctor 7 [.var 2])
+          (.letBind 5 (.app `captureId [.var 0])
+            (.letBind 6 (.proj 0 4)
+              (.cases 6 [(0, [], Step98d2.result 0), (1, [], Step98d2.result 1)] none))))] none)⟩,
+    ⟨`pubkeyEq, [40, 43], Step98d2.helperBody⟩, ⟨`captureId, [10], .ret 10⟩]⟩
+
+def captureTarget : Program := Step98d2.target
+
+open Lean Elab Term in
+elab "step98e2_capture_evidence" : term => do
+  match LowerTrace.emitRaw captureSource.entry captureTarget captureSource [] with
+  | .error msg => throwError "Step98e2 saved captures: {msg}"
+  | .ok ev => return toExpr ev
+
+def captureEvidence : LowerEvidence := step98e2_capture_evidence
+
+theorem capture_emitRaw :
+    LowerTrace.emitRaw captureSource.entry captureTarget captureSource [] = .ok captureEvidence := by
+  kernel_refl_before
+
+theorem capture_validated :
+    LowerABIEndToEnd.validateLowerProgramABI captureSource [] captureTarget captureEvidence.lowerCert = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI captureSource [] captureTarget captureEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+/-- The actual resume records the recursive constructor and its Bool register capture. -/
+theorem capture_resume :
+    captureEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.varMap.lookup? 4 == some (.ctorTag 7 [.boolReg 30])) = true := by
+  decide +kernel
+
+/-- Both registers of a joined result, including beneath constructors, are checked. -/
+theorem recursive_saved_registers :
+    LowerInline.savedRegs (fun r => r != 6)
+      (.ctorTag 0 [.boolReg 2, .joinedStep 3 4, .constNat 9, .erased]) = true ∧
+    LowerInline.savedRegs (fun r => r != 6) (.ctorTag 0 [.boolReg 6]) = false ∧
+    LowerInline.savedRegs (fun r => r != 6) (.ctorTag 0 [.joinedStep 6 4]) = false ∧
+    LowerInline.savedRegs (fun r => r != 6) (.ctorTag 0 [.joinedStep 3 6]) = false := by
+  decide
+
+/-- The outer header binds r6, after the callee's bb3 → bb6/7 → bb5 → bb8 region. -/
+def scopeTarget : Program :=
+  { entry := { name := "scopeLoop", params := #[0], blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[6], term := .brCmpImm .eq 6 0 9 #[] 3 #[] },
+      { id := 3, term := .brCmpImm .eq 0 0 6 #[] 7 #[] },
+      { id := 6, stmts := #[.constImm 10 2], term := .jmp 5 #[10] },
+      { id := 7, stmts := #[.constImm 11 3], term := .jmp 5 #[11] },
+      { id := 5, params := #[12], term := .jmp 8 #[] },
+      { id := 8, stmts := #[.constImm 20 1, .binOp .sub64 21 6 20], term := .jmp 1 #[21] },
+      { id := 9, term := .ret 6 }] }
+    rodata := ByteArray.empty }
+
+def scopeNode (bid idx : Nat) : LowerNode :=
+  { id := 0, srcCode := .unreach, irLoc := ⟨none, bid, idx⟩,
+    varMap := [], jpMap := [], callDepth? := some 0, rule := .inline, succs := [] }
+
+def scopeCtx (p : Program) : LowerCtx := ⟨captureSource, [], p, ⟨#[], 0, #[]⟩⟩
+
+/-- The independently checked scope excludes the later outer-loop parameter write. -/
+theorem scoped_outer_parameter :
+    checkProgramCFG scopeTarget = true ∧
+    LowerInline.savedTo (scopeCtx scopeTarget) (scopeNode 3 0) (scopeNode 8 0)
+      (.ctorTag 0 [.boolReg 6, .joinedStep 6 12]) = false ∧
+    LowerInline.savedTo (scopeCtx scopeTarget) (scopeNode 3 0) (scopeNode 8 0) (.reg 6) = true ∧
+    LowerInline.saved (scopeCtx scopeTarget) (scopeNode 3 0) (.reg 6) = false := by
+  decide +kernel
+
+/-- Clobber r6 along one callee branch before it can reach the resume. -/
+def scopeClobber : Program :=
+  let changed : Block := { scopeTarget.entry.blocks[3]'(by decide) with stmts := #[.constImm 6 2] }
+  { scopeTarget with entry.blocks := scopeTarget.entry.blocks.set! 3 changed }
+
+/-- A callee backedge reaches the outer parameter binding before the matching resume. -/
+def scopeBackedge : Program :=
+  let changed : Block := { scopeTarget.entry.blocks[3]'(by decide) with term := .jmp 1 #[10] }
+  { scopeTarget with entry.blocks := scopeTarget.entry.blocks.set! 3 changed }
+
+theorem scoped_clobbers_rejected :
+    checkProgramCFG scopeBackedge = true ∧
+    LowerInline.savedTo (scopeCtx scopeClobber) (scopeNode 3 0) (scopeNode 8 0) (.reg 6) = false ∧
+    LowerInline.savedTo (scopeCtx scopeBackedge) (scopeNode 3 0) (scopeNode 8 0) (.reg 6) = false := by
+  decide +kernel
+
+/-- The resume block's parameter assignment happens before its absorbing cursor. -/
+def scopeResumeWrite : Program :=
+  let pred : Block := { scopeTarget.entry.blocks[5]'(by decide) with term := .jmp 8 #[12] }
+  let resume : Block := { scopeTarget.entry.blocks[6]'(by decide) with params := #[6] }
+  { scopeTarget with entry.blocks := (scopeTarget.entry.blocks.set! 5 pred).set! 6 resume }
+
+theorem scoped_resume_parameter_rejected :
+    LowerInline.savedTo (scopeCtx scopeResumeWrite) (scopeNode 3 0) (scopeNode 8 0) (.reg 6) = false := by
+  decide +kernel
+
+/-- Same-block preservation stops at statement 1, before r6 is overwritten at statement 2. -/
+def sliceTarget : Program :=
+  { entry := { name := "scopeSlice", params := #[0], blocks := #[
+      { id := 0, stmts := #[.constImm 10 0, .constImm 11 1, .constImm 6 2], term := .ret 6 }] }
+    rodata := ByteArray.empty }
+
+theorem scoped_slice :
+    LowerInline.savedTo (scopeCtx sliceTarget) (scopeNode 0 0) (scopeNode 0 1) (.reg 6) = true ∧
+    LowerInline.savedTo (scopeCtx sliceTarget) (scopeNode 0 0) (scopeNode 0 3) (.reg 6) = false := by
+  decide +kernel
+
+/-- An outer recursive caller keeps its count live across the branching inline callee. -/
+def outerSource : MonoProgram :=
+  ⟨`outerEntry, [⟨`outerEntry, [0],
+    .letBind 9 (.app `outerLoop [.var 0, .erased]) (.ret 9)⟩,
+    ⟨`outerLoop, [1, 5],
+      .letBind 6 (.atom (.lit (.uint64 0))) (.cases 1 [(0, [], .ret 1)] (some
+        (.letBind 2 (.app `nextCursor [.var 1, .var 5])
+          (.letBind 3 (.atom (.lit (.uint64 1)))
+            (.letBind 4 (.app `UInt64.sub [.var 1, .var 3])
+              (.letBind 9 (.app `outerLoop [.var 4, .var 5]) (.ret 9)))))))⟩,
+    ⟨`nextCursor, [0, 1],
+      .cases 0 [(1, [], Step98a.returning 17 2)] (some (Step98a.returning 26 3))⟩]⟩
+
+def outerTarget : Program :=
+  { scopeTarget with entry := { scopeTarget.entry with
+      name := "outerEntry", isEntry := true
+      blocks := scopeTarget.entry.blocks.map fun b =>
+        if b.id == 1 then { b with stmts := #[.constImm 9 0] }
+        else if b.id == 3 then { b with term := .brCmpImm .eq 6 1 6 #[] 7 #[] }
+        else if b.id == 6 then
+          { b with stmts := #[.constImm 17 2, .constImm 18 0], term := .jmp 5 #[18, 17] }
+        else if b.id == 7 then
+          { b with stmts := #[.constImm 26 3, .constImm 27 0], term := .jmp 5 #[27, 26] }
+        else if b.id == 5 then { b with params := #[13, 12] }
+        else b } }
+
+open Lean Elab Term in
+elab "step98e2_outer_evidence" : term => do
+  match LowerTrace.emitRaw outerSource.entry outerTarget outerSource [] with
+  | .error msg => throwError "Step98e2 outer-loop replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def outerEvidence : LowerEvidence := step98e2_outer_evidence
+
+theorem outer_emitRaw :
+    LowerTrace.emitRaw outerSource.entry outerTarget outerSource [] = .ok outerEvidence := by
+  kernel_refl_before
+
+/-- Replay preserves the outer count at bb8, despite its later reassignment at bb1. -/
+theorem outer_resume_capture :
+    outerEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.irLoc == IRLoc.mk none 8 0 && n.varMap.lookup? 1 == some (.reg 6)) = true := by
+  decide +kernel
+
+/-- Scoped ABI composition accepts the outer loop under exact host observations. -/
+theorem outer_validated :
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerTarget outerEvidence.lowerCert = true := by
+  decide +kernel
+
+/-- The same scoped ABI certificate also validates allocation-cursor observations. -/
+theorem outer_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerTarget outerEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+def outerClobber : Program :=
+  { outerTarget with entry.blocks := outerTarget.entry.blocks.map fun b =>
+    if b.id == 6 then { b with stmts := b.stmts.push (.constImm 6 99) } else b }
+
+def outerBackedge : Program :=
+  { outerTarget with entry.blocks := outerTarget.entry.blocks.map fun b =>
+    if b.id == 6 then { b with term := .jmp 1 #[17] } else b }
+
+theorem outer_clobber_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerClobber outerEvidence.lowerCert = false := by
+  decide +kernel
+
+theorem outer_backedge_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerBackedge outerEvidence.lowerCert = false := by
+  decide +kernel
+
+theorem outer_cursor_clobber_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerClobber outerEvidence.lowerCert
+      .allocationCursor = false := by
+  decide +kernel
+
+theorem outer_cursor_backedge_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerBackedge outerEvidence.lowerCert
+      .allocationCursor = false := by
+  decide +kernel
+
+/-- A recursive callee preserves r6 until bb8, before the outer loop rebinds it. -/
+def nestedSource : MonoProgram :=
+  { outerSource with decls := outerSource.decls.map fun d =>
+      if d.name == `nextCursor then
+        { d with body := (.letBind 30 (.atom (.lit (.uint64 0)))
+          (.cases 0 [(0, [], .ret 0)] (some
+            (.letBind 31 (.app `nextCursor [.var 30, .var 1]) (.ret 31))))) }
+      else d }
+
+def nestedTarget : Program :=
+  { outerTarget with entry.blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[6], stmts := #[.constImm 9 0],
+        term := .brCmpImm .eq 6 0 9 #[] 3 #[] },
+      { id := 3, term := .jmp 10 #[6] },
+      { id := 10, params := #[30], stmts := #[.constImm 31 0],
+        term := .brCmpImm .eq 30 0 8 #[] 6 #[] },
+      { id := 6, term := .jmp 10 #[31] },
+      { id := 8, stmts := #[.constImm 20 1, .binOp .sub64 21 6 20], term := .jmp 1 #[21] },
+      { id := 9, term := .ret 6 }] }
+
+open Lean Elab Term in
+elab "step98e2_nested_evidence" : term => do
+  match LowerTrace.emitRaw nestedSource.entry nestedTarget nestedSource [] with
+  | .error msg => throwError "Step98e2 nested recursive replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def nestedEvidence : LowerEvidence := step98e2_nested_evidence
+
+theorem nested_emitRaw :
+    LowerTrace.emitRaw nestedSource.entry nestedTarget nestedSource [] = .ok nestedEvidence := by
+  kernel_refl_before
+
+theorem nested_validated :
+    LowerABIEndToEnd.validateLowerProgramABI nestedSource [] nestedTarget nestedEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem nested_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI nestedSource [] nestedTarget nestedEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+
+/-- The recursive entry needs scoped preservation: r6 is rebound only after its resume. -/
+theorem nested_scoped_loop_entry :
+    let ctx : LowerCtx := ⟨nestedSource, [], nestedTarget, nestedEvidence.lowerCert⟩
+    let n := nestedEvidence.lowerCert.nodes[6]'(by decide)
+    LowerInline.checkInlineLoopEntryWith LowerInline.savedTo ctx n = true ∧
+    LowerInline.checkInlineLoopEntry ctx n = false ∧
+    nestedEvidence.lowerCert.nodes.toList.any (fun t =>
+      t.irLoc == IRLoc.mk none 8 0 && t.varMap.lookup? 1 == some (.reg 6)) = true := by
+  decide +kernel
+
+/-- Keep the entry check at node 6 separate from the later joined return. -/
+def outerCtx (p : Program) : LowerCtx := ⟨outerSource, [], p, outerEvidence.lowerCert⟩
+
+def outerEntry : LowerNode := outerEvidence.lowerCert.nodes[6]'(by decide)
+
+theorem outer_scoped_entry_accepted :
+    LowerABIEndToEnd.ScopedInlineLift.checkInlineBody (outerCtx outerTarget) outerEntry = true ∧
+    LowerInline.checkInlineBodyWith LowerInline.savedTo (outerCtx outerTarget) outerEntry = true := by
+  decide +kernel
+
+theorem outer_scoped_clobber_entry_rejected :
+    LowerABIEndToEnd.ScopedInlineLift.checkInlineBody (outerCtx outerClobber) outerEntry = false ∧
+    LowerInline.checkInlineBodyWith LowerInline.savedTo (outerCtx outerClobber) outerEntry = false := by
+  decide +kernel
+
+theorem outer_scoped_backedge_entry_rejected :
+    LowerABIEndToEnd.ScopedInlineLift.checkInlineBody (outerCtx outerBackedge) outerEntry = false ∧
+    LowerInline.checkInlineBodyWith LowerInline.savedTo (outerCtx outerBackedge) outerEntry = false := by
+  decide +kernel
+
+/-- Rebinding r6 through the outer header preserves strict SSA and the bb6 joined return. -/
+def outerSSABackedge : Program :=
+  { outerTarget with entry.blocks := outerTarget.entry.blocks.map fun b =>
+    if b.id == 7 then { b with term := .jmp 1 #[26] } else b }
+
+/-- Structural gates and node 11 pass; only capture preservation fails at entry node 6. -/
+theorem outer_ssa_backedge_entry_discriminates :
+    checkProgramCFG outerSSABackedge = true ∧
+    checkFuncSSA outerSSABackedge.entry.params outerSSABackedge.entry.blocks.toList = true ∧
+    OptimizeProofs.certifyLoweredProg outerSSABackedge = true ∧
+    LowerABIEndToEnd.ScopedInlineLift.checkJoinedStepReturn (outerCtx outerSSABackedge)
+      (outerEvidence.lowerCert.nodes[11]'(by decide)) = true ∧
+    LowerABIEndToEnd.InlineLift.checkInlineBodyWith (fun _ _ _ _ => true)
+      (outerCtx outerSSABackedge) outerEntry = true ∧
+    LowerInline.checkInlineBodyWith (fun _ _ _ _ => true)
+      (outerCtx outerSSABackedge) outerEntry = true ∧
+    LowerABIEndToEnd.ScopedInlineLift.checkInlineBody (outerCtx outerSSABackedge) outerEntry = false ∧
+    LowerInline.checkInlineBodyWith LowerInline.savedTo (outerCtx outerSSABackedge) outerEntry = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerSSABackedge outerEvidence.lowerCert = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI outerSource [] outerSSABackedge outerEvidence.lowerCert
+      .allocationCursor = false := by
+  decide +kernel
+
+end Step98e2
 
 end LeanSVM.Compiler.LowerTraceRegression
 
@@ -2504,3 +2796,41 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.delayed_validated
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f1.short_deepest_failure
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f1.short_reordered_deepest_failure
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.capture_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.capture_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.capture_resume
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.recursive_saved_registers
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.scoped_outer_parameter
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.scoped_clobbers_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.scoped_slice
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.scoped_resume_parameter_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_resume_capture
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_clobber_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_backedge_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_cursor_clobber_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_cursor_backedge_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_cursor_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.nested_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.nested_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.nested_cursor_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_scoped_entry_accepted
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_scoped_clobber_entry_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_scoped_backedge_entry_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_ssa_backedge_entry_discriminates
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.nested_scoped_loop_entry

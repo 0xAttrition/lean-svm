@@ -44,7 +44,7 @@ private def returnsBoolPayload (dst : MonoVar) : MonoCode → Bool
   | _ => false
 
 /-- Scan only bindings that leave the IR cursor unchanged. Demand comes from the
-    consumer's actual operand; shadowing and materialization stop the scan. -/
+    consumer's actual operand. Shadowing and materialization stop the scan. -/
 private def consumerReg? (vars : VarMap) (dst : MonoVar) (body : MonoCode) (blk : Block)
     (ss : List Stmt) : Option VReg := do
   if returnsBoolPayload dst body && ss.isEmpty then
@@ -294,6 +294,7 @@ private structure ReplayState where
   pruneJoins : Bool := true
   regFacts : LowerRegFacts.RegFactsCert := []
   factFuncs : List (Option String) := []
+  inlineResumes : List (Nat × IRLoc) := []
 
 private abbrev ReplayM := EStateM String ReplayState
 
@@ -302,7 +303,7 @@ private instance : MonadLift (Except String) ReplayM where
     | .ok result => .ok result st
     | .error msg => .error msg st
 
-/-- Public replay observations discard failed state; speculation can inspect its progress. -/
+/-- Public replay observations discard failed state. Speculation can inspect its progress. -/
 private def ReplayM.run (action : ReplayM α) (st : ReplayState) :
     Except String (α × ReplayState) :=
   match EStateM.run action st with
@@ -338,7 +339,7 @@ theorem indexedMemo_rollback (action : ReplayM α) (st : ReplayState) (msg : Str
     rw [ha]
 
 /-- Failed candidates restore reservations, memo and helpers. Only the deepest diagnostic
-    and its high-water mark survive; ties keep the first candidate in search order. -/
+    and its high-water mark survive. Ties keep the first candidate in search order. -/
 private def chooseBlock (attempt : Block → ReplayM Nat) (blocks : List Block) : ReplayM Nat :=
   fun st => go blocks st none
 where
@@ -371,6 +372,25 @@ private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRu
 
 private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
   modify fun st => { st with nodes := st.nodes.modify id (fun n => { n with succs }) }
+
+/-- Every return of an inline invocation must agree on its reserved resume cursor. -/
+private def inlineReturn (id dst : Nat) (loc : IRLoc) (rep : VarRep) : ReplayM Unit := do
+  if let some (_, previous) := (← get).inlineResumes.find? (fun q => q.1 == id) then
+    unless previous == loc do throw "replay inline returns disagree on resume location"
+  else
+    modify fun st => { st with inlineResumes := (id, loc) :: st.inlineResumes }
+  modify fun st => { st with nodes := st.nodes.modify id fun n =>
+    { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) } }
+
+/-- Capture discovery uses the resume found by callee replay, before replaying the caller. -/
+private def inlineCaptures (source : MonoProgram) (p : Program) (probe : LowerNode)
+    (id dst : Nat) (vars : VarMap) : ReplayM LowerNode := do
+  let ctx ← context source p
+  let resume ← requireSome "missing replay inline resume" ctx.cert.nodes[id]?
+  let saved := vars.filter (fun q => q.1 != dst && LowerInline.savedTo ctx probe resume q.2)
+  let resume := { resume with varMap := resume.varMap.filter (fun q => q.1 == dst) ++ saved }
+  modify fun st => { st with nodes := st.nodes.set! id resume }
+  return resume
 
 /-- Trivial tail destinations are finite even when their dynamic call stack is unbounded. -/
 private def tailSites : Nat → MonoCode → List (Lean.Name × MonoVar)
@@ -677,16 +697,15 @@ private def replay (source : MonoProgram) (p : Program) :
                       hdr.params.toList irArgs.toList then
                     -- Both reservations precede descent into the recursive region.
                     let id ← node code loc vars .inline kont jpMap depth reuse
-                    let saved := vars.filter (fun q => q.1 != dst && LowerInline.saved ctx probe q.2)
-                    let resumeId ← node body loc saved .control kont [] depth
+                    let resumeId ← node body loc [] .control kont [] depth
                     let mode := KontMode.loop (some (resumeId, dst)) (recursiveDests decl)
                     let callee ← replay source p fuel decl.body ⟨loc.helperLabel?, tgt, 0⟩ cm [] mode depth none
                     link id [callee]
-                    let resume ← requireSome "missing replay loop resume" (← get).nodes[resumeId]?
+                    let resume ← inlineCaptures source p probe resumeId dst vars
                     let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
                     let ctx ← context source p
                     let n ← requireSome "missing inline loop entry" ctx.cert.nodes[id]?
-                    unless LowerInline.checkInlineLoopEntry ctx n do throw "replay inline loop entry rejected"
+                    unless LowerInline.checkInlineLoopEntryWith LowerInline.savedTo ctx n do throw "replay inline loop entry rejected"
                     return id
             if body == .ret dst then
               if let .loop _ _ := kont then
@@ -703,13 +722,12 @@ private def replay (source : MonoProgram) (p : Program) :
                       unless LowerInline.checkTailCall ctx n do throw "replay tail call rejected"
                       return id
             let id ← node code loc vars .inline kont jpMap depth reuse
-            let saved := vars.filter (fun q => q.1 != dst && LowerInline.saved ctx probe q.2)
-            let resumeId ← node body loc saved .ret kont [] depth
+            let resumeId ← node body loc [] .ret kont [] depth
             let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
             let params := decl.params.zip reps
             let callee ← replay source p fuel decl.body loc params [] (.direct (some (resumeId, dst))) depth none
             link id [callee]
-            let resume ← requireSome "missing replay resume" (← get).nodes[resumeId]?
+            let resume ← inlineCaptures source p probe resumeId dst vars
             let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
             return id
       if let .app fn _ := rhs then
@@ -893,8 +911,7 @@ private def replay (source : MonoProgram) (p : Program) :
       | .direct (some (resumeId, dst)) =>
         let rep ← requireSome "missing replay return value" (vars.lookup? v)
         let (resumeLoc, resumeRep) := (joinedResume p loc rep).getD (loc, rep)
-        modify fun st => { st with nodes := st.nodes.modify resumeId fun n =>
-          { n with irLoc := resumeLoc, varMap := (dst, resumeRep) :: n.varMap.filter (fun q => q.1 != dst) } }
+        inlineReturn resumeId dst resumeLoc resumeRep
         let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
         return id
@@ -902,8 +919,7 @@ private def replay (source : MonoProgram) (p : Program) :
         if let some (resumeId, dst) := site then
           let rep ← requireSome "missing replay loop return" (vars.lookup? v)
           let (resumeLoc, resumeRep) := (joinedResume p loc rep).getD (loc, rep)
-          modify fun st => { st with nodes := st.nodes.modify resumeId fun n =>
-            { n with irLoc := resumeLoc, varMap := (dst, resumeRep) :: n.varMap.filter (fun q => q.1 != dst) } }
+          inlineReturn resumeId dst resumeLoc resumeRep
         node code loc vars .inline kont jpMap depth reuse
       | _ =>
         let rule := if loc.helperLabel?.isSome then

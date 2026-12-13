@@ -36,16 +36,57 @@ def preserved (f : Func) (r : VReg) : Bool :=
   f.blocks.toList.all (fun b => !targeted f b.id ||
     (decide (r ∉ b.params.toList) && b.stmts.toList.all (fun s => decide (s.defReg? ≠ some r))))
 
-/-- Constants need no register frame. A saved register must survive the current suffix and
-all potential block entries, conservatively including execution beyond the inline return. -/
-def saved (ctx : LowerCtx) (n : LowerNode) : VarRep → Bool
-  | .reg r => match n.irLoc.func? ctx.target with
-    | some f => match findBlock? f.blocks.toList n.irLoc.blockId with
-      | some b => preserved f r &&
-        (b.stmts.toList.drop n.irLoc.stmtIdx).all (fun s => decide (s.defReg? ≠ some r))
-      | none => false
+mutual
+/-- Every register read by a saved representation must pass the same frame check. -/
+def savedRegs (keep : VReg → Bool) : VarRep → Bool
+  | .reg r | .boolReg r => keep r
+  | .joinedStep tag payload => keep tag && keep payload
+  | .ctorTag _ fs => savedFields keep fs
+  | .constScalar _ | .constNat _ | .erased => true
+
+def savedFields (keep : VReg → Bool) : List VarRep → Bool
+  | [] => true
+  | r :: rs => savedRegs keep r && savedFields keep rs
+end
+
+/-- Register checks lift recursively through every representation, including constructor fields. -/
+theorem savedRegs_matches {keep : VReg → Bool} {a b : IRState}
+    (he : ∀ r, keep r = true → b.vregs r = a.vregs r) (rep : VarRep) :
+    ∀ v, savedRegs keep rep = true → rep.Matches a v → rep.Matches b v := by
+  induction rep using VarRep.rec
+    (motive_2 := fun fs => ∀ vs, savedFields keep fs = true →
+      VarRep.MatchesList a fs vs → VarRep.MatchesList b fs vs)
+  case reg r =>
+    intro v hs hm
+    have hr := he r hs
+    cases v
+    all_goals simp_all [VarRep.Matches]
+  case boolReg r =>
+    intro v hs hm
+    have hr := he r hs
+    cases v
+    all_goals simp_all [VarRep.Matches]
+  case joinedStep tag payload =>
+    intro v hs hm
+    obtain ⟨ht, hp⟩ := Bool.and_eq_true_iff.mp hs
+    simpa only [VarRep.Matches, he tag ht, he payload hp] using hm
+  all_goals intros
+  all_goals rename_i v hs hm
+  all_goals cases v
+  all_goals simp_all [savedRegs, savedFields, VarRep.Matches, VarRep.MatchesList]
+
+/-- Compatibility frame check for executions with no explicit resume boundary. -/
+def savedReg (ctx : LowerCtx) (n : LowerNode) (r : VReg) : Bool :=
+  match n.irLoc.func? ctx.target with
+  | some f => match findBlock? f.blocks.toList n.irLoc.blockId with
+    | some b => preserved f r &&
+      (b.stmts.toList.drop n.irLoc.stmtIdx).all (fun s => decide (s.defReg? ≠ some r))
     | none => false
-  | rep => stable rep
+  | none => false
+
+/-- Constants are stable. Every register in a recursive representation needs a frame. -/
+def saved (ctx : LowerCtx) (n : LowerNode) (rep : VarRep) : Bool :=
+  savedRegs (savedReg ctx n) rep
 
 private theorem jump_target {t : Term} {st : IRState} {bid args}
     (h : evalIRTerm t st = .jump bid args) : bid ∈ t.succs.toList := by
@@ -130,6 +171,171 @@ private theorem future_preserves {p : Program} {a b : IRCursor} {r : VReg}
     obtain ⟨hv2, hf2, hs2⟩ := ih2 hf1 hs1
     exact ⟨hv2.trans hv1, hf2, hs2⟩
 
+/-- A point records the remaining suffix, so the resume index is checked exactly. -/
+abbrev ScopePoint := BlockId × List Stmt
+
+local instance : BEq ScopePoint := ⟨fun a b => decide (a = b)⟩
+local instance : LawfulBEq ScopePoint where
+  eq_of_beq := of_decide_eq_true
+  rfl := decide_eq_true rfl
+
+/-- Possible local successors, with the resume point as an absorbing boundary. -/
+def scopeNext (f : Func) (resume point : ScopePoint) : List ScopePoint :=
+  if point = resume then [] else
+  match point.2 with
+  | _ :: rest => [(point.1, rest)]
+  | [] => match findBlock? f.blocks.toList point.1 with
+    | none => []
+    | some b => b.term.succs.toList.filterMap fun bid =>
+      (findBlock? f.blocks.toList bid).map fun tb => (bid, tb.stmts.toList)
+
+/-- Discovery is only a hint. `checkScopePoint` independently checks closure and writes. -/
+def scopeRegion (f : Func) (resume start : ScopePoint) : List ScopePoint := Id.run do
+  let mut region := [start]
+  let fuel := f.blocks.toList.foldl (fun n b => n + b.stmts.size + 1) 1
+  for _ in [:fuel] do
+    let next := region.flatMap (scopeNext f resume)
+    let expanded := next.foldl (fun ids point => if point ∈ ids then ids else point :: ids) region
+    if expanded.length == region.length then return region
+    region := expanded
+  return region
+
+/-- Every entered block's parameter writes belong to its incoming edge, including resume edges. -/
+def checkScopePoint (f : Func) (resume : ScopePoint) (region : List ScopePoint)
+    (r : VReg) (point : ScopePoint) : Bool :=
+  if point = resume then true else
+  match point.2 with
+  | s :: rest => decide (s.defReg? ≠ some r ∧ (point.1, rest) ∈ region)
+  | [] => match findBlock? f.blocks.toList point.1 with
+    | none => false
+    | some b => b.term.succs.toList.all fun bid =>
+      match findBlock? f.blocks.toList bid with
+      | none => false
+      | some tb => decide (r ∉ tb.params.toList ∧ (bid, tb.stmts.toList) ∈ region)
+
+private theorem scope_step {p : Program} {f : Func} {resume : ScopePoint}
+    {region : List ScopePoint} {r : VReg} {a b : IRCursor}
+    (hc : ∀ point ∈ region, checkScopePoint f resume region r point = true)
+    (hf : a.func = f) (hm : (a.bid, a.stmts) ∈ region)
+    (hn : (a.bid, a.stmts) ≠ resume) (hs : IRStep p a b) :
+    b.st.vregs r = a.st.vregs r ∧ b.func = f ∧ (b.bid, b.stmts) ∈ region := by
+  have h := hc _ hm
+  rw [checkScopePoint, ite_eq_right hn] at h
+  cases hs with
+  | plain he _ hex =>
+    rw [he] at h
+    obtain ⟨hd, ht⟩ := of_decide_eq_true h
+    exact ⟨evalIRStmt_vreg_of_defReg_ne _ _ _ r hd hex, hf, ht⟩
+  | syscall he _ =>
+    rw [he] at h
+    obtain ⟨hd, ht⟩ := of_decide_eq_true h
+    exact ⟨hostResult_preserves hd, hf, ht⟩
+  | call he _ _ _ _ _ =>
+    rw [he] at h
+    obtain ⟨hd, ht⟩ := of_decide_eq_true h
+    exact ⟨hostResult_preserves hd, hf, ht⟩
+  | @jump c blk tb tgt args he hb hj ht _ =>
+    rw [he] at h
+    have hb' : findBlock? f.blocks.toList a.bid = some blk := hf ▸ hb
+    have ht' : findBlock? f.blocks.toList tgt = some tb := hf ▸ ht
+    rw [hb'] at h
+    have hh := List.all_eq_true.mp h tgt (jump_target hj)
+    rw [ht'] at hh
+    obtain ⟨hp, hm⟩ := of_decide_eq_true hh
+    refine ⟨?_, hf, hm⟩
+    apply bindParallelVals_vregs_not_mem
+    intro v w hv heq
+    exact hp (heq ▸ (List.of_mem_zip hv).1)
+
+/-- A checked, closed region preserves registers until the first matching resume, inclusive. -/
+theorem future_preservesTo {ctx : LowerCtx} {resume : IRLoc} {f : Func} {rb : Block}
+    {region : List ScopePoint} {r : VReg} {a b : IRCursor}
+    (hfun : resume.func? ctx.target = some f)
+    (hblock : findBlock? f.blocks.toList resume.blockId = some rb)
+    (hc : ∀ point ∈ region,
+      checkScopePoint f (resume.blockId, rb.stmts.toList.drop resume.stmtIdx) region r point = true)
+    (hf : a.func = f) (hm : (a.bid, a.stmts) ∈ region)
+    (h : InlineFutureTo ctx.target resume a b) :
+    b.st.vregs r = a.st.vregs r ∧ b.func = f ∧ (b.bid, b.stmts) ∈ region := by
+  induction h with
+  | refl => exact ⟨rfl, hf, hm⟩
+  | @step a mid b hn hs _ ih =>
+    have hne : (a.bid, a.stmts) ≠ (resume.blockId, rb.stmts.toList.drop resume.stmtIdx) := by
+      intro he
+      have hb : a.bid = resume.blockId := congrArg Prod.fst he
+      have ht : a.stmts = rb.stmts.toList.drop resume.stmtIdx := congrArg Prod.snd he
+      exact hn ⟨hf ▸ hfun, hb, rb, by simpa [hf, hb] using hblock, ht⟩
+    obtain ⟨he, hf', hm'⟩ := scope_step hc hf hm hne hs
+    obtain ⟨he', hf'', hm''⟩ := ih hf' hm'
+    exact ⟨he'.trans he, hf'', hm''⟩
+  | @call a dst lbl args rest rv mem host hn hs =>
+    have hne : (a.bid, a.stmts) ≠ (resume.blockId, rb.stmts.toList.drop resume.stmtIdx) := by
+      intro he
+      have hb : a.bid = resume.blockId := congrArg Prod.fst he
+      have ht : a.stmts = rb.stmts.toList.drop resume.stmtIdx := congrArg Prod.snd he
+      exact hn ⟨hf ▸ hfun, hb, rb, by simpa [hf, hb] using hblock, ht⟩
+    have hc' := hc _ hm
+    rw [checkScopePoint, ite_eq_right hne, hs] at hc'
+    obtain ⟨hd, ht⟩ := of_decide_eq_true hc'
+    exact ⟨hostResult_preserves hd, hf, ht⟩
+  | trans _ _ ih ih' =>
+    obtain ⟨he, hf', hm'⟩ := ih hf hm
+    obtain ⟨he', hf'', hm''⟩ := ih' hf' hm'
+    exact ⟨he'.trans he, hf'', hm''⟩
+
+/-- Scope discovery and independent closure checking are repeated for each captured register. -/
+def scopedReg (ctx : LowerCtx) (n t : LowerNode) (r : VReg) : Bool :=
+  decide (n.irLoc.helperLabel? = t.irLoc.helperLabel?) &&
+  match n.irLoc.func? ctx.target with
+  | none => false
+  | some f => match findBlock? f.blocks.toList n.irLoc.blockId,
+      findBlock? f.blocks.toList t.irLoc.blockId with
+    | some nb, some tb =>
+      let start := (n.irLoc.blockId, nb.stmts.toList.drop n.irLoc.stmtIdx)
+      let stop := (t.irLoc.blockId, tb.stmts.toList.drop t.irLoc.stmtIdx)
+      let region := scopeRegion f stop start
+      decide (n.irLoc.stmtIdx ≤ nb.stmts.size ∧ t.irLoc.stmtIdx ≤ tb.stmts.size ∧ start ∈ region) &&
+        region.all (checkScopePoint f stop region r)
+    | _, _ => false
+
+/-- Recursively preserve all captured registers only until this call's matching resume node. -/
+def savedTo (ctx : LowerCtx) (n t : LowerNode) (rep : VarRep) : Bool :=
+  savedRegs (scopedReg ctx n t) rep
+
+/-- A pending capture transports across one step before its own resume cursor. -/
+theorem savedTo_step {ctx : LowerCtx} {target : IRLoc} {a b : IRCursor} {rep v}
+    (hsaved : InlineSavedTo ctx target a rep v)
+    (hnotAt : ¬ target.AtCursor ctx.target a) (hstep : IRStep ctx.target a b) :
+    InlineSavedTo ctx target b rep v :=
+  fun c hbc => hsaved c (.trans (.step hnotAt hstep (.refl b)) hbc)
+
+theorem savedTo_sound {ctx : LowerCtx} {n t : LowerNode} {ic : IRCursor}
+    {rep : VarRep} {v : MonoVal}
+    (h : savedTo ctx n t rep = true) (hm : rep.Matches ic.st v)
+    (hf : n.irLoc.func? ctx.target = some ic.func) (hb : ic.bid = n.irLoc.blockId)
+    (hl : ∃ blk, findBlock? ic.func.blocks.toList ic.bid = some blk ∧
+      ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) : InlineSavedTo ctx t.irLoc ic rep v := by
+  intro c hc
+  apply savedRegs_matches (keep := scopedReg ctx n t) (a := ic.st) (b := c.st) ?_ rep v h hm
+  intro r hr
+  obtain ⟨blk, hblk, hs⟩ := hl
+  obtain ⟨hlabel, hr⟩ := Bool.and_eq_true_iff.mp hr
+  have hlabel := of_decide_eq_true hlabel
+  have hfun : t.irLoc.func? ctx.target = some ic.func := by
+    simpa only [IRLoc.func?, ← hlabel] using hf
+  simp only [hf, ← hb, hblk] at hr
+  cases ht : findBlock? ic.func.blocks.toList t.irLoc.blockId with
+  | none => simp [ht] at hr
+  | some tb =>
+    simp only [ht] at hr
+    obtain ⟨hstart, hall⟩ := Bool.and_eq_true_iff.mp hr
+    obtain ⟨_, _, hmem⟩ := of_decide_eq_true hstart
+    have hm' : (ic.bid, ic.stmts) ∈
+        scopeRegion ic.func (t.irLoc.blockId, tb.stmts.toList.drop t.irLoc.stmtIdx)
+          (ic.bid, blk.stmts.toList.drop n.irLoc.stmtIdx) := by
+      simpa only [← hs] using hmem
+    exact (future_preservesTo hfun ht (List.all_eq_true.mp hall) rfl hm' hc).1
+
 theorem saved_sound {ctx : LowerCtx} {n : LowerNode} {ic : IRCursor}
     {rep : VarRep} {v : MonoVal}
     (h : saved ctx n rep = true) (hm : rep.Matches ic.st v)
@@ -137,22 +343,14 @@ theorem saved_sound {ctx : LowerCtx} {n : LowerNode} {ic : IRCursor}
     (hl : ∃ blk, findBlock? ic.func.blocks.toList ic.bid = some blk ∧
       ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) : InlineSaved ctx ic rep v := by
   intro c hc
-  cases rep with
-  | reg r =>
-    obtain ⟨blk, hblk, hs⟩ := hl
-    have hchk : preserved ic.func r = true ∧
-        ∀ s ∈ ic.stmts, s.defReg? ≠ some r := by
-      simpa only [saved, hf, ← hb, hblk, Bool.and_eq_true, List.all_eq_true,
-        decide_eq_true_eq, ← hs] using h
-    have hv := (future_preserves hc hchk.1 hchk.2).1
-    cases v
-    all_goals first | contradiction | exact hv.trans hm
-  | constScalar w => exact stable_sound (r := .constScalar w) h hm c.st
-  | constNat w => exact stable_sound (r := .constNat w) h hm c.st
-  | erased => exact stable_sound (r := .erased) h hm c.st
-  | joinedStep _ _ => contradiction
-  | boolReg _ => contradiction
-  | ctorTag tag fs => contradiction
+  apply savedRegs_matches (keep := savedReg ctx n) (a := ic.st) (b := c.st) ?_ rep v h hm
+  intro r hr
+  obtain ⟨blk, hblk, hs⟩ := hl
+  have hchk : preserved ic.func r = true ∧
+      ∀ s ∈ ic.stmts, s.defReg? ≠ some r := by
+    simpa only [savedReg, hf, ← hb, hblk, Bool.and_eq_true, List.all_eq_true,
+      decide_eq_true_eq, ← hs] using hr
+  exact (future_preserves hc hchk.1 hchk.2).1
 
 def checkUnique (m : VarMap) : Bool :=
   m.all (fun p => m.all (fun q => decide (p.1 ≠ q.1 ∨ p.2 = q.2)))
@@ -493,7 +691,8 @@ theorem checkDirect_sound : RuleSound checkDirect := by
 
 /-- Enter an inline body, obtaining its resume site from the callee continuation.
     Each body node, including the eventual return, is validated independently. -/
-def checkInlineBody (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkInlineBodyWith (cap : LowerCtx → LowerNode → LowerNode → VarRep → Bool)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
   match n.srcCode, n.succs with
   | .letBind dst (.app fn args) cont, [j] => Id.run do
     let some decl := findDecl ctx.source fn | return false
@@ -504,14 +703,17 @@ def checkInlineBody (ctx : LowerCtx) (n : LowerNode) : Bool :=
       s.srcCode = decl.body ∧ retDst = dst ∧ s.irLoc = n.irLoc ∧ s.jpMap = [] ∧
       s.callDepth? = n.callDepth? ∧ decl.params.Nodup ∧
       (∀ p ∈ s.varMap, p.1 ∈ decl.params) ∧ t.srcCode = cont ∧ t.jpMap = [] ∧ Flow n t ∧
-      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ saved ctx n p.2 = true) ∧
+      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ cap ctx n t p.2 = true) ∧
       checkUnique s.varMap = true ∧ checkParams n.varMap s.varMap decl.params args = true ∧
       headNotCall ctx n = true)
   | _, _ => false
 
+def checkInlineBody (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkInlineBodyWith (fun ctx n _ => saved ctx n) ctx n
+
 theorem checkInlineBody_sound : RuleSound checkInlineBody := by
   intro ctx n h
-  unfold checkInlineBody at h
+  unfold checkInlineBody checkInlineBodyWith at h
   split at h
   next dst fn args cont j hcode hsucc =>
     dsimp only [Id.run, Bind.bind, Pure.pure] at h
@@ -1063,7 +1265,8 @@ theorem checkJumpValue_sound : RuleSound checkJumpValue := by
       exact ⟨j', hj', n', ks', ic', cs', hn', (StackSegs.of_segs hjump cs).trans hseg, hrel⟩
   next => contradiction
 
-def checkInlineLoopEntry (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkInlineLoopEntryWith (cap : LowerCtx → LowerNode → LowerNode → VarRep → Bool)
+    (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.srcCode, n.succs with
   | .letBind dst (.app fn args) cont, [j] => Id.run do
     let some decl := findDecl ctx.source fn | return false
@@ -1076,7 +1279,7 @@ def checkInlineLoopEntry (ctx : LowerCtx) (n : LowerNode) : Bool :=
     let .jmp tgt irArgs := blk.term | return false
     return decide (
       retDst = dst ∧ t.srcCode = cont ∧ t.jpMap = [] ∧ Flow n t ∧
-      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ saved ctx n p.2 = true) ∧
+      (∀ p ∈ t.varMap, p.1 ≠ dst → p ∈ n.varMap ∧ cap ctx n t p.2 = true) ∧
       s.srcCode = decl.body ∧
       s.jpMap = [] ∧ s.callDepth? = n.callDepth? ∧ decl.params.Nodup ∧
       (∀ p ∈ s.varMap, p.1 ∈ decl.params) ∧
@@ -1087,9 +1290,12 @@ def checkInlineLoopEntry (ctx : LowerCtx) (n : LowerNode) : Bool :=
       checkLoopParams n.varMap s.varMap decl.params args hdr.params.toList irArgs.toList = true)
   | _, _ => false
 
+def checkInlineLoopEntry (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkInlineLoopEntryWith (fun ctx n _ => saved ctx n) ctx n
+
 theorem checkInlineLoopEntry_sound : RuleSound checkInlineLoopEntry := by
   intro ctx n h
-  simp only [checkInlineLoopEntry, Bool.and_eq_true] at h
+  simp only [checkInlineLoopEntry, checkInlineLoopEntryWith, Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst fn args cont j hcode hsucc =>
@@ -1872,3 +2078,11 @@ end LeanSVM.Compiler.LowerInline
 #print axioms LeanSVM.Compiler.LowerInline.checkJoinedStepReturn_sound
 
 #print axioms LeanSVM.Compiler.LowerInline.joinedStep_const_match
+
+#print axioms LeanSVM.Compiler.LowerInline.savedRegs_matches
+#print axioms LeanSVM.Compiler.LowerInline.saved_sound
+
+#print axioms LeanSVM.Compiler.LowerInline.future_preservesTo
+
+#print axioms LeanSVM.Compiler.LowerInline.savedTo_sound
+#print axioms LeanSVM.Compiler.LowerInline.savedTo_step
