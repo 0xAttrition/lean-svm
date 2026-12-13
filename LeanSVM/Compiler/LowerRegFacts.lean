@@ -448,8 +448,46 @@ def atLoc (p : Program) (cert : RegFactsCert) (loc : IRLoc) : List RegFact :=
     | none => []
     | some b => transferBlock (entryFacts cert f loc.blockId) (b.stmts.toList.take loc.stmtIdx)
 
+abbrev CallSite := String × Array VReg × List RegFact
+
+def scanCalls (fs : List RegFact) : List Stmt → List CallSite
+  | [] => []
+  | s :: ss =>
+    let tail := scanCalls (transferStmt fs s) ss
+    match s with
+    | .call _ l a => (l, a, fs) :: tail
+    | _ => tail
+
+def sites (p : Program) (C : RegFactsCert) : List CallSite :=
+  (p.entry :: p.helpers.toList).flatMap fun f =>
+    f.blocks.toList.flatMap fun b =>
+      scanCalls (entryFacts C f b.id) b.stmts.toList
+
+def callsTo (S : List CallSite) (f : Func) : List CallSite :=
+  S.filter (·.1 == f.labelPrefix)
+
+def argOK (i : Nat) (m : UInt64) (a : Array VReg) (fs : List RegFact) : Bool :=
+  a.toList[i]?.any fun r => hasMask fs r m
+
+def supportsMask (ss : List CallSite) (f : Func) (r : VReg) (m : UInt64) : Bool :=
+  !ss.isEmpty && listNoDup f.params.toList && decide (r ∈ f.params.toList) &&
+    ss.all fun (_, a, fs) =>
+      a.size == f.params.size && argOK (f.params.toList.idxOf r) m a fs
+
+def checkHelperEntry (S : List CallSite) (C : RegFactsCert) (f : Func) : Bool :=
+  (entryFacts C f 0).all fun
+    | .masked r m => supportsMask (callsTo S f) f r m
+    | _ => false
+
+def computeHelperEntryFacts (p : Program) (S : List CallSite) (f : Func)
+    (ins : List (List RegFact)) : List RegFact :=
+  if f.name == p.entry.name then [] else
+    let ss := callsTo S f
+    f.params.toList.flatMap fun r => andFacts r fun m =>
+      supportsMask ss f r m && ins.all fun xs => decide (.masked r m ∈ xs)
+
 def checkFunc (cert : RegFactsCert) (f : Func) : Bool :=
-  (entryFacts cert f 0).isEmpty && f.blocks.toList.all (fun b =>
+  f.blocks.toList.all (fun b =>
     (edges b.term).all (fun e =>
       match findBlock? f.blocks.toList e.target with
       | none => true
@@ -459,38 +497,278 @@ def checkFunc (cert : RegFactsCert) (f : Func) : Bool :=
         (entryFacts cert f e.target).all (fun fact => decide (fact ∈ out))))
 
 def checkRegFacts (p : Program) (cert : RegFactsCert) : Bool :=
-  checkFunc cert p.entry && p.helpers.toList.all (checkFunc cert)
+  let S := sites p cert
+  ((entryFacts cert p.entry 0).isEmpty && checkFunc cert p.entry) &&
+    p.helpers.toList.all fun f => checkFunc cert f && checkHelperEntry S cert f
 
-private def incoming (cert : RegFactsCert) (f : Func) (b : Block) : List (List RegFact) :=
-  f.blocks.toList.flatMap (fun pred => (edges pred.term).filterMap (fun e =>
-    if e.target = b.id then
-      some (paramFacts (transferBlock (entryFacts cert f pred.id) pred.stmts.toList ++ e.extra)
-        b.params e.args)
-    else none))
+private def uniqueFactsFast (fs : List RegFact) : List RegFact :=
+  let size := fs.foldl (fun sz fact => max sz (fact.reg + 1)) 0
+  let step (st : Array (List RegFact) × List RegFact) (fact : RegFact) :
+      Array (List RegFact) × List RegFact :=
+    let values := st.1[fact.reg]?.getD []
+    if values.contains fact then st
+    else (st.1.set! fact.reg (fact :: values), fact :: st.2)
+  (fs.foldl step (Array.replicate size [], [])).2.reverse
 
-private def intersect : List (List RegFact) → List RegFact
+private def scanAndTransferAux (fs : List RegFact) (acc : List CallSite) :
+    List Stmt → List RegFact × List CallSite
+  | [] => (fs, acc.reverse)
+  | s :: rest =>
+    let acc' := match s with
+      | .call _ l a => (l, a, fs) :: acc
+      | _ => acc
+    scanAndTransferAux (transferStmt fs s) acc' rest
+
+private def scanAndTransfer (fs0 : List RegFact) (ss : List Stmt) :
+    List RegFact × List CallSite :=
+  scanAndTransferAux fs0 [] ss
+
+private def bytesLt : List UInt8 → List UInt8 → Bool
+  | [], [] => false
+  | [], _ :: _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs => if a == b then bytesLt as bs else a < b
+
+private def strLt (a b : String) : Bool :=
+  bytesLt a.toUTF8.data.toList b.toUTF8.data.toList
+
+private def mergeLabelsAux : Nat → List (String × Nat) → List (String × Nat) →
+    List (String × Nat)
+  | 0, xs, ys => xs ++ ys
+  | _, [], ys => ys
+  | _, xs, [] => xs
+  | n + 1, x :: xs, y :: ys =>
+    if strLt x.1 y.1 then x :: mergeLabelsAux n xs (y :: ys)
+    else if strLt y.1 x.1 then y :: mergeLabelsAux n (x :: xs) ys
+    else (if x.2 ≤ y.2 then x else y) :: mergeLabelsAux n xs ys
+
+private def mergePass : List (List (String × Nat)) → List (List (String × Nat))
   | [] => []
-  | fs :: rest => fs.filter (fun f => rest.all (fun xs => decide (f ∈ xs)))
+  | [x] => [x]
+  | x :: y :: rest =>
+    mergeLabelsAux (x.length + y.length) x y :: mergePass rest
 
-private def sweep (optimistic : Bool) (p : Program) (cert : RegFactsCert) : RegFactsCert :=
-  (p.entry :: p.helpers.toList).flatMap (fun f => f.blocks.toList.map (fun b =>
-    let ins := incoming cert f b
-    ((f.name, b.id), if b.id = 0 then [] else
-      (if optimistic then ins.flatten else intersect ins).eraseDups)))
+private def sortLabelsAux : Nat → List (List (String × Nat)) → List (String × Nat)
+  | _, [] => []
+  | _, [xs] => xs
+  | 0, xss => xss.flatten
+  | n + 1, xss => sortLabelsAux n (mergePass xss)
 
-private def inferFacts (optimistic : Bool) (p : Program) : Nat → RegFactsCert → RegFactsCert
-  | 0, cert => cert
-  | n + 1, cert =>
-    let next := sweep optimistic p cert
-    if next == cert then cert else inferFacts optimistic p n next
+private def sortLabels (xs : List (String × Nat)) : Array (String × Nat) :=
+  (sortLabelsAux (xs.length + 1) (xs.map fun x => [x])).toArray
+
+private def bsearchLabelAux (tbl : Array (String × Nat)) (lbl : String) :
+    Nat → Nat → Nat → Option Nat
+  | 0, _, _ => none
+  | fuel + 1, lo, hi =>
+    if lo ≥ hi then none
+    else
+      let mid := (lo + hi) / 2
+      match tbl[mid]? with
+      | none => none
+      | some (k, v) =>
+        if lbl == k then some v
+        else if strLt lbl k then bsearchLabelAux tbl lbl fuel lo mid
+        else bsearchLabelAux tbl lbl fuel (mid + 1) hi
+
+private def lookupLabel (tbl : Array (String × Nat)) (lbl : String) : Option Nat :=
+  bsearchLabelAux tbl lbl (tbl.size + 1) 0 tbl.size
+
+private def mergeNatAux {α : Type} :
+    Nat → List (Nat × α) → List (Nat × α) → List (Nat × α)
+  | 0, xs, ys => xs ++ ys
+  | _, [], ys => ys
+  | _, xs, [] => xs
+  | n + 1, x :: xs, y :: ys =>
+    if x.1 ≤ y.1 then x :: mergeNatAux n xs (y :: ys)
+    else y :: mergeNatAux n (x :: xs) ys
+
+private def mergeNatPass {α : Type} : List (List (Nat × α)) → List (List (Nat × α))
+  | [] => []
+  | [x] => [x]
+  | x :: y :: rest => mergeNatAux (x.length + y.length) x y :: mergeNatPass rest
+
+private def sortNatAux {α : Type} : Nat → List (List (Nat × α)) → List (Nat × α)
+  | _, [] => []
+  | _, [xs] => xs
+  | 0, xss => xss.flatten
+  | n + 1, xss => sortNatAux n (mergeNatPass xss)
+
+private def groupByNatAux {α : Type} :
+    List (Nat × α) → List (Nat × List α) → Array (Nat × List α)
+  | [], [] => #[]
+  | [], (k0, vs) :: acc => ((k0, vs.reverse) :: acc).reverse.toArray
+  | (k, v) :: rest, (k0, vs) :: acc =>
+    if k == k0 then groupByNatAux rest ((k0, v :: vs) :: acc)
+    else groupByNatAux rest ((k, [v]) :: (k0, vs.reverse) :: acc)
+  | (k, v) :: rest, [] => groupByNatAux rest [(k, [v])]
+
+private def groupByNat {α : Type} (xs : List (Nat × α)) : Array (Nat × List α) :=
+  let sorted := sortNatAux (xs.length + 1) (xs.map fun x => [x])
+  groupByNatAux sorted []
+
+private def lookupNatAux {α : Type} (tbl : Array (Nat × List α)) (key : Nat) :
+    Nat → Nat → Nat → List α
+  | 0, _, _ => []
+  | fuel + 1, lo, hi =>
+    if lo ≥ hi then []
+    else
+      let mid := (lo + hi) / 2
+      match tbl[mid]? with
+      | none => []
+      | some (k, v) =>
+        if key == k then v
+        else if key < k then lookupNatAux tbl key fuel lo mid
+        else lookupNatAux tbl key fuel (mid + 1) hi
+
+private def lookupNat {α : Type} (tbl : Array (Nat × List α)) (key : Nat) : List α :=
+  lookupNatAux tbl key (tbl.size + 1) 0 tbl.size
+
+private def indexBlocks (f : Func) : Array (Option Block) :=
+  let size := f.blocks.toList.foldl (fun sz b => max sz (b.id + 1)) 0
+  f.blocks.toList.reverse.foldl (fun arr b => arr.set! b.id (some b)) (Array.replicate size none)
+
+private def scanFuncFast (labelTbl : Array (String × Nat)) (f : Func)
+    (blocks : Array (Option Block)) (ent : Array (List RegFact)) :
+    Array (List (List RegFact)) × Array (Nat × List CallSite) :=
+  let initInc : Array (List (List RegFact)) := Array.replicate blocks.size []
+  let (inc, callsRev) := f.blocks.toList.foldl (fun (inc, calls) pred =>
+    let (fs, sites) := scanAndTransfer (ent[pred.id]?.getD []) pred.stmts.toList
+    let calls' := sites.foldl (fun acc site =>
+      match lookupLabel labelTbl site.1 with
+      | some ci => (ci, site) :: acc
+      | none => acc) calls
+    let inc' := (edges pred.term).foldl (fun acc edge =>
+      match blocks[edge.target]? with
+      | some (some target) =>
+        let out := paramFacts (fs ++ edge.extra) target.params edge.args
+        acc.set! edge.target (out :: acc[edge.target]?.getD [])
+      | _ => acc) inc
+    (inc', calls')) (initInc, [])
+  (inc, groupByNat callsRev.reverse)
+
+private def updateFuncEntries (optimistic : Bool) (fi : Nat) (f : Func)
+    (oldEnt : Array (List RegFact)) (incoming : Array (List (List RegFact)))
+    (incomingSites : List CallSite) : Array (List RegFact) × Bool :=
+  f.blocks.toList.foldl (fun (cur, ch) b =>
+    let ins := (incoming[b.id]?.getD []).reverse
+    let fs :=
+      if b.id == 0 then
+        if fi == 0 then [] else
+          f.params.toList.flatMap fun r => andFacts r fun m =>
+            supportsMask incomingSites f r m &&
+              ins.all fun xs => decide (.masked r m ∈ xs)
+      else if optimistic then ins.flatten
+      else match ins with
+        | [] => []
+        | first :: rest => first.filter (fun fact => rest.all (fun xs => fact ∈ xs))
+    let ufs := uniqueFactsFast fs
+    let ch' := ch || (ufs != (oldEnt[b.id]?.getD []))
+    (cur.set! b.id ufs, ch')) (oldEnt, false)
+
+private def workLoopFast (funcs : Array (Func × Array (Option Block)))
+    (labelTbl : Array (String × Nat)) (calleesOf callersOf : Array (List Nat))
+    (optimistic : Bool) :
+    Nat → List Nat → List Nat → Array Bool → Array (Array (List RegFact)) →
+    Array (Array (Nat × List CallSite)) → Array (Array (List RegFact))
+  | 0, _, _, _, entries, _ => entries
+  | fuel + 1, queue, back, inQueue, entries, emitted =>
+    let pop? := match queue with
+      | x :: xs => some (x, xs, back)
+      | [] => match back.reverse with
+        | x :: xs => some (x, xs, [])
+        | [] => none
+    match pop? with
+    | none => entries
+    | some (fi, q', b') =>
+      let inQ0 := inQueue.set! fi false
+      match funcs[fi]? with
+      | none => workLoopFast funcs labelTbl calleesOf callersOf optimistic fuel q' b' inQ0 entries emitted
+      | some (f, blocks) =>
+        let oldEnt := entries[fi]?.getD #[]
+        let (incoming, newCalls) := scanFuncFast labelTbl f blocks oldEnt
+        let incomingSites : List CallSite :=
+          if fi == 0 then [] else
+            (callersOf[fi]?.getD []).foldl (fun acc caller =>
+              acc ++ lookupNat (emitted[caller]?.getD #[]) fi) []
+        let (newEnt, entChanged) :=
+          updateFuncEntries optimistic fi f oldEnt incoming incomingSites
+        let entries1 := if entChanged then entries.set! fi newEnt else entries
+        let (inQ1, b1) :=
+          if entChanged && !(inQ0[fi]?.getD false) then (inQ0.set! fi true, fi :: b')
+          else (inQ0, b')
+        let finalCalls := if entChanged then (scanFuncFast labelTbl f blocks newEnt).2 else newCalls
+        let (emitted1, inQ2, b2) :=
+          if finalCalls != (emitted[fi]?.getD #[]) then
+            let em1 := emitted.set! fi finalCalls
+            (calleesOf[fi]?.getD []).foldl (fun (e, iq, bk) ci =>
+              if !(iq[ci]?.getD false) then (e, iq.set! ci true, ci :: bk) else (e, iq, bk))
+              (em1, inQ1, b1)
+          else (emitted, inQ1, b1)
+        workLoopFast funcs labelTbl calleesOf callersOf optimistic fuel q' b2 inQ2 entries1 emitted1
+
+/-- Dependency-driven worklist inference using O(1) array block/function indexing, O(log H)
+callee label lookup, and per-caller binary-searched callee buckets (`groupByNat`/`lookupNat`).
+Purely structural so `decide` and `decide +kernel` both reduce it cleanly.
+Untrusted: `computeRegFactsBudget` validates the result via `checkRegFacts`. -/
+private def inferRegFactsFast (p : Program) (budget : Option Nat := none) : RegFactsCert :=
+  let funcs := ((p.entry :: p.helpers.toList).map fun f => (f, indexBlocks f)).toArray
+  let nFuncs := funcs.size
+  let labelPairs := (List.range (nFuncs - 1)).filterMap fun j =>
+    match funcs[j + 1]? with
+    | some (f, _) => some (f.labelPrefix, j + 1)
+    | none => none
+  let labelTbl := sortLabels labelPairs
+  let (calleesOf, callersOf) := (List.range nFuncs).foldl (fun (ce, cr) fi =>
+    match funcs[fi]? with
+    | none => (ce, cr)
+    | some (f, _) =>
+      let rawCallees := f.blocks.toList.foldl (fun acc b =>
+        b.stmts.toList.foldl (fun acc2 s =>
+          match s with
+          | .call _ l _ =>
+            match lookupLabel labelTbl l with
+            | some ci => (ci, ()) :: acc2
+            | none => acc2
+          | _ => acc2) acc) []
+      let uniqueCallees := (groupByNat rawCallees).toList.map Prod.fst
+      let cr' := uniqueCallees.foldl (fun crAcc ci =>
+        crAcc.set! ci (fi :: crAcc[ci]?.getD [])) cr
+      (ce.set! fi uniqueCallees, cr')) (Array.replicate nFuncs [], Array.replicate nFuncs [])
+  let totalBlocks := funcs.toList.foldl (fun n q => n + q.1.blocks.size) 1
+  let maxPops := (budget.getD totalBlocks) * (nFuncs + 1)
+  let runPhase (optimistic : Bool) (initEntries : Array (Array (List RegFact))) :
+      Array (Array (List RegFact)) :=
+    let initEmitted := (List.range nFuncs).foldl (fun em fi =>
+      match funcs[fi]? with
+      | some (f, blocks) =>
+        em.set! fi (scanFuncFast labelTbl f blocks (initEntries[fi]?.getD #[])).2
+      | none => em) (Array.replicate nFuncs #[])
+    workLoopFast funcs labelTbl calleesOf callersOf optimistic maxPops
+      (List.range nFuncs) [] (Array.replicate nFuncs true) initEntries initEmitted
+  let emptyEntries := (funcs.toList.map fun (_, blocks) => Array.replicate blocks.size []).toArray
+  let opt := runPhase true emptyEntries
+  let cons := runPhase false opt
+  ((List.range nFuncs).flatMap fun fi =>
+    match funcs[fi]? with
+    | none => []
+    | some (f, _) =>
+      let ent := cons[fi]?.getD #[]
+      f.blocks.toList.map fun b => ((f.name, b.id), ent[b.id]?.getD []))
+
+private def inferRegFactsFuel (p : Program) : Nat → RegFactsCert
+  | 0 => []
+  | fuel + 1 => inferRegFactsFast p (some (fuel + 1))
 
 /-- Bounded inference is untrusted. Independent validation checks its post-fixpoint.
 If the bound is insufficient, the empty entry table remains a conservative certificate. -/
-def computeRegFacts (p : Program) : RegFactsCert :=
-  let fuel := (p.entry :: p.helpers.toList).foldl (fun n f => n + f.blocks.size) 1
-  let candidates := inferFacts true p fuel []
-  let proposed := inferFacts false p fuel candidates
+def computeRegFactsBudget (p : Program) (budget : Option Nat := none) : RegFactsCert :=
+  let fuel := budget.getD ((p.entry :: p.helpers.toList).foldl (fun n f => n + f.blocks.size) 1)
+  let proposed := inferRegFactsFuel p fuel
   if checkRegFacts p proposed then proposed else []
+
+def computeRegFacts (p : Program) : RegFactsCert :=
+  computeRegFactsBudget p none
 
 theorem findBlock_mem {bs : List Block} {bid b} (h : findBlock? bs bid = some b) :
     b ∈ bs ∧ b.id = bid := by
@@ -500,17 +778,54 @@ theorem findHelper_mem {fs : List Func} {lbl f}
     (h : ProgramRefinement.findHelper? fs lbl = some f) : f ∈ fs := by
   exact List.mem_of_find?_eq_some h
 
-/-- Cursor facts include a checked function and the exact final-IR statement prefix. -/
-def CursorFactsOk (cert : RegFactsCert) (c : IRCursor) : Prop :=
-  checkFunc cert c.func = true ∧ ∃ b i,
+theorem scan_mem {xs : List Stmt} {i : Nat} {d l a rest} (fs : List RegFact)
+    (hd : xs.drop i = .call d l a :: rest) :
+    (l, a, transferBlock fs (xs.take i)) ∈ scanCalls fs xs := by
+  induction i generalizing xs fs with
+  | zero =>
+    simp only [List.drop_zero] at hd
+    simp [hd, scanCalls, transferBlock]
+  | succ i ih =>
+    cases xs with
+    | nil => simp at hd
+    | cons s xs =>
+      have ht := ih (transferStmt fs s) (xs := xs) hd
+      cases s
+      all_goals first | exact ht | exact List.mem_cons_of_mem _ ht
+
+theorem callArg_mask_sound {c : IRCursor} {fs : List RegFact} {a : Array VReg} {i m}
+    (hh : FactsHold fs c.st) (ha : argOK i m a fs = true) (hi : i < a.toList.length) :
+    let v := (a.toList.map c.st.vregs)[i]'(by simpa using hi)
+    v &&& m = v := by
+  simp only [argOK, List.getElem?_eq_getElem hi, Option.any_some] at ha
+  simpa only [List.getElem_map] using hasMask_sound hh ha
+
+theorem calleeInit_param_mask {c : IRCursor} {f : Func} {b : Block} {a : Array VReg} {r m fs}
+    (hh : FactsHold fs c.st) (hn : listNoDup f.params.toList = true)
+    (hr : r ∈ f.params.toList) (hz : (a.size == f.params.size) = true)
+    (ha : argOK (f.params.toList.idxOf r) m a fs = true) :
+    (RegFact.masked r m).Holds (calleeInit c f b a).st := by
+  have hi := List.idxOf_lt_length_iff.mpr hr
+  have he : f.params.toList.length = (a.toList.map c.st.vregs).length := by
+    simp [eq_of_beq hz]
+  have hj := hi
+  rw [he, List.length_map] at hj
+  have hv := callArg_mask_sound (c := c) hh ha hj
+  simp only [RegFact.Holds, calleeInit, ProgramRefinement.initFuncIRState]
+  rw [← List.getElem_idxOf hi, bindParallelVals_vregs_mem_nodup _ _ _ he hn _ hi]
+  exact hv
+
+/-- Cursor facts include program membership, a checked function, and the exact statement prefix. -/
+def CursorFactsOk (p : Program) (cert : RegFactsCert) (c : IRCursor) : Prop :=
+  (c.func ∈ p.entry :: p.helpers.toList ∧ checkFunc cert c.func = true) ∧ ∃ b i,
     findBlock? c.func.blocks.toList c.bid = some b ∧
     c.stmts = b.stmts.toList.drop i ∧ i ≤ b.stmts.size ∧
     FactsHold (transferBlock (entryFacts cert c.func c.bid) (b.stmts.toList.take i)) c.st
 
-def StackFactsOk (_p : Program) (cert : RegFactsCert) (cs : List IRCursor) : Prop :=
-  ∀ c ∈ cs, CursorFactsOk cert c
+def StackFactsOk (p : Program) (cert : RegFactsCert) (cs : List IRCursor) : Prop :=
+  ∀ c ∈ cs, CursorFactsOk p cert c
 
-theorem cursor_atLoc {p cert loc c} (h : CursorFactsOk cert c)
+theorem cursor_atLoc {p cert loc c} (h : CursorFactsOk p cert c)
     (hf : loc.func? p = some c.func) (hb : c.bid = loc.blockId)
     {blk : Block} (hblk : findBlock? c.func.blocks.toList c.bid = some blk)
     (hs : c.stmts = blk.stmts.toList.drop loc.stmtIdx) : FactsHold (atLoc p cert loc) c.st := by
@@ -518,7 +833,8 @@ theorem cursor_atLoc {p cert loc c} (h : CursorFactsOk cert c)
   have he : b = blk := Option.some.inj (hfind.symm.trans hblk)
   subst b
   have hd := List.drop_eq_drop_iff.mp (hdrop.symm.trans hs)
-  have ht : blk.stmts.toList.take i = blk.stmts.toList.take loc.stmtIdx := List.take_eq_take_iff.mpr hd
+  have ht : blk.stmts.toList.take i = blk.stmts.toList.take loc.stmtIdx :=
+    List.take_eq_take_iff.mpr hd
   simpa [atLoc, hf, ← hb, hblk, ht] using hh
 
 theorem prefix_step {xs : List Stmt} {i : Nat} {s rest} (h : xs.drop i = s :: rest)
@@ -526,10 +842,10 @@ theorem prefix_step {xs : List Stmt} {i : Nat} {s rest} (h : xs.drop i = s :: re
     transferBlock fs (xs.take (i + 1)) = transferStmt (transferBlock fs (xs.take i)) s := by
   simp [List.take_add, h, transferBlock, List.foldl_append]
 
-theorem cursor_stmt {cert c s rest st'} (h : CursorFactsOk cert c)
+theorem cursor_stmt {p cert c s rest st'} (h : CursorFactsOk p cert c)
     (hs : c.stmts = s :: rest)
     (htransfer : ∀ fs, FactsHold fs c.st → FactsHold (transferStmt fs s) st') :
-    CursorFactsOk cert { c with stmts := rest, st := st' } := by
+    CursorFactsOk p cert { c with stmts := rest, st := st' } := by
   obtain ⟨hc, b, i, hb, hdrop, hi, hh⟩ := h
   have hd : b.stmts.toList.drop i = s :: rest := hdrop.symm.trans hs
   have hlen := congrArg List.length hd
@@ -539,11 +855,11 @@ theorem cursor_stmt {cert c s rest st'} (h : CursorFactsOk cert c)
   · rw [prefix_step hd]
     exact htransfer _ hh
 
-theorem cursor_jump {cert c blk tb tgt args} (h : CursorFactsOk cert c)
+theorem cursor_jump {p cert c blk tb tgt args} (h : CursorFactsOk p cert c)
     (hs : c.stmts = []) (hb : findBlock? c.func.blocks.toList c.bid = some blk)
     (he : evalIRTerm blk.term c.st = .jump tgt args)
     (ht : findBlock? c.func.blocks.toList tgt = some tb) :
-    CursorFactsOk cert { c with
+    CursorFactsOk p cert { c with
       bid := tgt
       stmts := tb.stmts.toList
       st := LowerProofs.bindBlockParams tb.params args c.st } := by
@@ -554,7 +870,7 @@ theorem cursor_jump {cert c blk tb tgt args} (h : CursorFactsOk cert c)
   rw [List.take_of_length_le hlen] at hh
   obtain ⟨edge, hedge, htarget, hargs, hextra⟩ := edge_sound he
   obtain ⟨hmem, hid⟩ := findBlock_mem hb
-  have hv := List.all_eq_true.mp (Bool.and_eq_true_iff.mp hc).2 blk hmem
+  have hv := List.all_eq_true.mp hc.2 blk hmem
   have hv := List.all_eq_true.mp hv edge hedge
   rw [htarget, hargs, ht] at hv
   dsimp only at hv
@@ -566,7 +882,7 @@ theorem cursor_jump {cert c blk tb tgt args} (h : CursorFactsOk cert c)
   simpa [hid] using of_decide_eq_true hsub
 
 theorem IRStep_preserves_facts {p cert c c'} (step : IRStep p c c')
-    (h : CursorFactsOk cert c) : CursorFactsOk cert c' := by
+    (h : CursorFactsOk p cert c) : CursorFactsOk p cert c' := by
   cases step with
   | plain hs _ he => exact cursor_stmt h hs (fun _ hh => transfer_sound hh he)
   | syscall hs _ =>
@@ -575,13 +891,36 @@ theorem IRStep_preserves_facts {p cert c c'} (step : IRStep p c c')
     exact cursor_stmt h hs (fun _ hh => host_sound hh)
   | jump hs hb he ht _ => exact cursor_jump h hs hb he ht
 
-theorem cursor_entry {cert f blk st env} (hc : checkFunc cert f = true)
-    (hb : findBlock? f.blocks.toList 0 = some blk) :
-    CursorFactsOk cert ⟨f, 0, blk.stmts.toList, st, env⟩ := by
-  refine ⟨hc, blk, 0, hb, rfl, Nat.zero_le _, ?_⟩
-  have he : entryFacts cert f 0 = [] := by
-    simpa using (Bool.and_eq_true_iff.mp hc).1
-  simp [transferBlock, he, FactsHold]
+theorem checkHelperEntry_sound {p C c d l a rest f} (b : Block)
+    (h : CursorFactsOk p C c) (hs : c.stmts = .call d l a :: rest)
+    (hf : ProgramRefinement.findHelper? p.helpers.toList l = some f)
+    (hz : (a.size == f.params.size) = true)
+    (hk : checkHelperEntry (sites p C) C f = true) :
+    FactsHold (entryFacts C f 0) (calleeInit c f b a).st := by
+  obtain ⟨⟨hmem, _⟩, blk, i, hb, hd, _, hh⟩ := h
+  obtain ⟨hm, hid⟩ := findBlock_mem hb
+  have hl : f.labelPrefix = l := by simpa using List.find?_some hf
+  subst l
+  let fs := transferBlock (entryFacts C c.func c.bid) (blk.stmts.toList.take i)
+  have ht : (f.labelPrefix, a, fs) ∈ callsTo (sites p C) f := by
+    refine List.mem_filter.mpr ⟨List.mem_flatMap.mpr ⟨_, hmem,
+      List.mem_flatMap.mpr ⟨_, hm, ?_⟩⟩, by simp⟩
+    rw [hid]
+    exact scan_mem _ (hd.symm.trans hs)
+  intro fact hfact
+  have ok := List.all_eq_true.mp hk fact hfact
+  cases fact with
+  | masked r m =>
+    change supportsMask _ _ r m = true at ok
+    simp only [supportsMask, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ok
+    exact calleeInit_param_mask (c := c) hh ok.1.1.2 ok.1.2 hz (ok.2 _ ht).2
+  | _ => contradiction
+
+theorem cursor_entry {p cert f blk st env} (hm : f ∈ p.entry :: p.helpers.toList)
+    (hc : checkFunc cert f = true) (hb : findBlock? f.blocks.toList 0 = some blk)
+    (he : FactsHold (entryFacts cert f 0) st) :
+    CursorFactsOk p cert ⟨f, 0, blk.stmts.toList, st, env⟩ :=
+  ⟨⟨hm, hc⟩, blk, 0, hb, rfl, Nat.zero_le _, he⟩
 
 theorem StackStep_preserves_facts {p cert a b} (hc : checkRegFacts p cert = true)
     (step : StackStep p a b) (h : StackFactsOk p cert a) : StackFactsOk p cert b := by
@@ -591,11 +930,13 @@ theorem StackStep_preserves_facts {p cert a b} (hc : checkRegFacts p cert = true
     rcases List.mem_cons.mp hc' with rfl | hm
     · exact IRStep_preserves_facts step (h _ List.mem_cons_self)
     · exact h _ (List.mem_cons_of_mem _ hm)
-  | push hs hf hsize hb =>
+  | @push _ _ _ _ _ _ _ blk0 hs hf hsize hb =>
     intro c hc'
     rcases List.mem_cons.mp hc' with rfl | hm
     · have hfunc := List.all_eq_true.mp (Bool.and_eq_true_iff.mp hc).2 _ (findHelper_mem hf)
-      exact cursor_entry hfunc hb
+      obtain ⟨hedge, hcheck⟩ := Bool.and_eq_true_iff.mp hfunc
+      exact cursor_entry (List.mem_cons_of_mem _ (findHelper_mem hf)) hedge hb
+        (checkHelperEntry_sound blk0 (h _ List.mem_cons_self) hs hf hsize hcheck)
     · exact h _ hm
   | pop hs hret =>
     intro c hc'
@@ -613,16 +954,15 @@ theorem StackSegs_preserves_facts {p cert a b} (hc : checkRegFacts p cert = true
 theorem empty_checked (p : Program) : checkRegFacts p [] = true := by
   have hf : ∀ f, checkFunc [] f = true := by
     intro f
-    simp only [checkFunc, entryFacts, List.lookup_nil, Option.getD_none, List.isEmpty_nil,
-      Bool.true_and, List.all_eq_true]
+    simp only [checkFunc, entryFacts, List.lookup_nil, Option.getD_none, List.all_eq_true]
     intro b _ e _
     split
     · rfl
     · simp
-  simp [checkRegFacts, hf]
+  simp [checkRegFacts, checkHelperEntry, entryFacts, hf]
 
 theorem compute_checked (p : Program) : checkRegFacts p (computeRegFacts p) = true := by
-  unfold computeRegFacts
+  unfold computeRegFacts computeRegFactsBudget
   dsimp only
   split
   next h => exact h
@@ -666,7 +1006,11 @@ theorem lift_entry {K ctx} (hc : checkRegFacts ctx.target (computeRegFacts ctx.t
   intro c hm
   have he : c = initCursor ctx.target x blk := List.mem_singleton.mp hm
   subst c
-  exact cursor_entry (Bool.and_eq_true_iff.mp hc).1 hb
+  obtain ⟨hroot, _⟩ := Bool.and_eq_true_iff.mp hc
+  obtain ⟨hempty, hfunc⟩ := Bool.and_eq_true_iff.mp hroot
+  have hnil : entryFacts (computeRegFacts ctx.target) ctx.target.entry 0 = [] := by
+    simpa using hempty
+  exact cursor_entry List.mem_cons_self hfunc hb (by simp [hnil, FactsHold])
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerRegFacts."
 
@@ -676,5 +1020,8 @@ end LeanSVM.Compiler.LowerRegFacts
 #print axioms LeanSVM.Compiler.LowerRegFacts.edge_sound
 #print axioms LeanSVM.Compiler.LowerRegFacts.IRStep_preserves_facts
 #print axioms LeanSVM.Compiler.LowerRegFacts.StackSegs_preserves_facts
-
 #print axioms LeanSVM.Compiler.LowerRegFacts.hasMask_sound
+#print axioms LeanSVM.Compiler.LowerRegFacts.scan_mem
+#print axioms LeanSVM.Compiler.LowerRegFacts.callArg_mask_sound
+#print axioms LeanSVM.Compiler.LowerRegFacts.calleeInit_param_mask
+#print axioms LeanSVM.Compiler.LowerRegFacts.checkHelperEntry_sound

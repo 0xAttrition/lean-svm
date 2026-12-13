@@ -3516,6 +3516,194 @@ theorem failing_tail_chain_depth10_fast :
 
 end Step98f3b
 
+namespace Step98dHelperMasks
+
+open LowerRegFacts
+
+private def mkHelper (name prefixStr : String) (params : Array VReg) (stmts : Array Stmt)
+    (term : Term := .ret 3) (extraBlocks : Array Block := #[]) : Func :=
+  { name := name, labelPrefix := prefixStr, params := params, isEntry := false
+    blocks := #[{ id := 0, stmts := stmts, term := term }] ++ extraBlocks }
+
+private def mkEntry (stmts : Array Stmt) (term : Term := .ret 0) : Func :=
+  { name := "entry", labelPrefix := "entry_", params := #[0, 1], isEntry := true
+    blocks := #[{ id := 0, stmts := stmts, term := term }] }
+
+private def helper32 : Func :=
+  mkHelper "h32" "fn_h32_" #[3] #[.constImm 4 7, .cmp .eq 5 3 4] (.ret 5)
+
+/-- 16 callers passing masked 32-bit arguments infer `.masked 3 0xffffffff`. -/
+def prog16Callers : Program :=
+  let calls := (List.range 16).foldl (fun acc _ =>
+    acc.push (.load .b4 10 0 0) |>.push (.call (some 11) "fn_h32_" #[10])) #[]
+  { entry := mkEntry calls (.ret 11), helpers := #[helper32], rodata := ByteArray.empty }
+
+/-- Helper forwarding a masked byte parameter to a second helper infers `.masked 3 0xff`. -/
+def progForwardByte : Program :=
+  let h2 := mkHelper "h2" "fn_h2_" #[3] #[] (.ret 3)
+  let h1 := mkHelper "h1" "fn_h1_" #[2] #[.call (some 4) "fn_h2_" #[2]] (.ret 4)
+  { entry := mkEntry #[.load .b1 10 0 0, .call (some 11) "fn_h1_" #[10]] (.ret 11)
+    helpers := #[h1, h2], rodata := ByteArray.empty }
+
+/-- Byte and 32-bit callers together infer the common 32-bit mask only. -/
+def progMixedWidth : Program :=
+  { entry := mkEntry #[.load .b1 10 0 0, .call (some 11) "fn_h32_" #[10],
+      .load .b4 12 0 0, .call (some 13) "fn_h32_" #[12]] (.ret 13)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+/-- One unknown caller out of two rejects any forged mask on the helper. -/
+def progOneUnknown : Program :=
+  { entry := mkEntry #[.load .b4 10 0 0, .call (some 11) "fn_h32_" #[10],
+      .call (some 12) "fn_h32_" #[1]] (.ret 12)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+/-- Destination aliasing the argument register uses the pre-call mask safely. -/
+def progDestAlias : Program :=
+  { entry := mkEntry #[.load .b4 10 0 0, .call (some 10) "fn_h32_" #[10]] (.ret 10)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+/-- Mask established only after the call or clobbered before the call is rejected. -/
+def progAfterOrClobbered : Program :=
+  { entry := mkEntry #[.call (some 11) "fn_h32_" #[1], .load .b4 1 0 0] (.ret 11)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+def progClobberedBefore : Program :=
+  { entry := mkEntry #[.load .b4 10 0 0, .load .b8 10 0 0, .call (some 11) "fn_h32_" #[10]] (.ret 11)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+/-- Duplicate parameters, wrong arity, and wrong positional argument are rejected. -/
+def progDupParam : Program :=
+  let hDup := mkHelper "hDup" "fn_hDup_" #[3, 3] #[] (.ret 3)
+  { entry := mkEntry #[.load .b4 10 0 0, .call (some 11) "fn_hDup_" #[10, 10]] (.ret 11)
+    helpers := #[hDup], rodata := ByteArray.empty }
+
+def progWrongArity : Program :=
+  { entry := mkEntry #[.load .b4 10 0 0, .call (some 11) "fn_h32_" #[10, 10]] (.ret 11)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+def progWrongPos : Program :=
+  let hTwo := mkHelper "hTwo" "fn_hTwo_" #[3, 4] #[] (.ret 3)
+  { entry := mkEntry #[.load .b4 10 0 0, .call (some 11) "fn_hTwo_" #[1, 10]] (.ret 11)
+    helpers := #[hTwo], rodata := ByteArray.empty }
+
+/-- Clobbering CFG backedge into helper block zero rejects the forged entry mask. -/
+def progBackedge : Program :=
+  let hLoop := mkHelper "hLoop" "fn_hLoop_" #[3] #[] (.jmp 1 #[])
+    #[{ id := 1, params := #[], stmts := #[.load .b8 3 0 0], term := .jmp 0 #[] }]
+  { entry := mkEntry #[.load .b4 10 0 0, .call (some 11) "fn_hLoop_" #[10]] (.ret 11)
+    helpers := #[hLoop], rodata := ByteArray.empty }
+
+/-- Uncalled helper must not accept any forged entry mask. -/
+def progUncalled : Program :=
+  { entry := mkEntry #[.load .b4 10 0 0] (.ret 10)
+    helpers := #[helper32], rodata := ByteArray.empty }
+
+/-- Distinct caller functions both passing masked args infer the mask, while adding an unknown
+caller function rejects it. -/
+def progMultiCaller : Program :=
+  let c1 := mkHelper "c1" "fn_c1_" #[2] #[.load .b4 10 2 0, .call (some 11) "fn_h32_" #[10]] (.ret 11)
+  let c2 := mkHelper "c2" "fn_c2_" #[2] #[.load .b1 10 2 0, .call (some 11) "fn_h32_" #[10]] (.ret 11)
+  { entry := mkEntry #[.call (some 5) "fn_c1_" #[0], .call (some 6) "fn_c2_" #[0]] (.ret 6)
+    helpers := #[c1, c2, helper32], rodata := ByteArray.empty }
+
+def progMultiCallerUnknown : Program :=
+  let c1 := mkHelper "c1" "fn_c1_" #[2] #[.load .b4 10 2 0, .call (some 11) "fn_h32_" #[10]] (.ret 11)
+  let c2 := mkHelper "c2" "fn_c2_" #[2] #[.call (some 11) "fn_h32_" #[2]] (.ret 11)
+  { entry := mkEntry #[.call (some 5) "fn_c1_" #[0], .call (some 6) "fn_c2_" #[0]] (.ret 6)
+    helpers := #[c1, c2, helper32], rodata := ByteArray.empty }
+
+/-- Second parameter position masked while first is unmasked infers `.masked 4 0xff` only. -/
+def progSecondParam : Program :=
+  let hTwo := mkHelper "hTwo" "fn_hTwo_" #[3, 4] #[] (.ret 4)
+  { entry := mkEntry #[.load .b1 10 0 0, .call (some 11) "fn_hTwo_" #[1, 10]] (.ret 11)
+    helpers := #[hTwo], rodata := ByteArray.empty }
+
+/-- Join rollback fixture: 6 failing join candidates precede the valid block, and every failing
+candidate executes a matching `UInt64.add` binding (which queries `regFacts`) before failing on
+the second binding and rolling back, exercising that whole-program register facts are initialized
+once at `emitRaw` / `joinSearchAttempts` and never recomputed on speculative rollback. -/
+def rollbackJoinSource : MonoProgram :=
+  ⟨`rbEntry, [⟨`rbEntry, [0],
+    .jp 10 [1]
+      (.letBind 2 (.app `UInt64.add [.var 1, .var 1])
+        (.letBind 3 (.app `UInt64.sub [.var 2, .var 1]) (.ret 3)))
+      (.ret 0)⟩]⟩
+
+def rollbackJoinTarget : Program :=
+  let bad : List Block := (List.range 6).map fun k =>
+    { id := k + 1, params := #[10 + k],
+      stmts := #[.binOp .add64 (20 + k) (10 + k) (10 + k),
+        .binOp .xor64 (30 + k) (20 + k) (10 + k)],
+      term := .ret (30 + k) }
+  let good : Block :=
+    { id := 7, params := #[1],
+      stmts := #[.binOp .add64 2 1 1, .binOp .sub64 3 2 1],
+      term := .ret 3 }
+  let entryB : Block := { id := 0, stmts := #[], term := .ret 0 }
+  let entryF : Func :=
+    { name := "rbEntry", labelPrefix := "rbEntry_", params := #[0], isEntry := true,
+      blocks := #[entryB] ++ bad.toArray ++ #[good] }
+  { entry := entryF, helpers := #[], rodata := ByteArray.empty }
+
+theorem positive_masks_and_replay_agree :
+    entryFacts (computeRegFacts prog16Callers) helper32 0 = [.masked 3 0xffffffff] ∧
+    entryFacts (computeRegFacts progForwardByte) (progForwardByte.helpers[1]!) 0 = [.masked 3 0xff] ∧
+    entryFacts (computeRegFacts progMixedWidth) helper32 0 = [.masked 3 0xffffffff] ∧
+    entryFacts (computeRegFacts progDestAlias) helper32 0 = [.masked 3 0xffffffff] ∧
+    entryFacts (computeRegFacts progMultiCaller) helper32 0 = [.masked 3 0xffffffff] ∧
+    entryFacts (computeRegFacts progSecondParam) (progSecondParam.helpers[0]!) 0 =
+      [.masked 4 0xff] := by
+  decide +kernel
+
+theorem replay_agrees_all_fixtures :
+    LowerTrace.replayRegFacts prog16Callers = computeRegFacts prog16Callers ∧
+    LowerTrace.replayRegFacts progForwardByte = computeRegFacts progForwardByte ∧
+    LowerTrace.replayRegFacts progMixedWidth = computeRegFacts progMixedWidth ∧
+    LowerTrace.replayRegFacts progDestAlias = computeRegFacts progDestAlias ∧
+    LowerTrace.replayRegFacts progOneUnknown = computeRegFacts progOneUnknown ∧
+    LowerTrace.replayRegFacts progAfterOrClobbered = computeRegFacts progAfterOrClobbered ∧
+    LowerTrace.replayRegFacts progClobberedBefore = computeRegFacts progClobberedBefore ∧
+    LowerTrace.replayRegFacts progDupParam = computeRegFacts progDupParam ∧
+    LowerTrace.replayRegFacts progWrongArity = computeRegFacts progWrongArity ∧
+    LowerTrace.replayRegFacts progWrongPos = computeRegFacts progWrongPos ∧
+    LowerTrace.replayRegFacts progBackedge = computeRegFacts progBackedge ∧
+    LowerTrace.replayRegFacts progUncalled = computeRegFacts progUncalled ∧
+    LowerTrace.replayRegFacts progMultiCaller = computeRegFacts progMultiCaller ∧
+    LowerTrace.replayRegFacts progMultiCallerUnknown = computeRegFacts progMultiCallerUnknown ∧
+    LowerTrace.replayRegFacts progSecondParam = computeRegFacts progSecondParam :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem forged_masks_rejected :
+    checkRegFacts progOneUnknown [(("h32", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progAfterOrClobbered [(("h32", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progClobberedBefore [(("h32", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progDupParam [(("hDup", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progWrongArity [(("h32", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progWrongPos [(("hTwo", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progBackedge [(("hLoop", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progUncalled [(("h32", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts progMultiCallerUnknown [(("h32", 0), [.masked 3 0xffffffff])] = false ∧
+    checkRegFacts prog16Callers [(("h32", 0), [.eqImm 3 0])] = false ∧
+    checkRegFacts prog16Callers [(("h32", 0), [.isBit 3])] = false ∧
+    checkRegFacts prog16Callers [(("h32", 0), [.masked 99 0xffffffff])] = false ∧
+    checkRegFacts prog16Callers [(("entry", 0), [.masked 0 0xffffffff])] = false ∧
+    checkRegFacts prog16Callers [(("h32", 0), [.masked 3 0xff])] = false := by
+  decide +kernel
+
+theorem rollback_reuses_facts :
+    (match LowerTrace.joinSearchAttempts rollbackJoinSource.entry rollbackJoinTarget
+        rollbackJoinSource false with
+      | .ok n => n == 7
+      | .error _ => false) = true ∧
+    (match LowerTrace.emitRaw rollbackJoinSource.entry rollbackJoinTarget
+        rollbackJoinSource [] false with
+      | .ok ev => LowerABIEndToEnd.validateLowerProgramABI rollbackJoinSource []
+          rollbackJoinTarget ev.lowerCert .exactHost
+      | .error _ => false) = true := by
+  decide +kernel
+
+end Step98dHelperMasks
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -3755,3 +3943,7 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.tail_wrapper_accepted
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.wrong_tail_ret_rejected
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.failing_tail_chain_depth10_fast
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98dHelperMasks.positive_masks_and_replay_agree
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98dHelperMasks.replay_agrees_all_fixtures
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98dHelperMasks.forged_masks_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98dHelperMasks.rollback_reuses_facts

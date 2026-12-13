@@ -261,61 +261,10 @@ theorem indexedMemo_lookup_eq (entries : List (ReplayKey × Nat)) (key : ReplayK
     · simp [indexMemo, memoLookup_insert, h]
     · simp [indexMemo, memoLookup_insert, ih, h]
 
-/-- Stable deduplication for untrusted inference, indexed by the complete fact. -/
-private def uniqueFacts (fs : List LowerRegFacts.RegFact) : List LowerRegFacts.RegFact := Id.run do
-  let size := fs.foldl (fun size fact => max size (fact.reg + 1)) 0
-  let mut seen : Array (List LowerRegFacts.RegFact) := Array.replicate size []
-  let mut out := #[]
-  for fact in fs do
-    let values := seen[fact.reg]?.getD []
-    if !values.contains fact then
-      seen := seen.set! fact.reg (fact :: values)
-      out := out.push fact
-  return out.toList
-
-/-- The same bounded inference as `computeRegFacts`, with predecessor outputs computed
-    once per sweep. Buckets retain source block/edge order, including first-hit fact order.
+/-- Replay register fact table using the shared indexed worklist inference engine.
     This is only a replay hint: the existing independent fact checker remains authoritative. -/
-def replayRegFacts (p : Program) (budget : Option Nat := none) : LowerRegFacts.RegFactsCert := Id.run do
-  let funcs := (p.entry :: p.helpers.toList).map fun f => Id.run do
-    let size := f.blocks.foldl (fun size b => max size (b.id + 1)) 0
-    let mut blocks : Array (Option Block) := Array.replicate size none
-    for b in f.blocks.toList.reverse do
-      blocks := blocks.set! b.id (some b)
-    return (f, blocks)
-  let fuel := budget.getD (funcs.foldl (fun n q => n + q.1.blocks.size) 1)
-  let sweep (optimistic : Bool) (cert : LowerRegFacts.RegFactsCert) := Id.run do
-    let mut next := #[]
-    for (f, blocks) in funcs do
-      let mut entries : Array (List LowerRegFacts.RegFact) := Array.replicate blocks.size []
-      for (key, fs) in cert.reverse do
-        if key.1 == f.name then entries := entries.set! key.2 fs
-      let mut incoming : Array (List (List LowerRegFacts.RegFact)) := Array.replicate blocks.size []
-      for pred in f.blocks do
-        let fs := LowerRegFacts.transferBlock
-          (entries[pred.id]?.getD []) pred.stmts.toList
-        for edge in LowerRegFacts.edges pred.term do
-          if let some (some target) := blocks[edge.target]? then
-            let out := LowerRegFacts.paramFacts (fs ++ edge.extra) target.params edge.args
-            incoming := incoming.modify edge.target (out :: ·)
-      for b in f.blocks do
-        let ins := (incoming[b.id]?.getD []).reverse
-        let fs := if b.id == 0 then [] else
-          if optimistic then ins.flatten else
-            match ins with
-            | [] => []
-            | first :: rest => first.filter (fun fact => rest.all (fun fs => fact ∈ fs))
-        next := next.push ((f.name, b.id), uniqueFacts fs)
-    return next.toList
-  let infer (optimistic : Bool) (initial : LowerRegFacts.RegFactsCert) := Id.run do
-    let mut cert := initial
-    for _ in [:fuel] do
-      let next := sweep optimistic cert
-      if next == cert then return cert
-      cert := next
-    return cert
-  let proposed := infer false (infer true [])
-  return if LowerRegFacts.checkRegFacts p proposed then proposed else []
+def replayRegFacts (p : Program) (budget : Option Nat := none) : LowerRegFacts.RegFactsCert :=
+  LowerRegFacts.computeRegFactsBudget p budget
 
 private structure ReplayState where
   nodes : Array LowerNode := #[]
@@ -325,7 +274,6 @@ private structure ReplayState where
   joinAttempts : Nat := 0
   pruneJoins : Bool := true
   regFacts : LowerRegFacts.RegFactsCert := []
-  factFuncs : List (Option String) := []
   inlineResumes : List (Nat × IRLoc) := []
   boolResumes : List Nat := []
   failedTailCalls : List (Lean.Name × IRLoc) := []
@@ -343,17 +291,6 @@ private def ReplayM.run (action : ReplayM α) (st : ReplayState) :
   match EStateM.run action st with
   | .ok result next => .ok (result, next)
   | .error msg _ => .error msg
-
-/-- Function inference is independent. Infer only visited functions, with the original
-    whole-program budget, and cache their tables transactionally with the replay state. -/
-private def ensureFacts (p : Program) (loc : IRLoc) : ReplayM Unit := do
-  if (← get).factFuncs.contains loc.helperLabel? then return
-  let f ← requireSome "missing replay fact function" (loc.func? p)
-  let fuel := (p.entry :: p.helpers.toList).foldl (fun n f => n + f.blocks.size) 1
-  let facts := replayRegFacts { p with entry := f, helpers := #[] } (some fuel)
-  modify fun st => { st with
-    regFacts := st.regFacts ++ facts
-    factFuncs := loc.helperLabel? :: st.factFuncs }
 
 /-- A speculative rule restores every replay component when its continuation fails. -/
 private def attemptReplay (action : ReplayM α) : ReplayM (Option α) := fun st =>
@@ -885,7 +822,6 @@ private def replay (source : MonoProgram) (p : Program) :
           let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
           unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
           return id
-      ensureFacts p loc
       let (rule, rep, next) ← binding p (← get).regFacts vars loc dst rhs body jpMap kont depth
       let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
         let id ← node code loc vars rule kont jpMap depth reuse
@@ -1086,7 +1022,7 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     | [arg] =>
       match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
           (.direct none)
-          (some 0) none).run { pruneJoins := prune } with
+          (some 0) none).run { pruneJoins := prune, regFacts := replayRegFacts p } with
       | .error msg => .error msg
       | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩⟩
     | _ => .error "replay entry must be unary"
@@ -1097,8 +1033,9 @@ def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
     (prune : Bool := true) : Except String Nat := do
   let d ← requireSome "missing replay entry" (findDecl m entry)
   let [arg] := d.params | throw "replay entry must be unary"
+  let facts := replayRegFacts p
   let (_, st) ← (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
-    (.direct none) (some 0) none).run { pruneJoins := prune }
+    (.direct none) (some 0) none).run { pruneJoins := prune, regFacts := facts }
   return st.joinAttempts
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.
