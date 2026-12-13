@@ -406,7 +406,12 @@ async def gate(task: dict, args: dict, workdir: pathlib.Path, slots: asyncio.Sem
         msgs = out.replace(str(f), "FILE")
         if not ok or "error:" in out:
             return False, f"DRAFT CHECK ({dt:.1f}s, contains `sorry` — replace all sorries before final check):\n" + fmt_errors(msgs)
-        return False, f"DRAFT CHECK ({dt:.1f}s, 0 errors, STILL CONTAINS `sorry` — replace every `sorry` with a real proof to finish!)."
+        info_lines = [
+            l for l in msgs.splitlines()
+            if "declaration uses 'sorry'" not in l and "declaration uses `sorry`" not in l and l.strip()
+        ]
+        extra = ("\n" + "\n".join(info_lines)[-4000:]) if info_lines else ""
+        return False, f"DRAFT CHECK ({dt:.1f}s, 0 errors, STILL CONTAINS `sorry` — replace every `sorry` with a real proof to finish!).{extra}"
 
     ferr = format_check(fmt_src)
     suffix = "\n".join(f"#print axioms {n}" for n in axiom_names)
@@ -469,6 +474,9 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
     sys_prompt = SYSTEM_MODULE if mode == "module" else SYSTEM_THEOREM
     tools = TOOLS_MODULE if mode == "module" else TOOLS_THEOREM
     hint_text = task.get("hint") or task.get("hints") or ""
+    sigs_text = task.get("_resolved_sigs") or ""
+    if sigs_text:
+        hint_text = (hint_text + "\n\n" if hint_text else "") + "RESOLVED HELPER SIGNATURES (verified by Lean):\n```lean\n" + sigs_text + "\n```"
     warm_started = False
     if mode == "module":
         user = (
@@ -628,6 +636,119 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
     return {"name": task["name"], "solved": False, "best_local": best_local, "checks": checks}
 
 
+_LEAN_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*(?:\.[A-Za-z_][A-Za-z0-9_']*)*$")
+_LEAN_DIAG_RE = re.compile(r"(?:^|\s)(?:error|warning)(?:\([^)]*\))?:")
+_LEAN_RESERVED_IDENTS = frozenset({
+    "_", "sorry", "admit", "axiom", "theorem", "lemma", "def", "abbrev", "opaque",
+    "let", "have", "show", "fun", "match", "with", "where", "by", "do", "if",
+    "then", "else", "in", "return", "for", "unless", "try", "catch", "finally",
+    "Type", "Prop", "Sort", "true", "false",
+    "namespace", "import", "end", "inductive", "coinductive", "structure", "class",
+    "instance", "open", "section", "variable", "universe", "export", "attribute",
+    "set_option", "private", "protected", "partial", "noncomputable", "unsafe",
+    "macro", "macro_rules", "syntax", "elab", "elab_rules", "notation", "infix",
+    "infixl", "infixr", "prefix", "postfix", "deriving", "mutual", "example",
+    "initialize", "builtin_initialize", "local", "scoped", "nomatch", "nofun",
+    "calc", "suffices", "from", "extends", "renaming", "hiding", "forall", "exists",
+    "include", "omit", "public", "meta", "termination_by", "decreasing_by",
+    "haveI", "letI", "let_fun", "while", "until", "break", "continue", "repeat",
+    "mut", "nonrec", "using", "at", "generalizing", "as", "module", "prelude",
+})
+
+
+def _quote_ident(ident: str) -> str:
+    return ".".join(f"«{p}»" for p in ident.split("."))
+
+
+def _clean_ident_list(raw) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for x in raw:
+        if isinstance(x, str):
+            s = x.strip()
+            if s and _LEAN_IDENT_RE.match(s):
+                parts = s.split(".")
+                if all(p != "_" and p not in _LEAN_RESERVED_IDENTS for p in parts):
+                    out.append(s)
+    return out
+
+
+async def resolve_helper_sigs(tasks: list[dict], out: pathlib.Path, slots: asyncio.Semaphore, log):
+    """Resolve exact Lean `#check @name` / `#print name` outputs for tasks listing `helpers`/`prints`."""
+    pdir = out / "_precheck"
+    pdir.mkdir(exist_ok=True)
+    # Group unique validated identifiers per frozen header to minimize Lean invocations.
+    by_hdr: dict[str, tuple[set[str], set[str]]] = {}
+    task_items: list[tuple[list[str], list[str]]] = []
+    for t in tasks:
+        hs = _clean_ident_list(t.get("helpers"))
+        ps = _clean_ident_list(t.get("prints"))
+        task_items.append((hs, ps))
+        if hs or ps:
+            h = t.get("header", "")
+            cur_h, cur_p = by_hdr.setdefault(h, (set(), set()))
+            cur_h.update(hs)
+            cur_p.update(ps)
+    if not by_hdr:
+        return
+    resolved: dict[tuple[str, str], str] = {}
+    async def run_one(idx: int, hdr: str, hs: set[str], ps: set[str]):
+        lines = [hdr, ""]
+        order: list[tuple[str, str]] = []
+        for name in sorted(hs):
+            lines.append(f'#eval IO.println "===SIG:{name}==="')
+            lines.append(f"#check @{_quote_ident(name)}")
+            order.append(("h", name))
+        for name in sorted(ps):
+            lines.append(f'#eval IO.println "===PRT:{name}==="')
+            lines.append(f"#print {_quote_ident(name)}")
+            order.append(("p", name))
+        f = pdir / f"_sigs_{idx}.lean"
+        try:
+            _, res, dt = await lean_check(f, "\n".join(lines) + "\n", slots, warn_as_err=False)
+        finally:
+            f.unlink(missing_ok=True)
+        cur_key = None
+        buf: list[str] = []
+        def flush():
+            if cur_key is not None:
+                if any(_LEAN_DIAG_RE.search(l) for l in buf):
+                    return
+                cleaned = [
+                    re.sub(r"^.*?:[0-9]+:[0-9]+:\s*info:\s*", "", l)
+                    for l in buf
+                ]
+                text = "\n".join(cleaned).strip()
+                if text:
+                    resolved[(hdr, cur_key)] = text
+        for line in res.splitlines():
+            m = re.match(r"^===(SIG|PRT):(.+)===$", line.strip())
+            if m:
+                flush()
+                cur_key = f"{m.group(1)}:{m.group(2)}"
+                buf = []
+                continue
+            if cur_key is not None:
+                buf.append(line)
+        flush()
+        log(f"SIGCHECK hdr#{idx} resolved {sum(1 for k in resolved if k[0] == hdr)}/{len(order)} items ({dt:.1f}s)")
+    await asyncio.gather(*(run_one(i, h, hs, ps) for i, (h, (hs, ps)) in enumerate(by_hdr.items())))
+    for t, (hs, ps) in zip(tasks, task_items):
+        h = t.get("header", "")
+        blocks = []
+        for name in hs:
+            s = resolved.get((h, f"SIG:{name}"))
+            if s:
+                blocks.append(s)
+        for name in ps:
+            s = resolved.get((h, f"PRT:{name}"))
+            if s:
+                blocks.append(s)
+        if blocks:
+            t["_resolved_sigs"] = "\n\n".join(blocks)[:12000]
+
+
 async def precheck_tasks(tasks: list[dict], out: pathlib.Path, slots: asyncio.Semaphore, log):
     pdir = out / "_precheck"
     pdir.mkdir(exist_ok=True)
@@ -724,6 +845,7 @@ async def main():
         if bad:
             log(f"ABORTING: {len(bad)} tasks failed precheck: {bad}")
             sys.exit(2)
+    await resolve_helper_sigs(tasks, out, slots, log)
 
     t0 = time.time()
     solve_turns: list[int] = []
