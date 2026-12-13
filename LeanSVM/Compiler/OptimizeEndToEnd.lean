@@ -2599,6 +2599,108 @@ def computeForwardFactCert (f f' : Func) :
             visited := visited.insert tgt
             queue := queue.push tgt
   let reach := queue.toList
+  -- 1b. Compute reverse postorder (RPO) over `reach` so DAGs converge in 1 pass,
+  -- and compute per-block `liveIn` sets so dead temporary-vreg facts are never carried across blocks.
+  let mut rpoVisited : Std.HashSet BlockId := {}
+  let mut postOrder : Array BlockId := #[]
+  let mut dfsStack : Array (BlockId × Bool) := #[(0, false)]
+  for _ in [0:f'.blocks.size * 4 + 8] do
+    if dfsStack.isEmpty then break
+    let (bid, expanded) := dfsStack.back!
+    dfsStack := dfsStack.pop
+    if expanded then
+      postOrder := postOrder.push bid
+    else if !rpoVisited.contains bid then
+      rpoVisited := rpoVisited.insert bid
+      dfsStack := dfsStack.push (bid, true)
+      if let some b' := blkMap'.get? bid then
+        for (tgt, _) in b'.term.edges.reverse do
+          if !rpoVisited.contains tgt then
+            dfsStack := dfsStack.push (tgt, false)
+  let rpo : List BlockId := postOrder.toList.reverse
+  -- Precompute per-block upward-exposed uses and defs across both `b` and `b'`.
+  let blockUsesAndDefs (b : Block) : Std.HashSet VReg × Std.HashSet VReg := Id.run do
+    let mut uses : Std.HashSet VReg := {}
+    let mut defs : Std.HashSet VReg := {}
+    for u in b.term.usedRegs do
+      uses := uses.insert u
+    let n := b.stmts.size
+    for i in [0:n] do
+      let s := b.stmts[n - 1 - i]!
+      if let some d := s.defReg? then
+        uses := uses.erase d
+        defs := defs.insert d
+      for u in s.usedRegs do
+        uses := uses.insert u
+    return (uses, defs)
+  let mut useMap : Std.HashMap BlockId (Std.HashSet VReg) := {}
+  let mut defMap : Std.HashMap BlockId (Std.HashSet VReg) := {}
+  let mut predsMap : Std.HashMap BlockId (Array BlockId) := {}
+  for bid in rpo do
+    let mut uAll : Std.HashSet VReg := {}
+    let mut dBoth : Std.HashSet VReg := {}
+    let (u1, d1) := match blkMap.get? bid with | some b => blockUsesAndDefs b | none => ({}, {})
+    let (u2, d2) := match blkMap'.get? bid with | some b' => blockUsesAndDefs b' | none => ({}, {})
+    for r in u1 do uAll := uAll.insert r
+    for r in u2 do uAll := uAll.insert r
+    -- Only kill a reg across `bid` if it is locally defined in BOTH `b` and `b'` (safe conservative kill).
+    for r in d1 do
+      if d2.contains r then dBoth := dBoth.insert r
+    useMap := useMap.insert bid uAll
+    defMap := defMap.insert bid dBoth
+    if let some b' := blkMap'.get? bid then
+      for (tgt, _) in b'.term.edges do
+        let ps := predsMap.getD tgt #[]
+        predsMap := predsMap.insert tgt (ps.push bid)
+  let mut liveInMap : Std.HashMap BlockId (Std.HashSet VReg) := {}
+  for bid in rpo do
+    liveInMap := liveInMap.insert bid (useMap.getD bid {})
+  let mut liveDirty : Std.HashSet BlockId := {}
+  for bid in postOrder do liveDirty := liveDirty.insert bid
+  for _ in [0:rpo.length + 8] do
+    if liveDirty.isEmpty then break
+    for bid in postOrder do
+      if liveDirty.contains bid then
+        liveDirty := liveDirty.erase bid
+        let mut cur := liveInMap.getD bid {}
+        let startSize := cur.size
+        let killed := defMap.getD bid {}
+        if let some b' := blkMap'.get? bid then
+          for (tgt, args) in b'.term.edges do
+            for a in args do
+              if !killed.contains a then cur := cur.insert a
+            let tgtLive := liveInMap.getD tgt {}
+            let tgtParams : Std.HashSet VReg :=
+              match blkMap.get? tgt with
+              | some tb => tb.params.foldl (fun s p => s.insert p) {}
+              | none => {}
+            for r in tgtLive do
+              if !tgtParams.contains r && !killed.contains r then
+                cur := cur.insert r
+        if cur.size > startSize then
+          liveInMap := liveInMap.insert bid cur
+          for p in predsMap.getD bid #[] do
+            liveDirty := liveDirty.insert p
+  let factPrimary : SymFact → VReg
+    | .isConst r _       => r
+    | .isAlias r _       => r
+    | .isAddOff r _ _    => r
+    | .isStackOff r _    => r
+    | .isCmp r _ _ _     => r
+    | .inRange r _       => r
+  let pruneForTarget (tgt : BlockId) (fs : List SymFact) : List SymFact := Id.run do
+    let mut need := liveInMap.getD tgt {}
+    for _ in [0:4] do
+      let prev := need.size
+      for fact in fs do
+        if need.contains (factPrimary fact) then
+          match fact with
+          | .isAlias _ src => need := need.insert src
+          | .isAddOff _ b _ => need := need.insert b
+          | .isCmp _ _ l rhs => need := (need.insert l).insert rhs
+          | _ => pure ()
+      if need.size == prev then break
+    return fs.filter fun fact => need.contains (factPrimary fact)
   -- 2. Forward dataflow intersection of `SymFact`s (starting empty at block 0)
   let mut inMap : Std.HashMap BlockId (Option (List SymFact)) := ({} : Std.HashMap BlockId (Option (List SymFact))).insert 0 (some [])
   let stepBlockEnd (inF : List SymFact) (b b' : Block) : List SymFact :=
@@ -2622,7 +2724,7 @@ def computeForwardFactCert (f f' : Func) :
         if !tb.params.contains b0 then acc := .isAddOff p b0 o0 :: acc
       if let some so := factsStackOff? endF a then acc := .isStackOff p so :: acc
       return acc
-    paramFacts ++ kept
+    pruneForTarget tb.id (paramFacts ++ kept)
   let joinFacts (widen : Bool) (cur edge : List SymFact) : List SymFact :=
     cur.filterMap fun fact =>
       match fact with
@@ -2661,40 +2763,17 @@ def computeForwardFactCert (f f' : Func) :
         | some (op2, l2, r2) =>
           if decide (op = op2) && factsEq edge l l2 && factsEq edge rhs r2 then some (.isCmp r op l rhs) else none
         | none => none
-  -- Phase 1: exact `VRange.join` fixpoint (preserves exact DAG-joined ranges).
+  -- Phase 1: exact `VRange.join` RPO dirty-bit fixpoint (preserves exact DAG-joined ranges).
+  -- In RPO order, a DAG converges in a single pass, while loops re-run only dirty loop blocks.
   let mut phase1Converged := false
+  let mut dirty : Std.HashSet BlockId := ({} : Std.HashSet BlockId).insert 0
   for _ in [0:f.blocks.size + 4] do
-    let mut changed := false
-    for bid in reach do
-      if let some inF := inMap.getD bid none then
-        if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
-          let endF := stepBlockEnd inF b b'
-          for (tgt, args) in b'.term.edges do
-            if let some tb := blkMap.get? tgt then
-              if tb.params.size == args.size then
-                let edgeF := transferEdge endF tb args
-                match inMap.getD tgt none with
-                | none =>
-                  inMap := inMap.insert tgt (some edgeF)
-                  changed := true
-                | some curF =>
-                  let joined := joinFacts false curF edgeF
-                  if joined != curF then
-                    inMap := inMap.insert tgt (some joined)
-                    changed := true
-    if !changed then
+    if dirty.isEmpty then
       phase1Converged := true
       break
-  -- Phase 2 (widening): if exact `VRange.join` did not stabilize (e.g. ascending/descending
-  -- counting loops like `i := 0; i := i + 1`), widen any still-growing `.inRange` through
-  -- `u8 → u16 → u32 → top` while preserving all already-converged DAG ranges and alias/const facts
-  -- (e.g. `v := x &&& 0xFFFFFFFF` keeps `v ∈ u32` even though the loop-carried `x` goes to `top`).
-  -- Every update either drops a fact or lifts its range to a strictly higher standard bound
-  -- (at most 4 changes per fact), so `inMap` descends a finite-height lattice to a true fixpoint!
-  if !phase1Converged then
-    for _ in [0:f.blocks.size * 8 + 64] do
-      let mut changed := false
-      for bid in reach do
+    for bid in rpo do
+      if dirty.contains bid then
+        dirty := dirty.erase bid
         if let some inF := inMap.getD bid none then
           if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
             let endF := stepBlockEnd inF b b'
@@ -2705,13 +2784,44 @@ def computeForwardFactCert (f f' : Func) :
                   match inMap.getD tgt none with
                   | none =>
                     inMap := inMap.insert tgt (some edgeF)
-                    changed := true
+                    dirty := dirty.insert tgt
                   | some curF =>
-                    let joined := joinFacts true curF edgeF
+                    let joined := joinFacts false curF edgeF
                     if joined != curF then
                       inMap := inMap.insert tgt (some joined)
-                      changed := true
-      if !changed then break
+                      dirty := dirty.insert tgt
+  if dirty.isEmpty then
+    phase1Converged := true
+  -- Phase 2 (widening): if exact `VRange.join` did not stabilize (e.g. ascending/descending
+  -- counting loops like `i := 0, i := i + 1`), widen any still-growing `.inRange` through
+  -- `u8 → u16 → u32 → top` while preserving all already-converged DAG ranges and alias/const facts
+  -- (e.g. `v := x &&& 0xFFFFFFFF` keeps `v ∈ u32` even though the loop-carried `x` goes to `top`).
+  -- Every update either drops a fact or lifts its range to a strictly higher standard bound
+  -- (at most 4 changes per fact), so `inMap` descends a finite-height lattice to a true fixpoint!
+  if !phase1Converged then
+    for bid in rpo do
+      if inMap.contains bid then dirty := dirty.insert bid
+    for _ in [0:f.blocks.size * 8 + 64] do
+      if dirty.isEmpty then break
+      for bid in rpo do
+        if dirty.contains bid then
+          dirty := dirty.erase bid
+          if let some inF := inMap.getD bid none then
+            if let (some b, some b') := (blkMap.get? bid, blkMap'.get? bid) then
+              let endF := stepBlockEnd inF b b'
+              for (tgt, args) in b'.term.edges do
+                if let some tb := blkMap.get? tgt then
+                  if tb.params.size == args.size then
+                    let edgeF := transferEdge endF tb args
+                    match inMap.getD tgt none with
+                    | none =>
+                      inMap := inMap.insert tgt (some edgeF)
+                      dirty := dirty.insert tgt
+                    | some curF =>
+                      let joined := joinFacts true curF edgeF
+                      if joined != curF then
+                        inMap := inMap.insert tgt (some joined)
+                        dirty := dirty.insert tgt
   let factMap : List (BlockId × List SymFact) :=
     reach.map fun bid => (bid, (inMap.getD bid none).getD [])
   return (factMap, reach)
