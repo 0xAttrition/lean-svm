@@ -1823,6 +1823,95 @@ theorem checkBranch_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {d 
       | ctorTag _ _ => simp [hl] at h
 
 
+theorem switchArm_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {body : MonoCode} {tgt : BlockId}
+    {ks : List CallFrameRel} {x : Input} {env : MonoEnv} {k : MonoKont} {mc : MonoMach}
+    {ic : IRCursor} {cs : List IRCursor} {tb : Block}
+    (hA : armTo ctx n body tgt #[] = true)
+    (hrel : StateRel ctx n ks x (.running n.srcCode env k mc) ic cs)
+    (hfind : findBlock? ic.func.blocks.toList tgt = some tb) (hp : tb.params = #[])
+    (hrun : IRSegs ctx.target ic (jumpCursor ic tb tgt #[])) :
+    ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+      StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+      StateRel ctx n' ks' x (.running body env k mc) ic' cs' := by
+  unfold armTo at hA
+  obtain ⟨i, hi, hA⟩ := List.any_eq_true.mp hA
+  cases hn : ctx.cert.nodes[i]? with
+  | none => simp [hn] at hA
+  | some s =>
+    simp only [hn, Bool.and_eq_true, decide_eq_true_eq] at hA
+    obtain ⟨hbody, hArm⟩ := hA
+    obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hf, hb, hblk, hm, hh, hsp, hro, hv, hj⟩ := id hrel
+    cases hms
+    have hbt : blockAt ctx n tgt = some tb := by
+      simpa [blockAt, hf] using hfind
+    simp only [armCheck, edgeCheck, hbt, hp, Bool.and_eq_true, decide_eq_true_eq,
+      List.all_eq_true] at hArm
+    obtain ⟨⟨⟨⟨hloc, hdep⟩, _⟩, hjpsub⟩, hvm⟩ := hArm
+    refine ⟨i, hi, s, ks, _, cs, hn, StackSegs.of_segs hrun cs, ?_⟩
+    refine jump_rel hrel hfind hloc hdep hbody.symm ?_ ?_ (.of_segs hrun)
+    · intro p hmem
+      have hpn : p ∈ n.varMap := by simpa using hvm p hmem
+      obtain ⟨val, hval, hmt⟩ := hv p hpn
+      exact ⟨val, hval, by simpa [jumpCursor, hp, LowerProofs.bindBlockParams, bindParallelVals] using hmt⟩
+    · simpa [jumpCursor, hp, LowerProofs.bindBlockParams, bindParallelVals] using jp_subset hjpsub hj
+
+theorem checkSwitchChain_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {d : MonoVar}
+    {alts : List (Nat × List MonoVar × MonoCode)} {dflt : Option MonoCode}
+    (hc : n.srcCode = .cases d alts dflt) (h : checkSwitchChain ctx n d alts dflt = true) :
+    NodeSimulation ctx n := by
+  refine sim_intro (fun v hv => nomatch hc.symm.trans hv) ?_
+  intro ks x env k mc ic cs hrel code' env' k' mc' hstep
+  rw [hc] at hstep
+  cases hstep with
+  | casesTake hJ =>
+    unfold checkSwitchChain at h
+    split at h
+    next r f t hl hf hT =>
+      cases hs : switchChain? f r alts dflt t with
+      | none => simp [hs] at h
+      | some arms =>
+        simp only [hs, List.all_eq_true] at h
+        obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hfunc, hb, ⟨blk, hblk, hstmts⟩,
+          hm, hh, hsp, hro, hv, hj⟩ := id hrel
+        cases hms
+        have hff : ic.func = f := Option.some.inj (hfunc.symm.trans hf)
+        have hterm := hT
+        unfold termAt at hterm
+        simp only [hfunc] at hterm
+        rw [← hb, hblk] at hterm
+        dsimp only at hterm
+        split at hterm
+        next hle =>
+          have ht : blk.term = t := Option.some.inj hterm
+          have hnil : ic.stmts = [] := by
+            rw [hstmts]
+            exact List.drop_eq_nil_of_le (by simpa using hle)
+          have ha : ∀ a ∈ arms, ∃ tb, findBlock? f.blocks.toList a.2 = some tb ∧ tb.params = #[] := by
+            intro a ha
+            have hcheck := (Bool.and_eq_true_iff.mp (h a ha)).2
+            cases hbt : blockAt ctx n a.2 with
+            | none => simp [hbt] at hcheck
+            | some tb =>
+              refine ⟨tb, ?_, ?_⟩
+              · simpa [blockAt, hf] using hbt
+              · simpa [hbt] using hcheck
+          obtain ⟨val, hval, hmt⟩ := hv _ (lookup_mem hl)
+          unfold casesTarget at hJ
+          rw [hval] at hJ
+          cases val with
+          | scalar w =>
+            obtain ⟨rfl, tgt, tb, hmem, hfind, hp, hrun⟩ :=
+              switchChain?_sound hs hff (hff ▸ hblk) ht hnil ha env w env' code' hJ hmt
+            have hA := (Bool.and_eq_true_iff.mp (h (code', tgt) hmem)).1
+            apply switchArm_sound hA hrel (hff ▸ hfind) hp
+            simpa [jumpCursor, hp, LowerProofs.bindBlockParams, bindParallelVals] using hrun
+          | nat _ => exact absurd hmt (by simp [VarRep.Matches])
+          | ctor _ _ => exact absurd hmt (by simp [VarRep.Matches])
+          | erased => exact absurd hmt (by simp [VarRep.Matches])
+        next => simp_all
+    next => simp at h
+
+
 theorem checkFold_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar}
     {alts : List (Nat × List MonoVar × MonoCode)} {dflt : Option MonoCode}
     (hc : n.srcCode = .cases d alts dflt) (h : checkFold ctx n d alts dflt = true) :
@@ -2181,11 +2270,12 @@ theorem checkControl_sound (ctx : LowerCtx) (n : LowerNode) [JumpGuard ctx n]
   cases hc : n.srcCode with
   | cases d alts dflt =>
     simp only [hc, Bool.or_eq_true] at h
-    rcases h with (h | h) | h | h
+    rcases h with (h | h) | (h | h) | h
     · exact checkFoldedJoinedStepCases_sound h
     · exact checkJoinedStepCases_sound h
     · exact checkFold_sound hc h
     · exact checkBranch_sound hc h
+    · exact checkSwitchChain_sound hc h
   | jp j ps jb body =>
     simp only [hc] at h
     exact checkJp_sound hc h
@@ -5610,3 +5700,7 @@ end LeanSVM.Compiler.LowerABIEndToEnd
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.validateLowerProgramABI_stackAlloc_sound_at
 
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkFoldedJoinedStepCases_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.switchArm_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkSwitchChain_sound

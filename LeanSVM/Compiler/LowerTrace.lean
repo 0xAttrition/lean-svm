@@ -593,13 +593,22 @@ private def replay (source : MonoProgram) (p : Program) :
           succs := succs ++ [arm]
         link id succs
         return id
-      | some (.reg _) =>
+      | some (.reg r) =>
         let blk ← blockAt p loc
-        let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term
-          | throw "unsupported replay branch"
-        let yesId ← replay source p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars jpMap kont depth none
-        let noId ← replay source p fuel no ⟨loc.helperLabel?, e.1, 0⟩ vars jpMap kont depth none
-        link id [yesId, noId]
+        if let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term then
+          let yesId ← replay source p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars jpMap kont depth none
+          let noId ← replay source p fuel no ⟨loc.helperLabel?, e.1, 0⟩ vars jpMap kont depth none
+          link id [yesId, noId]
+          return id
+        let f ← requireSome "missing replay switch function" (loc.func? p)
+        let some arms := LowerControl.switchChain? f r alts dflt blk.term
+          | throw (s!"unsupported replay branch at {loc.helperLabel?}:{loc.blockId}:{loc.stmtIdx}, " ++
+              s!"alts={alts.length}, term={repr blk.term}")
+        let mut succs := []
+        for (body, tgt) in arms do
+          let succ ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ vars jpMap kont depth none
+          succs := succs ++ [succ]
+        link id succs
         return id
       | _ => throw "unsupported replay discriminant"
     | .jp j ps jb body =>

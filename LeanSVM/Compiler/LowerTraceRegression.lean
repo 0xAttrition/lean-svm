@@ -1296,6 +1296,170 @@ theorem wrong_target_rejected :
 end Step98a
 
 
+namespace Step98b
+
+def result (value : UInt64) : MonoCode :=
+  .letBind 1 (.atom (.lit (.uint64 value))) (.ret 1)
+
+def neBranchSource : MonoProgram :=
+  ⟨`neBranch, [⟨`neBranch, [0], .cases 0 [(0, [], result 10)] (some (result 99))⟩]⟩
+
+def neBranchTarget : Program :=
+  { entry := { name := "neBranch", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .ne 0 0 2 #[] 1 #[] },
+      { id := 1, stmts := #[.constImm 1 10], term := .ret 1 },
+      { id := 2, stmts := #[.constImm 2 99], term := .ret 2 } ] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98b_neBranch_evidence" : term => do
+  match LowerTrace.emitRaw neBranchSource.entry neBranchTarget neBranchSource [] with
+  | .error msg => throwError "Step98b neBranch: {msg}"
+  | .ok ev => return toExpr ev
+
+def neBranchEvidence : LowerEvidence := step98b_neBranch_evidence
+
+theorem neBranch_emitRaw :
+    LowerTrace.emitRaw neBranchSource.entry neBranchTarget neBranchSource [] =
+      .ok neBranchEvidence := by
+  kernel_refl_before
+
+theorem neBranch_validated :
+    LowerABIEndToEnd.validateLowerProgramABI neBranchSource [] neBranchTarget
+      neBranchEvidence.lowerCert = true := by
+  decide +kernel
+
+def switchDefaultSource : MonoProgram :=
+  ⟨`switchDefault, [⟨`switchDefault, [0],
+    .cases 0 [(0, [], result 10), (2, [], result 20), (7, [], result 30), (9, [], result 40)]
+      (some (result 99))⟩]⟩
+
+def switchDefaultTarget : Program :=
+  { entry := { name := "switchDefault", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 1 10], term := .ret 1 },
+      { id := 2, term := .brCmpImm .eq 0 2 3 #[] 4 #[] },
+      { id := 3, stmts := #[.constImm 3 20], term := .ret 3 },
+      { id := 4, term := .brCmpImm .eq 0 7 5 #[] 6 #[] },
+      { id := 5, stmts := #[.constImm 5 30], term := .ret 5 },
+      { id := 6, term := .brCmpImm .eq 0 9 7 #[] 8 #[] },
+      { id := 7, stmts := #[.constImm 7 40], term := .ret 7 },
+      { id := 8, stmts := #[.constImm 8 99], term := .ret 8 } ] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98b_switchDefault_evidence" : term => do
+  match LowerTrace.emitRaw switchDefaultSource.entry switchDefaultTarget switchDefaultSource [] with
+  | .error msg => throwError "Step98b switchDefault: {msg}"
+  | .ok ev => return toExpr ev
+
+def switchDefaultEvidence : LowerEvidence := step98b_switchDefault_evidence
+
+theorem switchDefault_emitRaw :
+    LowerTrace.emitRaw switchDefaultSource.entry switchDefaultTarget switchDefaultSource [] =
+      .ok switchDefaultEvidence := by
+  kernel_refl_before
+
+theorem switchDefault_validated :
+    LowerABIEndToEnd.validateLowerProgramABI switchDefaultSource [] switchDefaultTarget
+      switchDefaultEvidence.lowerCert = true := by
+  decide +kernel
+
+def switchExhaustiveSource : MonoProgram :=
+  ⟨`switchExhaustive, [⟨`switchExhaustive, [0],
+    .cases 0 [(0, [], result 10), (2, [], result 20), (7, [], result 30)] none⟩]⟩
+
+def switchExhaustiveTarget : Program :=
+  { entry := { name := "switchExhaustive", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 1 10], term := .ret 1 },
+      { id := 2, term := .brCmpImm .eq 0 2 3 #[] 4 #[] },
+      { id := 3, stmts := #[.constImm 3 20], term := .ret 3 },
+      { id := 4, stmts := #[.constImm 4 30], term := .ret 4 } ] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98b_switchExhaustive_evidence" : term => do
+  match LowerTrace.emitRaw switchExhaustiveSource.entry switchExhaustiveTarget switchExhaustiveSource [] with
+  | .error msg => throwError "Step98b switchExhaustive: {msg}"
+  | .ok ev => return toExpr ev
+
+def switchExhaustiveEvidence : LowerEvidence := step98b_switchExhaustive_evidence
+
+theorem switchExhaustive_emitRaw :
+    LowerTrace.emitRaw switchExhaustiveSource.entry switchExhaustiveTarget switchExhaustiveSource [] =
+      .ok switchExhaustiveEvidence := by
+  kernel_refl_before
+
+theorem switchExhaustive_validated :
+    LowerABIEndToEnd.validateLowerProgramABI switchExhaustiveSource [] switchExhaustiveTarget
+      switchExhaustiveEvidence.lowerCert = true := by
+  decide +kernel
+
+def wrongImmediate : Program :=
+  { switchDefaultTarget with entry.blocks := switchDefaultTarget.entry.blocks.map fun b =>
+    if b.id == 2 then { b with term := .brCmpImm .eq 0 7 3 #[] 4 #[] } else b }
+
+def nonemptyIntermediate : Program :=
+  { switchDefaultTarget with entry.blocks := switchDefaultTarget.entry.blocks.map fun b =>
+    if b.id == 2 then { b with stmts := #[.constImm 50 2] } else b }
+
+def wrongDefault : Program :=
+  { switchDefaultTarget with entry.blocks := switchDefaultTarget.entry.blocks.map fun b =>
+    if b.id == 6 then { b with term := .brCmpImm .eq 0 9 7 #[] 1 #[] } else b }
+
+def wrongNeDestinations : Program :=
+  { neBranchTarget with entry.blocks := neBranchTarget.entry.blocks.map fun b =>
+    if b.id == 0 then { b with term := .brCmpImm .ne 0 0 1 #[] 2 #[] } else b }
+
+theorem wrongImmediate_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI switchDefaultSource [] wrongImmediate
+      switchDefaultEvidence.lowerCert = false := by
+  decide +kernel
+
+theorem nonemptyIntermediate_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI switchDefaultSource [] nonemptyIntermediate
+      switchDefaultEvidence.lowerCert = false := by
+  decide +kernel
+
+theorem wrongDefault_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI switchDefaultSource [] wrongDefault
+      switchDefaultEvidence.lowerCert = false := by
+  decide +kernel
+
+theorem wrongNeDestinations_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI neBranchSource [] wrongNeDestinations
+      neBranchEvidence.lowerCert = false := by
+  decide +kernel
+
+/-- The same dispatch certificates also pass the cursor observation policy. -/
+theorem cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI neBranchSource [] neBranchTarget
+      neBranchEvidence.lowerCert .allocationCursor = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI switchDefaultSource [] switchDefaultTarget
+      switchDefaultEvidence.lowerCert .allocationCursor = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI switchExhaustiveSource [] switchExhaustiveTarget
+      switchExhaustiveEvidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+/-- Each mutation remains a valid CFG, so rejection exercises the lowering certificate. -/
+theorem negative_targets_cfg :
+    checkProgramCFG wrongImmediate = true ∧ checkProgramCFG nonemptyIntermediate = true ∧
+    checkProgramCFG wrongDefault = true ∧ checkProgramCFG wrongNeDestinations = true := by
+  decide +kernel
+
+/-- Dispatch replay retains every real arm under one source control node. -/
+theorem switch_control_coverage :
+    switchDefaultEvidence.lowerCert.nodes.toList.countP (fun n => n.rule == .control) = 1 ∧
+    (switchDefaultEvidence.lowerCert.nodes[0]?.map (fun n => n.succs.length)) = some 5 ∧
+    switchExhaustiveEvidence.lowerCert.nodes.toList.countP (fun n => n.rule == .control) = 1 ∧
+    (switchExhaustiveEvidence.lowerCert.nodes[0]?.map (fun n => n.succs.length)) = some 3 := by
+  decide +kernel
+
+
+end Step98b
+
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -1336,3 +1500,29 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.mismatched_tag_rejected
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.wrong_target_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.neBranch_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.neBranch_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.switchDefault_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.switchDefault_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.switchExhaustive_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.switchExhaustive_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.wrongImmediate_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.nonemptyIntermediate_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.wrongDefault_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.wrongNeDestinations_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.switch_control_coverage
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.negative_targets_cfg
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.cursor_validated
