@@ -43,6 +43,52 @@ private def returnsBoolPayload (dst : MonoVar) : MonoCode → Bool
   | .ret v => v == dst
   | _ => false
 
+/-- Scan only bindings that leave the IR cursor unchanged. Demand comes from the
+    consumer's actual operand; shadowing and materialization stop the scan. -/
+private def consumerReg? (vars : VarMap) (dst : MonoVar) (body : MonoCode) (blk : Block)
+    (ss : List Stmt) : Option VReg := do
+  if returnsBoolPayload dst body && ss.isEmpty then
+    if let .ret r := blk.term then return r
+  if let .letBind x rhs rest := body then
+    if x != dst then
+      let rep? := match rhs with
+        | .atom (.lit l) => some (literalRep l)
+        | .atom (.var v) => vars.lookup? v
+        | .ctor tag args => (args.mapM (fun a => (atomRep vars a).toOption)).map (.ctorTag tag)
+        | .proj idx src => do
+          let .ctorTag _ fields ← vars.lookup? src | none
+          fields[idx]?
+        | _ => none
+      if let some rep := rep? then
+        let materializes := match rhs, rep, ss with
+          | .atom _, .constScalar c, .constImm _ w :: _ => w == c
+          | .atom _, .reg r, .mov _ s :: _ => s == r
+          | .ctor tag [], _, [.constImm r w] =>
+            tag ≤ 1 && returnsBoolPayload x rest && blk.term == .ret r && w == UInt64.ofNat tag
+          | _, _, _ => false
+        if !materializes then
+          return ← consumerReg? ((x, rep) :: vars.filter (fun q => q.1 != x)) dst rest blk ss
+  let args ← match body with
+    | .letBind _ (.externCall sym args) _ =>
+      match ss with
+      | .syscall _ actual _ :: _ => if sym == actual then some args else none
+      | _ => none
+    | .letBind _ (.app _ args) _ => some args
+    | _ => none
+  let regs ← match ss with
+    | .syscall _ _ regs :: _ | .call _ _ regs :: _ => some regs.toList
+    | .load _ _ base 0 :: _ => some [base]
+    | .store _ base 0 value :: _ => some [base, value]
+    | _ => none
+  let args := match ss with
+    | .call _ _ _ :: _ => args.filter (fun a => match atomRep vars a with
+        | .ok .erased => false
+        | _ => true)
+    | _ => args
+  ((args.zip regs).find? (fun q => match q.1 with
+    | .var v => v == dst
+    | _ => false)).map (·.2)
+
 /-- Bindings use actual emitted destinations. Entry error literals stay static for the
     entry-return rule. Helper error payloads materialize before their output-slot stores. -/
 private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars : VarMap) (loc : IRLoc)
@@ -62,6 +108,10 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
       if !staticError || loc.helperLabel?.isSome then
         if let .constImm r v :: _ := ss then
           if v == c then return (.val, .reg r, advance loc 1)
+      if !staticError || loc.helperLabel?.isSome then
+        if let some r := consumerReg? vars dst body blk ss then
+          if LowerRegFacts.RegFact.eqImm r c ∈ LowerRegFacts.atLoc p regFacts loc then
+            return (.val, .reg r, loc)
       return (.val, rep, loc)
     | .reg t =>
       if let .mov r s :: _ := ss then
@@ -176,45 +226,135 @@ theorem indexedMemo_lookup_eq (entries : List (ReplayKey × Nat)) (key : ReplayK
     · simp [indexMemo, memoLookup_insert, h]
     · simp [indexMemo, memoLookup_insert, ih, h]
 
+/-- Stable deduplication for untrusted inference, indexed by the complete fact. -/
+private def uniqueFacts (fs : List LowerRegFacts.RegFact) : List LowerRegFacts.RegFact := Id.run do
+  let size := fs.foldl (fun size fact => max size (fact.reg + 1)) 0
+  let mut seen : Array (List (Option UInt64)) := Array.replicate size []
+  let mut out := #[]
+  for fact in fs do
+    let value := match fact with
+      | .eqImm _ w => some w
+      | .isBit _ => none
+    let values := seen[fact.reg]?.getD []
+    if !values.contains value then
+      seen := seen.set! fact.reg (value :: values)
+      out := out.push fact
+  return out.toList
+
+/-- The same bounded inference as `computeRegFacts`, with predecessor outputs computed
+    once per sweep. Buckets retain source block/edge order, including first-hit fact order.
+    This is only a replay hint: the existing independent fact checker remains authoritative. -/
+def replayRegFacts (p : Program) (budget : Option Nat := none) : LowerRegFacts.RegFactsCert := Id.run do
+  let funcs := (p.entry :: p.helpers.toList).map fun f => Id.run do
+    let size := f.blocks.foldl (fun size b => max size (b.id + 1)) 0
+    let mut blocks : Array (Option Block) := Array.replicate size none
+    for b in f.blocks.toList.reverse do
+      blocks := blocks.set! b.id (some b)
+    return (f, blocks)
+  let fuel := budget.getD (funcs.foldl (fun n q => n + q.1.blocks.size) 1)
+  let sweep (optimistic : Bool) (cert : LowerRegFacts.RegFactsCert) := Id.run do
+    let mut next := #[]
+    for (f, blocks) in funcs do
+      let mut entries : Array (List LowerRegFacts.RegFact) := Array.replicate blocks.size []
+      for (key, fs) in cert.reverse do
+        if key.1 == f.name then entries := entries.set! key.2 fs
+      let mut incoming : Array (List (List LowerRegFacts.RegFact)) := Array.replicate blocks.size []
+      for pred in f.blocks do
+        let fs := LowerRegFacts.transferBlock
+          (entries[pred.id]?.getD []) pred.stmts.toList
+        for edge in LowerRegFacts.edges pred.term do
+          if let some (some target) := blocks[edge.target]? then
+            let out := LowerRegFacts.paramFacts (fs ++ edge.extra) target.params edge.args
+            incoming := incoming.modify edge.target (out :: ·)
+      for b in f.blocks do
+        let ins := (incoming[b.id]?.getD []).reverse
+        let fs := if b.id == 0 then [] else
+          if optimistic then ins.flatten else
+            match ins with
+            | [] => []
+            | first :: rest => first.filter (fun fact => rest.all (fun fs => fact ∈ fs))
+        next := next.push ((f.name, b.id), uniqueFacts fs)
+    return next.toList
+  let infer (optimistic : Bool) (initial : LowerRegFacts.RegFactsCert) := Id.run do
+    let mut cert := initial
+    for _ in [:fuel] do
+      let next := sweep optimistic cert
+      if next == cert then return cert
+      cert := next
+    return cert
+  let proposed := infer false (infer true [])
+  return if LowerRegFacts.checkRegFacts p proposed then proposed else []
+
 private structure ReplayState where
   nodes : Array LowerNode := #[]
   memo : IndexedMemo := []
   helpers : Array HelperBinding := #[]
+  progress : Nat := 0
   joinAttempts : Nat := 0
   pruneJoins : Bool := true
   regFacts : LowerRegFacts.RegFactsCert := []
+  factFuncs : List (Option String) := []
 
-private abbrev ReplayM := StateT ReplayState (Except String)
+private abbrev ReplayM := EStateM String ReplayState
+
+private instance : MonadLift (Except String) ReplayM where
+  monadLift action := fun st => match action with
+    | .ok result => .ok result st
+    | .error msg => .error msg st
+
+/-- Public replay observations discard failed state; speculation can inspect its progress. -/
+private def ReplayM.run (action : ReplayM α) (st : ReplayState) :
+    Except String (α × ReplayState) :=
+  match EStateM.run action st with
+  | .ok result next => .ok (result, next)
+  | .error msg _ => .error msg
+
+/-- Function inference is independent. Infer only visited functions, with the original
+    whole-program budget, and cache their tables transactionally with the replay state. -/
+private def ensureFacts (p : Program) (loc : IRLoc) : ReplayM Unit := do
+  if (← get).factFuncs.contains loc.helperLabel? then return
+  let f ← requireSome "missing replay fact function" (loc.func? p)
+  let fuel := (p.entry :: p.helpers.toList).foldl (fun n f => n + f.blocks.size) 1
+  let facts := replayRegFacts { p with entry := f, helpers := #[] } (some fuel)
+  modify fun st => { st with
+    regFacts := st.regFacts ++ facts
+    factFuncs := loc.helperLabel? :: st.factFuncs }
 
 /-- A speculative rule restores every replay component when its continuation fails. -/
 private def attemptReplay (action : ReplayM α) : ReplayM (Option α) := fun st =>
-  match action.run st with
-  | .ok (result, next) => .ok (some result, next)
-  | .error _ => .ok (none, st)
+  match EStateM.run action st with
+  | .ok result next => .ok (some result) next
+  | .error _ _ => .ok none st
 
 /-- Failed speculation restores the entire indexed memo as well as nodes and helpers. -/
 theorem indexedMemo_rollback (action : ReplayM α) (st : ReplayState) (msg : String)
     (h : action.run st = .error msg) :
     (attemptReplay action).run st = .ok (none, st) := by
-  change ((match action.run st with
-    | .ok (result, next) => .ok (some result, next)
-    | .error _ => .ok (none, st)) : Except String (Option α × ReplayState)) = _
-  rw [h]
+  cases ha : EStateM.run action st with
+  | ok result next => simp [ReplayM.run, ha] at h
+  | error cause failed =>
+    simp only [ReplayM.run, EStateM.run, attemptReplay]
+    change action st = .error cause failed at ha
+    rw [ha]
 
-/-- Each unsuccessful block choice rolls back both reservations and memo entries. -/
-private def chooseBlock (attempt : Block → ReplayM Nat) : List Block → ReplayM Nat
-  | [] => throw "no checked replay join block"
-  | b :: bs => fun st =>
-    let counted := { st with joinAttempts := st.joinAttempts + 1 }
-    match (attempt b).run counted with
-    | .ok result => .ok result
-    | .error cause =>
-      match (chooseBlock attempt bs).run counted with
-      | .ok result => .ok result
-      | .error nested =>
-        if nested == "no checked replay join block" then
-          .error s!"replay join block {b.id}: {cause}"
-        else .error nested
+/-- Failed candidates restore reservations, memo and helpers. Only the deepest diagnostic
+    and its high-water mark survive; ties keep the first candidate in search order. -/
+private def chooseBlock (attempt : Block → ReplayM Nat) (blocks : List Block) : ReplayM Nat :=
+  fun st => go blocks st none
+where
+  go : List Block → ReplayState → Option (String × Nat) → EStateM.Result String ReplayState Nat
+    | [], st, best => .error (best.map (·.1) |>.getD "no checked replay join block")
+        { st with progress := max st.progress (best.map (·.2) |>.getD 0) }
+    | b :: bs, st, best =>
+      let counted := { st with joinAttempts := st.joinAttempts + 1 }
+      match EStateM.run (attempt b) counted with
+      | .ok result next => .ok result next
+      | .error cause failed =>
+        let candidate := (s!"replay join block {b.id}: {cause}", failed.progress)
+        let best := match best with
+          | none => candidate
+          | some prev => if candidate.2 > prev.2 then candidate else prev
+        go bs counted (some best)
 
 private def context (source : MonoProgram) (p : Program) : ReplayM LowerCtx := do
   return ⟨source, [], p, ⟨(← get).nodes, 0, (← get).helpers⟩⟩
@@ -224,7 +364,9 @@ private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRu
     (reuse : Option Nat := none) : ReplayM Nat := do
   let id := reuse.getD (← get).nodes.size
   let n : LowerNode := ⟨id, code, loc, vars, jpMap, depth, rule, [], kont⟩
-  modify fun st => { st with nodes := if reuse.isSome then st.nodes.set! id n else st.nodes.push n }
+  modify fun st =>
+    let nodes := if reuse.isSome then st.nodes.set! id n else st.nodes.push n
+    { st with nodes, progress := st.progress + 1 }
   return id
 
 private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
@@ -587,6 +729,7 @@ private def replay (source : MonoProgram) (p : Program) :
           let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
           unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
           return id
+      ensureFacts p loc
       let (rule, rep, next) ← binding p (← get).regFacts vars loc dst rhs body jpMap kont depth
       let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
         let id ← node code loc vars rule kont jpMap depth reuse
@@ -601,35 +744,6 @@ private def replay (source : MonoProgram) (p : Program) :
           let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
           unless LowerStackAlloc.checkStackAllocNode ctx n do throw "replay stack allocation rejected"
         return id
-      if let (.atom _, .val, .constScalar c) := (rhs, rule, rep) then
-        let staticError := match body with
-          | .letBind _ (.ctor 1 _) _ => true
-          | _ => false
-        let facts := LowerRegFacts.atLoc p (← get).regFacts loc
-        let choices := facts.filter fun fact => match fact with
-          | .eqImm _ w => w == c
-          | _ => false
-        if (!staticError || loc.helperLabel?.isSome) && !choices.isEmpty then
-          let saved ← get
-          let checkedBinding (choice : VarRep) : ReplayM Nat := do
-            let id ← continueBinding rule choice next
-            let ctx ← context source p
-            for n in ctx.cert.nodes.toList.drop saved.nodes.size do
-              if n.rule == .ret || n.rule == .syscall || n.rule == .scalar then
-                unless LowerABIEndToEnd.validateLowerNodeABI ctx n do
-                  throw "replay static continuation rejected"
-            return id
-          match (checkedBinding rep).run saved with
-          | .ok (id, nextState) =>
-            set nextState
-            return id
-          | .error msg =>
-            set saved
-            for fact in choices do
-              if let .eqImm r w := fact then
-                if w == c then
-                  if let some id ← attemptReplay (checkedBinding (.reg r)) then return id
-            throw msg
       continueBinding rule rep next
     | .cases discr alts dflt =>
       let id ← node code loc vars .control kont jpMap depth reuse
@@ -660,9 +774,20 @@ private def replay (source : MonoProgram) (p : Program) :
                 return id
       -- An inline return resumes at this location, which may hold the caller's jump.
       -- Prefer the static case before speculating that this jump belongs to a fold.
+      let blk ← blockAt p loc
+      let plausibleFold := match blk.term with
+        | .jmp _ args => args.isEmpty && loc.stmtIdx == blk.stmts.size
+        | _ => false
+      let mut staticFailure := none
       if kont.site.isSome then
         if let some (.ctorTag tag fields) := vars.lookup? discr then
-          if let some result ← attemptReplay (replayStatic tag fields) then return result
+          if !plausibleFold then return ← replayStatic tag fields
+          let saved ← get
+          match EStateM.run (replayStatic tag fields) saved with
+          | .ok result next =>
+            set next
+            return result
+          | .error msg failed => staticFailure := some (msg, failed.progress)
       if let some rep := vars.lookup? discr then
         let blk ← blockAt p loc
         if let .jmp tgt args := blk.term then
@@ -680,6 +805,9 @@ private def replay (source : MonoProgram) (p : Program) :
                 unless LowerFold.checkZeroFold ctx n do throw "replay zero fold rejected"
                 return id
               if let some result := accepted then return result
+      if let some (msg, progress) := staticFailure then
+        modify fun st => { st with progress := max st.progress progress }
+        throw msg
       match vars.lookup? discr with
       | some (.ctorTag tag fields) => replayStatic tag fields
       | some (.joinedStep tag payload) =>
@@ -758,6 +886,7 @@ private def replay (source : MonoProgram) (p : Program) :
       let ctx ← context source p
       let n ← requireSome "missing replay jump node" ctx.cert.nodes[reserved]?
       unless LowerControl.checkJmp ctx n j args do throw "replay jump rejected"
+      modify fun st => { st with progress := st.progress + 1 }
       return reserved
     | .ret v =>
       match kont with
@@ -795,7 +924,7 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     | [arg] =>
       match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
           (.direct none)
-          (some 0) none).run { pruneJoins := prune, regFacts := LowerRegFacts.computeRegFacts p } with
+          (some 0) none).run { pruneJoins := prune } with
       | .error msg => .error msg
       | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩⟩
     | _ => .error "replay entry must be unary"
@@ -807,7 +936,7 @@ def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
   let d ← requireSome "missing replay entry" (findDecl m entry)
   let [arg] := d.params | throw "replay entry must be unary"
   let (_, st) ← (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
-    (.direct none) (some 0) none).run { pruneJoins := prune, regFacts := LowerRegFacts.computeRegFacts p }
+    (.direct none) (some 0) none).run { pruneJoins := prune }
   return st.joinAttempts
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.

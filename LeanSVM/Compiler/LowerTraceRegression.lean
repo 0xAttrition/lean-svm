@@ -2088,6 +2088,262 @@ theorem scalar_after_ctor_validated :
 
 end Step98d2
 
+namespace Step98e1
+
+/-- Observe exact diagnostics without requiring equality on successful evidence records. -/
+def replayError : Except String LowerEvidence → Option String
+  | .error msg => some msg
+  | .ok _ => none
+
+/-- Match the diagnostic expression without reducing the partial pretty-printer. -/
+def applicationError (fn : Lean.Name) : String :=
+  s!"unsupported replay application: {fn} {repr ([] : List MonoAtom)}"
+
+/-- Every binding after the first is unmaterialized, despite an available equality fact.
+    A downstream error used to replay all combinations of static/register bindings. -/
+def constantChain : Nat → MonoCode → MonoCode
+  | 0, tail => tail
+  | n + 1, tail => .letBind (n + 1) (.atom (.lit (.uint64 1))) (constantChain n tail)
+
+def chainSource (tail : MonoCode) : MonoProgram :=
+  ⟨`linearReplay, [⟨`linearReplay, [0], constantChain 24 tail⟩]⟩
+
+def chainTarget : Program :=
+  { entry := { name := "linearReplay", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 7 1], term := .ret 7 }] }
+    rodata := ByteArray.empty }
+
+/-- Twenty-three available register reuses must not multiply this deliberate failure. -/
+theorem chain_failure :
+    let source := chainSource (.letBind 30 (.app `deliberateFailure []) (.ret 30))
+    replayError (LowerTrace.emitRaw source.entry chainTarget source []) =
+      some (applicationError `deliberateFailure) := by
+  dsimp only
+  kernel_refl_before
+
+open Lean Elab Term in
+elab "step98e1_chain_evidence" : term => do
+  let source := chainSource (.ret 1)
+  match LowerTrace.emitRaw source.entry chainTarget source [] with
+  | .error msg => throwError "Step98e1 constant chain: {msg}"
+  | .ok ev => return toExpr ev
+
+def chainEvidence : LowerEvidence := step98e1_chain_evidence
+
+theorem chain_emitRaw :
+    let source := chainSource (.ret 1)
+    LowerTrace.emitRaw source.entry chainTarget source [] = .ok chainEvidence := by
+  dsimp only
+  kernel_refl_before
+
+/-- Exactly one certificate node per binding plus return; the final binding selects r7. -/
+theorem chain_validated :
+    LowerABIEndToEnd.validateLowerProgramABI (chainSource (.ret 1)) [] chainTarget
+      chainEvidence.lowerCert = true ∧ chainEvidence.lowerCert.nodes.size = 25 := by
+  decide +kernel
+
+/-- Astra's delayed middle binding must reuse r7 across the final static binding. -/
+def delayedSource : MonoProgram :=
+  ⟨`linearReplay, [⟨`linearReplay, [0],
+    .letBind 1 (.atom (.lit (.uint64 1)))
+      (.letBind 2 (.atom (.lit (.uint64 1)))
+        (.letBind 3 (.atom (.lit (.uint64 1))) (.ret 2)))⟩]⟩
+
+open Lean Elab Term in
+elab "step98e1_delayed_evidence" : term => do
+  match LowerTrace.emitRaw delayedSource.entry chainTarget delayedSource [] with
+  | .error msg => throwError "Step98e1 delayed constant: {msg}"
+  | .ok ev => return toExpr ev
+
+def delayedEvidence : LowerEvidence := step98e1_delayed_evidence
+
+theorem delayed_emitRaw :
+    LowerTrace.emitRaw delayedSource.entry chainTarget delayedSource [] = .ok delayedEvidence := by
+  kernel_refl_before
+
+theorem delayed_validated :
+    LowerABIEndToEnd.validateLowerProgramABI delayedSource [] chainTarget
+      delayedEvidence.lowerCert = true := by
+  decide +kernel
+
+/-- b stays static across c's materialization; aliases choose only at the syscall use.
+    Two registers hold 1, and the second argument specifically demands r34. -/
+def aliasSource : MonoProgram :=
+  ⟨`aliasConsumer, [⟨`aliasConsumer, [0],
+    .letBind 7 (.atom (.lit (.uint64 1)))
+      (.letBind 1 (.atom (.lit (.uint64 1)))
+        (.letBind 2 (.atom (.lit (.uint64 1)))
+          (.letBind 3 (.atom (.lit (.uint64 2)))
+            (.letBind 4 (.atom (.var 2))
+              (.letBind 5 (.atom (.var 4))
+                (.letBind 6 (.externCall "sol_log_64_" [.var 0, .var 5]) (.ret 1)))))))⟩]⟩
+
+def aliasTarget : Program :=
+  { entry := { name := "aliasConsumer", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 35 1, .constImm 34 1, .constImm 32 2,
+          .syscall none "sol_log_64_" #[0, 34]], term := .ret 34 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98e1_alias_evidence" : term => do
+  match LowerTrace.emitRaw aliasSource.entry aliasTarget aliasSource [] with
+  | .error msg => throwError "Step98e1 alias consumer: {msg}"
+  | .ok ev => return toExpr ev
+
+def aliasEvidence : LowerEvidence := step98e1_alias_evidence
+
+theorem alias_validated :
+    LowerABIEndToEnd.validateLowerProgramABI aliasSource [] aliasTarget
+      aliasEvidence.lowerCert = true ∧
+    aliasEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.varMap.lookup? 2 == some (.constScalar 1) &&
+      n.varMap.lookup? 5 == some (.reg 34)) = true := by
+  decide +kernel
+
+/-- Positional store operands use the same deterministic demand rule. -/
+def storeSource : MonoProgram :=
+  chainSource (.letBind 30 (.app `LeanSVM.rawStoreU64 [.var 0, .var 1, .erased]) (.ret 0))
+
+def storeTarget : Program :=
+  { chainTarget with entry.blocks := #[
+      { id := 0, stmts := #[.constImm 7 1, .store .b8 0 0 7], term := .ret 0 }] }
+
+open Lean Elab Term in
+elab "step98e1_store_evidence" : term => do
+  match LowerTrace.emitRaw storeSource.entry storeTarget storeSource [] with
+  | .error msg => throwError "Step98e1 store operand: {msg}"
+  | .ok ev => return toExpr ev
+
+def storeEvidence : LowerEvidence := step98e1_store_evidence
+
+theorem store_validated :
+    LowerABIEndToEnd.validateLowerProgramABI storeSource [] storeTarget
+      storeEvidence.lowerCert = true := by
+  decide +kernel
+
+/-- Calls omit erased arguments before matching the actual live operand positions. -/
+def callSource : MonoProgram :=
+  ⟨`linearReplay, [⟨`linearReplay, [0], constantChain 24
+    (.letBind 30 (.app `constantId [.erased, .var 1]) (.ret 30))⟩,
+    ⟨`constantId, [40, 41], .ret 41⟩]⟩
+
+def callTarget : Program :=
+  { chainTarget with
+    entry.blocks := #[{ id := 0, stmts := #[.constImm 7 1,
+      .call (some 8) "constantId" #[7]], term := .ret 8 }]
+    helpers := #[{
+      name := "constantId"
+      labelPrefix := "constantId"
+      params := #[9]
+      isEntry := false
+      blocks := #[{ id := 0, term := .ret 9 }] }] }
+
+open Lean Elab Term in
+elab "step98e1_call_evidence" : term => do
+  match LowerTrace.emitRaw callSource.entry callTarget callSource [] with
+  | .error msg => throwError "Step98e1 call operand: {msg}"
+  | .ok ev => return toExpr ev
+
+def callEvidence : LowerEvidence := step98e1_call_evidence
+
+theorem call_validated :
+    LowerABIEndToEnd.validateLowerProgramABI callSource [] callTarget
+      callEvidence.lowerCert = true := by
+  decide +kernel
+
+/-- Failed inline static cases previously replayed their identical continuation twice.
+    No empty jump is present here, so a fold fallback is structurally impossible. -/
+def staticCases : Nat → MonoCode
+  | 0 => .letBind 30 (.app `staticFailure []) (.ret 30)
+  | n + 1 => .letBind (n + 1) (.ctor 0 [])
+      (.cases (n + 1) [(0, [], staticCases n)] none)
+
+def staticSource : MonoProgram :=
+  ⟨`staticReplay, [⟨`staticReplay, [0],
+    .letBind 31 (.app `staticHelper []) (.ret 31)⟩,
+    ⟨`staticHelper, [], staticCases 16⟩]⟩
+
+def staticTarget : Program :=
+  { entry := { name := "staticReplay", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .ret 0 }] }
+    rodata := ByteArray.empty }
+
+theorem static_failure :
+    replayError (LowerTrace.emitRaw staticSource.entry staticTarget staticSource []) =
+      some (applicationError `staticFailure) := by
+  kernel_refl_before
+
+/-- Indexed hints preserve the canonical fact table and its stable ordering. -/
+theorem indexed_facts_equivalent :
+    LowerTrace.replayRegFacts (Step98d1.cseTarget 1) =
+      LowerRegFacts.computeRegFacts (Step98d1.cseTarget 1) ∧
+    LowerTrace.replayRegFacts Step98d1.branchTarget =
+      LowerRegFacts.computeRegFacts Step98d1.branchTarget ∧
+    LowerTrace.replayRegFacts Step98d1.staticOperandTarget =
+      LowerRegFacts.computeRegFacts Step98d1.staticOperandTarget ∧
+    LowerTrace.replayRegFacts Step98d2.target = LowerRegFacts.computeRegFacts Step98d2.target := by
+  decide +kernel
+
+/-- Per-function inference uses the global budget and retains the canonical helper facts. -/
+theorem helper_facts_equivalent :
+    let p := Step98d2.target
+    let f := p.helpers[0]!
+    let fuel := (p.entry :: p.helpers.toList).foldl (fun n f => n + f.blocks.size) 1
+    LowerTrace.replayRegFacts { p with entry := f, helpers := #[] } (some fuel) =
+      (LowerRegFacts.computeRegFacts p).filter (fun q => q.1.1 == f.name) := by
+  decide +kernel
+
+end Step98e1
+
+namespace Step98f1
+
+/-- bb1 accepts the incoming jump then fails inside its body; bb2 fails at the jump. -/
+def source : MonoProgram :=
+  ⟨`deepestJoin, [⟨`deepestJoin, [0],
+    .jp 10 [1]
+      (.letBind 2 (.atom (.lit (.uint64 1)))
+        (.letBind 3 (.app `deepFailure []) (.ret 3)))
+      (.jmp 10 [.var 0])⟩]⟩
+
+def target : Program :=
+  { entry := { name := "deepestJoin", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[1], stmts := #[.constImm 3 1], term := .ret 3 },
+      { id := 2, params := #[2], term := .ret 2 }] }
+    rodata := ByteArray.empty }
+
+theorem deepest_failure :
+    Step98e1.replayError (LowerTrace.emitRaw source.entry target source []) =
+      some s!"replay join block {(1 : Nat)}: {Step98e1.applicationError `deepFailure}" := by
+  kernel_refl_before
+
+/-- The body fails immediately after a valid jump into a reserved join slot. -/
+def shortSource : MonoProgram :=
+  ⟨`deepestJoin, [⟨`deepestJoin, [0],
+    .jp 10 [1] (.letBind 3 (.app `deepFailure []) (.ret 3)) (.jmp 10 [.var 0])⟩]⟩
+
+def shortTarget : Program :=
+  { entry := { name := "deepestJoin", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 2 #[0] },
+      { id := 1, params := #[1], term := .ret 1 },
+      { id := 2, params := #[1], term := .jmp 1 #[1] }] }
+    rodata := ByteArray.empty }
+
+theorem short_deepest_failure :
+    Step98e1.replayError (LowerTrace.emitRaw shortSource.entry shortTarget shortSource []) =
+      some s!"replay join block {(2 : Nat)}: {Step98e1.applicationError `deepFailure}" := by
+  kernel_refl_before
+
+theorem short_reordered_deepest_failure :
+    let target := { shortTarget with entry.blocks := #[shortTarget.entry.blocks[0]!,
+      shortTarget.entry.blocks[2]!, shortTarget.entry.blocks[1]!] }
+    Step98e1.replayError (LowerTrace.emitRaw shortSource.entry target shortSource []) =
+      some s!"replay join block {(2 : Nat)}: {Step98e1.applicationError `deepFailure}" := by
+  dsimp only
+  kernel_refl_before
+
+end Step98f1
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -2227,3 +2483,24 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.negative_return_guard_facts
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.scalar_after_ctor_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.scalar_after_ctor_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.chain_failure
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.chain_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.chain_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.alias_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f1.deepest_failure
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.store_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.static_failure
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.indexed_facts_equivalent
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.helper_facts_equivalent
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.call_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.delayed_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e1.delayed_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f1.short_deepest_failure
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f1.short_reordered_deepest_failure
