@@ -1908,6 +1908,186 @@ theorem reuse_backtrack_validated :
 
 end Step98d1
 
+namespace Step98d2
+
+/-- A successful Bool result retains the erased Solana state. -/
+def okBool (tag : Nat) : MonoCode :=
+  .letBind 50 (.ctor tag []) (.letBind 51 (.ctor 0 [.var 50, .erased]) (.ret 51))
+
+def result (w : UInt64) : MonoCode := .letBind 60 (.atom (.lit (.uint64 w))) (.ret 60)
+
+def helperBody : MonoCode :=
+  .cases 40 [(0, [], okBool 0)] (some
+    (.letBind 41 (.atom (.lit (.uint64 0)))
+      (.cases 40 [(1, [], okBool 0)] (some
+        (.cases 40 [(2, [], okBool 0)] (some
+          (.letBind 42 (.app `UInt64.decEq [.var 40, .var 43])
+            (.letBind 51 (.ctor 0 [.var 42, .erased]) (.ret 51)))))))))
+
+/-- The caller projects the successful payload and immediately scrutinizes its Bool value. -/
+def source : MonoProgram :=
+  ⟨`boolCaller, [⟨`boolCaller, [0],
+    .letBind 1 (.app `pubkeyEq [.var 0, .var 0])
+      (.cases 1 [(0, [2, 3], .cases 2 [(0, [], result 0), (1, [], result 1)] none)] none)⟩,
+    ⟨`pubkeyEq, [40, 43], helperBody⟩]⟩
+
+/-- Four actual return shapes: refined r4, materialized r10, reused r10, and comparison r23. -/
+def target : Program :=
+  { entry := { name := "boolCaller", params := #[0], blocks := #[
+      { id := 0, stmts := #[.call (some 30) "fn_5_" #[0, 0]],
+        term := .brCmpImm .eq 30 0 1 #[] 2 #[] },
+      { id := 1, stmts := #[.constImm 31 0], term := .ret 31 },
+      { id := 2, stmts := #[.constImm 32 1], term := .ret 32 }] }
+    helpers := #[
+      { name := "pubkeyEq", labelPrefix := "fn_5_", isEntry := false, params := #[4, 5],
+        blocks := #[
+        { id := 0, term := .brCmpImm .eq 4 0 1 #[] 2 #[] },
+        { id := 1, term := .ret 4 },
+        { id := 2, stmts := #[.constImm 10 0], term := .brCmpImm .eq 4 1 3 #[] 4 #[] },
+        { id := 3, term := .ret 10 },
+        { id := 4, term := .brCmpImm .eq 4 2 5 #[] 6 #[] },
+        { id := 5, term := .ret 10 },
+        { id := 6, stmts := #[.cmp .eq 23 4 5], term := .ret 23 }] }]
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d2_evidence" : term => do
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "Step98d2 Bool helper: {msg}"
+  | .ok ev => return toExpr ev
+
+def evidence : LowerEvidence := step98d2_evidence
+
+theorem pubkeyEq_emitRaw : LowerTrace.emitRaw source.entry target source [] = .ok evidence := by
+  kernel_refl_before
+
+theorem pubkeyEq_validated :
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert = true := by
+  decide +kernel
+
+theorem pubkeyEq_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+/-- Freeze one return mutation while retaining the other three successful return paths. -/
+def mutateReturn (rep : VarRep) : LowerCert :=
+  { evidence.lowerCert with nodes := evidence.lowerCert.nodes.map fun n =>
+      if n.irLoc.helperLabel? == some "fn_5_" && n.irLoc.blockId == 1 && n.rule == .fallibleRet then
+        { n with varMap := (51, rep) :: n.varMap.filter (fun p => p.1 != 51) }
+      else n }
+
+/-- Reach the return with exactly the tag's matching immediate, without a bit refinement. -/
+def tagTwoTarget : Program :=
+  { target with helpers := target.helpers.map fun f =>
+      { f with blocks := f.blocks.map fun b =>
+          if b.id == 0 then { b with stmts := #[.constImm 4 2], term := .jmp 1 #[] } else b } }
+
+/-- r4 remains an unrefined input register at the return. -/
+def nonbitTarget : Program :=
+  { target with helpers := target.helpers.map fun f =>
+      { f with blocks := f.blocks.map fun b =>
+          if b.id == 0 then { b with term := .jmp 1 #[] } else b } }
+
+theorem tag_two_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI source [] tagTwoTarget
+      (mutateReturn (.ctorTag 0 [.ctorTag 2 [], .erased])) = false := by
+  decide +kernel
+
+theorem mixed_error_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI source [] target
+      (mutateReturn (.ctorTag 1 [.ctorTag 0 [], .erased])) = false := by
+  decide +kernel
+
+theorem nonbit_return_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI source [] nonbitTarget
+      (mutateReturn (.ctorTag 0 [.reg 4, .erased])) = false := by
+  decide +kernel
+
+/-- Rejection reaches the scalarized return gate itself on an actual mutated return node. -/
+def returnGateRejected (p : Program) (cert : LowerCert) : Bool :=
+  cert.nodes.toList.any fun n =>
+    n.irLoc.helperLabel? == some "fn_5_" && n.irLoc.blockId == 1 && n.rule == .fallibleRet &&
+      !LowerABIEndToEnd.checkScalarizedOkReturn ⟨source, [], p, cert⟩ n
+        (LowerRegFacts.atLoc p (LowerRegFacts.computeRegFacts p) n.irLoc)
+
+theorem negative_return_guard_facts :
+    .eqImm 4 2 ∈ LowerRegFacts.atLoc tagTwoTarget (LowerRegFacts.computeRegFacts tagTwoTarget)
+      ⟨some "fn_5_", 1, 0⟩ ∧
+    .isBit 4 ∉ LowerRegFacts.atLoc nonbitTarget (LowerRegFacts.computeRegFacts nonbitTarget)
+      ⟨some "fn_5_", 1, 0⟩ := by
+  decide +kernel
+
+theorem negative_return_gates_rejected :
+    returnGateRejected tagTwoTarget (mutateReturn (.ctorTag 0 [.ctorTag 2 [], .erased])) = true ∧
+    returnGateRejected target (mutateReturn (.ctorTag 1 [.ctorTag 0 [], .erased])) = true ∧
+    returnGateRejected nonbitTarget (mutateReturn (.ctorTag 0 [.reg 4, .erased])) = true := by
+  decide +kernel
+
+/-- A nullary Bool binding consumes the literal immediately preceding its scalar return. -/
+def literalTarget : Program :=
+  { target with helpers := target.helpers.map fun f =>
+      { f with blocks := f.blocks.map fun b =>
+          if b.id == 3 then { b with stmts := #[.constImm 11 0], term := .ret 11 } else b } }
+
+open Lean Elab Term in
+elab "step98d2_literal_evidence" : term => do
+  match LowerTrace.emitRaw source.entry literalTarget source [] with
+  | .error msg => throwError "Step98d2 literal Bool: {msg}"
+  | .ok ev => return toExpr ev
+
+def literalEvidence : LowerEvidence := step98d2_literal_evidence
+
+theorem literal_emitRaw :
+    LowerTrace.emitRaw source.entry literalTarget source [] = .ok literalEvidence := by
+  kernel_refl_before
+
+theorem literal_validated :
+    LowerABIEndToEnd.validateLowerProgramABI source [] literalTarget literalEvidence.lowerCert = true := by
+  decide +kernel
+
+theorem literal_return_cursor :
+    literalEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.irLoc.helperLabel? == some "fn_5_" && n.irLoc.blockId == 3 &&
+        n.irLoc.stmtIdx == 1 && n.rule == .fallibleRet) = true := by
+  decide +kernel
+
+/-- The unused constructor must leave the scalar literal's instruction for its binding. -/
+def scalarAfterCtorSource : MonoProgram :=
+  ⟨`scalarCaller, [⟨`scalarCaller, [0],
+    .letBind 1 (.app `scalarHelper [.var 0]) (.ret 1)⟩,
+    ⟨`scalarHelper, [40], .letBind 50 (.ctor 0 [])
+      (.letBind 60 (.atom (.lit (.uint64 0))) (.ret 60))⟩]⟩
+
+def scalarAfterCtorTarget : Program :=
+  { entry := { name := "scalarCaller", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.call (some 30) "fn_6_" #[0]], term := .ret 30 }] }
+    helpers := #[
+      { name := "scalarHelper", labelPrefix := "fn_6_", isEntry := false, params := #[4], blocks := #[
+        { id := 0, stmts := #[.constImm 10 0], term := .ret 10 }] }]
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98d2_scalar_after_ctor_evidence" : term => do
+  match LowerTrace.emitRaw scalarAfterCtorSource.entry scalarAfterCtorTarget scalarAfterCtorSource [] with
+  | .error msg => throwError "Step98d2 scalar after constructor: {msg}"
+  | .ok ev => return toExpr ev
+
+def scalarAfterCtorEvidence : LowerEvidence := step98d2_scalar_after_ctor_evidence
+
+theorem scalar_after_ctor_emitRaw :
+    LowerTrace.emitRaw scalarAfterCtorSource.entry scalarAfterCtorTarget scalarAfterCtorSource [] =
+      .ok scalarAfterCtorEvidence := by
+  kernel_refl_before
+
+theorem scalar_after_ctor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI scalarAfterCtorSource [] scalarAfterCtorTarget
+      scalarAfterCtorEvidence.lowerCert = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI scalarAfterCtorSource [] scalarAfterCtorTarget
+      scalarAfterCtorEvidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+end Step98d2
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -2031,3 +2211,19 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.reuse_backtrack_emitRaw
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d1.reuse_backtrack_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.pubkeyEq_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.pubkeyEq_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.pubkeyEq_cursor_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.tag_two_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.mixed_error_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.nonbit_return_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.literal_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.literal_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.literal_return_cursor
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.negative_return_gates_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.negative_return_guard_facts
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.scalar_after_ctor_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98d2.scalar_after_ctor_validated

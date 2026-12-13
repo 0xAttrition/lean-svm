@@ -14,6 +14,7 @@ mutual
 private def repEq : VarRep → VarRep → Bool
   | .joinedStep a b, .joinedStep c d => a == c && b == d
   | .reg a, .reg b => a == b
+  | .boolReg a, .boolReg b => a == b
   | .constScalar a, .constScalar b => a == b
   | .constNat a, .constNat b => a == b
   | .erased, .erased => true
@@ -198,6 +199,9 @@ theorem matches_write (r : VReg) (w : UInt64) (st : IRState) (rep : VarRep) :
   case joinedStep t p v ha hm =>
     have hn : r ≠ t ∧ r ≠ p := by simpa [avoids] using ha
     simpa [VarRep.Matches, IRState.setVReg, Ne.symm hn.1, Ne.symm hn.2] using hm
+  case boolReg s v ha hm =>
+    cases v
+    all_goals simp_all [avoids, VarRep.Matches, IRState.setVReg, Ne.symm]
   case reg s v ha hm =>
     cases v
     all_goals simp_all [avoids, VarRep.Matches, IRState.setVReg, Ne.symm]

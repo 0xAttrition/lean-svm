@@ -36,6 +36,7 @@ private theorem exitValue_sound {st : IRState} {rep : VarRep} {v : MonoVal} {a :
     (h : exitValue rep = some a) (hm : rep.Matches st v) : entryCode v = some (a.eval st) := by
   cases rep with
   | joinedStep _ _ => simp [exitValue] at h
+  | boolReg _ => simp [exitValue] at h
   | reg r =>
     cases v
     all_goals simp only [exitValue, Option.some.injEq] at h

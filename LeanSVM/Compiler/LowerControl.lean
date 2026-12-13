@@ -727,11 +727,26 @@ theorem mem_zip_map {α β γ : Type} (f : β → γ) : ∀ (ps : List α) (bp :
       · obtain ⟨b, hb, hm'⟩ := ih bp x r h
         exact ⟨b, hb, List.mem_cons_of_mem _ hm'⟩
 
+/-- Bool representations select the same alternative as their certified register word. -/
+theorem selectAlt_boolReg {st : IRState} {r : VReg} {v : MonoVal}
+    (hm : (VarRep.boolReg r).Matches st v) (env : MonoEnv)
+    (alts : List (Nat × List MonoVar × MonoCode)) (dflt : Option MonoCode) :
+    ∃ w, st.vregs r = w ∧ selectAlt env alts dflt v = selectAlt env alts dflt (.scalar w) := by
+  cases v with
+  | scalar w => exact ⟨w, hm.1, rfl⟩
+  | ctor t fs =>
+    obtain ⟨rfl, ht, hr⟩ := hm
+    have ht' : t = 0 ∨ t = 1 := by omega
+    rcases ht' with rfl | rfl
+    all_goals exact ⟨_, hr, by simp [selectAlt]⟩
+  | nat _ => simp [VarRep.Matches] at hm
+  | erased => simp [VarRep.Matches] at hm
+
 /-- The scrutinee register of a dynamic branch is dispatched through `Term.br` / `brCmpImm`. -/
 def checkBranch (ctx : LowerCtx) (n : LowerNode) (d : MonoVar)
     (alts : List (Nat × List MonoVar × MonoCode)) (dflt : Option MonoCode) : Bool :=
   match n.varMap.lookup? d, termAt ctx n with
-  | some (.reg r), some t =>
+  | some (.reg r), some t | some (.boolReg r), some t =>
     match branchShape alts dflt t with
     | some (r', bT, bF, T, E) => r == r' && armTo ctx n bT T.1 T.2 && armTo ctx n bF E.1 E.2
     | none => false
@@ -779,6 +794,31 @@ theorem checkBranch_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar}
             | nat _ => exact absurd hmt (by simp [VarRep.Matches])
             | ctor _ _ => exact absurd hmt (by simp [VarRep.Matches])
             | erased => exact absurd hmt (by simp [VarRep.Matches])
+      | boolReg r =>
+        cases hT : termAt ctx n with
+        | none => simp [hl, hT] at h
+        | some t =>
+          simp only [hl, hT] at h
+          cases hs : branchShape alts dflt t with
+          | none => simp [hs] at h
+          | some sh =>
+            obtain ⟨r', bT, bF, T, E⟩ := sh
+            simp only [hs, Bool.and_eq_true, beq_iff_eq] at h
+            obtain ⟨⟨hr, hTo⟩, hFo⟩ := h
+            subst hr
+            obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro,
+              hv, hj⟩ := (id hrel)
+            cases hms
+            obtain ⟨val, hval, hmt⟩ := hv _ (lookup_mem hl)
+            unfold casesTarget at hJ
+            rw [hval] at hJ
+            obtain ⟨w, hw, hsel⟩ := selectAlt_boolReg hmt env alts dflt
+            dsimp only at hJ
+            rw [hsel] at hJ
+            obtain ⟨rfl, hor⟩ := branchShape_sound hs env w _ _ hJ ic.st hw
+            rcases hor with ⟨hE, rfl⟩ | ⟨hE, rfl⟩
+            · exact arm_sound hTo hrel hT hE
+            · exact arm_sound hFo hrel hT hE
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
@@ -987,6 +1027,7 @@ theorem checkFold_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar}
               | nat _ => exact absurd hmt (by simp [VarRep.Matches])
               | erased => exact absurd hmt (by simp [VarRep.Matches])
       | reg _ => simp [hl] at h
+      | boolReg _ => simp [hl] at h
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
@@ -1714,3 +1755,5 @@ end LeanSVM.Compiler.LowerControl
 #print axioms LeanSVM.Compiler.LowerControl.checkJp_sound
 
 #print axioms LeanSVM.Compiler.LowerControl.checkJmp_sound
+
+#print axioms LeanSVM.Compiler.LowerControl.selectAlt_boolReg

@@ -25,19 +25,97 @@ instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) :
     Decidable (resumeSafe ctx n s dst rd) := by
   unfold resumeSafe
   infer_instance
+/-- The payload register retains Bool evidence across a scalarized successful call. -/
+def okResultRep (boolMode : Bool) (r : VReg) : VarRep :=
+  if boolMode then .boolReg r else .reg r
+
+/-- Extract the payload of a successful step with its erased state field. -/
+def okPayload? : VarRep → Option VarRep
+  | .ctorTag 0 [payload, .erased] => some payload
+  | _ => none
+
+/-- Check a scalar hardware return against the source payload and certified register facts. -/
+def checkPayloadReturn (boolMode : Bool) (facts : List LowerRegFacts.RegFact)
+    (rep : VarRep) (r : VReg) : Bool :=
+  match rep with
+  | .reg s => s == r && (!boolMode || decide (.isBit r ∈ facts))
+  | .constScalar w => decide (.eqImm r w ∈ facts) && (!boolMode || (w == 0 || w == 1))
+  | .ctorTag t [] => boolMode && decide (t ≤ 1) && decide (.eqImm r (UInt64.ofNat t) ∈ facts)
+  | .boolReg s => s == r
+  | _ => false
+
+/-- Scalar mode cannot erase the constructor interpretation of an existing Bool register. -/
+def payloadModeCompatible (boolMode : Bool) : VarRep → Bool
+  | .boolReg _ => boolMode
+  | _ => true
+
+/-- The payload checker preserves the actual source value, including nullary Bool constructors. -/
+theorem payloadReturn_sound {boolMode facts rep r st v}
+    (hc : checkPayloadReturn boolMode facts rep r = true)
+    (hmode : payloadModeCompatible boolMode rep = true)
+    (hf : LowerRegFacts.FactsHold facts st) (hm : rep.Matches st v) :
+    (okResultRep boolMode r).Matches st v := by
+  cases rep with
+  | reg s =>
+    simp only [checkPayloadReturn, Bool.and_eq_true, beq_iff_eq] at hc
+    obtain ⟨rfl, hb⟩ := hc
+    cases v
+    all_goals try simp [VarRep.Matches] at hm
+    next w =>
+      cases boolMode with
+      | false => exact hm
+      | true =>
+        have hbit := hf (.isBit s) (of_decide_eq_true hb)
+        exact ⟨hm, hm ▸ hbit⟩
+  | constScalar w =>
+    simp only [checkPayloadReturn, Bool.and_eq_true, decide_eq_true_eq] at hc
+    have he := hf (.eqImm r w) hc.1
+    cases v
+    all_goals try simp [VarRep.Matches] at hm
+    next val =>
+      have hv : w = val := hm
+      subst val
+      cases boolMode
+      · exact he
+      · exact ⟨he, by simpa using hc.2⟩
+  | boolReg s =>
+    have he : s = r := by simpa [checkPayloadReturn] using hc
+    have hb : boolMode = true := hmode
+    simpa [he, hb, okResultRep] using hm
+  | ctorTag t fs =>
+    cases fs with
+    | cons _ _ => simp [checkPayloadReturn] at hc
+    | nil =>
+      simp only [checkPayloadReturn, Bool.and_eq_true, decide_eq_true_eq] at hc
+      obtain ⟨⟨hb, ht⟩, he⟩ := hc
+      have hr := hf (.eqImm r (UInt64.ofNat t)) he
+      cases v
+      all_goals try simp [VarRep.Matches] at hm
+      next tag vs =>
+        obtain ⟨rfl, hm⟩ := hm
+        cases vs
+        · rw [hb]
+          exact ⟨rfl, ht, hr⟩
+        · simp [VarRep.MatchesList] at hm
+  | constNat _ => simp [checkPayloadReturn] at hc
+  | erased => simp [checkPayloadReturn] at hc
+  | joinedStep _ _ => simp [checkPayloadReturn] at hc
+
 /- Scalarized successful steps retain their erased state field. -/
-def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) : Prop :=
+def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg)
+    (boolMode : Bool := false) : Prop :=
   s.srcCode = (match n.srcCode with | .letBind _ _ b => b | c => c) ∧
   s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 } ∧
   (s.callDepth? = none ∨ s.callDepth? = n.callDepth?) ∧
   (∀ q ∈ s.jpMap, q ∈ n.jpMap) ∧
   (∃ p ∈ s.varMap, p.1 = dst) ∧
-  (∀ p ∈ s.varMap, if p.1 = dst then ∃ r, rd = some r ∧ p.2 = .ctorTag 0 [.reg r, .erased] else p ∈ n.varMap) ∧
+  (∀ p ∈ s.varMap, if p.1 = dst then
+    ∃ r, rd = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased] else p ∈ n.varMap) ∧
   (∀ r ∈ rd.toList,
     (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
 
-instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) :
-    Decidable (scalarizedOkResumeSafe ctx n s dst rd) := by
+instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) (boolMode : Bool) :
+    Decidable (scalarizedOkResumeSafe ctx n s dst rd boolMode) := by
   unfold scalarizedOkResumeSafe
   infer_instance
 /-- Exact declaration-to-label binding, positional scalar arguments, erased parameters,
@@ -213,6 +291,7 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | boolReg => simp [hr] at hvp
           | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
@@ -470,3 +549,5 @@ theorem constant_return_simulates : NodeSimulation constantCtx constantReturn :=
 end LeanSVM.Compiler.LowerHelpers
 
 #print axioms LeanSVM.Compiler.LowerHelpers.canonicalReturnCoverage_iff
+
+#print axioms LeanSVM.Compiler.LowerHelpers.payloadReturn_sound

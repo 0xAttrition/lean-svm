@@ -151,6 +151,7 @@ theorem saved_sound {ctx : LowerCtx} {n : LowerNode} {ic : IRCursor}
   | constNat w => exact stable_sound (r := .constNat w) h hm c.st
   | erased => exact stable_sound (r := .erased) h hm c.st
   | joinedStep _ _ => contradiction
+  | boolReg _ => contradiction
   | ctorTag tag fs => contradiction
 
 def checkUnique (m : VarMap) : Bool :=
@@ -644,6 +645,7 @@ theorem checkTailParams_getElem {cm sm : VarMap} {ps : List MonoVar}
                 exact ⟨by rw [h.1.1], h.1.2⟩
               | constScalar a2 => simp [hl] at h
               | constNat a2 => simp [hl] at h
+              | boolReg _ => simp [hl] at h
               | erased => simp [hl] at h
               | joinedStep _ _ => simp [hl] at h
               | ctorTag a2 a3 => simp [hl] at h

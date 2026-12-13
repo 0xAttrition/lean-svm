@@ -81,6 +81,7 @@ private theorem resolve_target {rep : VarRep} {st : IRState} {val : MonoVal}
   cases rep with
   | joinedStep _ _ => simp [resolveBody, repTag?] at hr
   | reg _ => simp [resolveBody, repTag?] at hr
+  | boolReg _ => simp [resolveBody, repTag?] at hr
   | erased => simp [resolveBody, repTag?] at hr
   | constScalar v =>
     cases val with

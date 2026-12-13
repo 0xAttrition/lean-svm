@@ -246,6 +246,7 @@ def encodeMonoSource (p : MonoProgram) (ro : MonoRodata) : ByteArray :=
 mutual
 private def varRep : VarRep → Bytes
   | .reg r => tagged 0 [nat r]
+  | .boolReg r => tagged 6 [nat r]
   | .constScalar v => tagged 1 [u64 v]
   | .constNat n => tagged 2 [nat n]
   | .erased => [3]
@@ -255,6 +256,44 @@ private def varReps : List VarRep → Bytes
   | [] => [0]
   | f :: fs => tagged 1 [varRep f, varReps fs]
 end
+
+private def decodeNat : Bytes → Nat
+  | [] => 0
+  | b :: bs => if b.toNat < 128 then b.toNat else b.toNat - 128 + 128 * decodeNat bs
+
+private theorem decodeNat_nat (n : Nat) : decodeNat (nat n) = n := by
+  induction n using Nat.strongRecOn with
+  | ind n ih =>
+    rw [nat]
+    split
+    next hn =>
+      have hsmall : n < 256 := by omega
+      simp [decodeNat, Nat.mod_eq_of_lt hsmall, hn]
+    next hn =>
+      have hmod : n % 128 < 128 := Nat.mod_lt _ (by decide)
+      have hsmall : n % 128 + 128 < 256 := by omega
+      have hlarge : ¬n % 128 + 128 < 128 := by omega
+      have hdiv : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
+      simp only [decodeNat, UInt8.toNat_ofNat_of_lt' hsmall, ite_eq_right hlarge]
+      rw [ih (n / 128) hdiv]
+      omega
+
+/-- The Bool encoding retains the complete virtual register number. -/
+theorem boolReg_encoding_injective (r s : VReg) :
+    varRep (.boolReg r) = varRep (.boolReg s) ↔ r = s := by
+  constructor
+  · intro h
+    have he : nat r = nat s := by simpa [varRep, tagged] using h
+    have hd := congrArg decodeNat he
+    simpa only [decodeNat_nat] using hd
+  · intro h
+    rw [h]
+
+/-- Bool and scalar representations have distinct canonical constructor tags. -/
+theorem boolReg_encoding_ne_reg (r s : VReg) : varRep (.boolReg r) ≠ varRep (.reg s) := by
+  intro h
+  have hh := congrArg List.head? h
+  simp [varRep, tagged] at hh
 
 private def rule : LowerRule → Bytes
   | .val => [0] | .layout => [1] | .scalar => [2] | .arith => [3]
@@ -387,3 +426,6 @@ end LeanSVM.Compiler.CertificateCanonical
 open Lean Elab Command in
 #eval show CommandElabM Unit from
   liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.CertificateCanonical.")
+
+#print axioms LeanSVM.Compiler.CertificateCanonical.boolReg_encoding_injective
+#print axioms LeanSVM.Compiler.CertificateCanonical.boolReg_encoding_ne_reg

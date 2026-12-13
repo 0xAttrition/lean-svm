@@ -37,7 +37,20 @@ def scalarizedOkLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
       | some c, some r => decide (c.irLoc.helperLabel? = label) &&
         match r.varMap.lookup? dst with
-        | some (.ctorTag 0 [.reg _, .erased]) => true
+        | some (.ctorTag 0 [.reg _, .erased]) | some (.ctorTag 0 [.boolReg _, .erased]) => true
+        | _ => false
+      | _, _ => false
+    | _, _ => false
+
+/-- All callers of this label agree on a Bool payload when any caller requires one. -/
+def scalarizedOkBoolLabel (ctx : LowerCtx) (label : Option String) : Bool :=
+  ctx.cert.nodes.toList.any fun n =>
+    match n.srcCode, n.succs with
+    | .letBind dst (.app _ _) _, [jc, jr] =>
+      match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+      | some c, some r => decide (c.irLoc.helperLabel? = label) &&
+        match r.varMap.lookup? dst with
+        | some (.ctorTag 0 [.boolReg _, .erased]) => true
         | _ => false
       | _, _ => false
     | _, _ => false
@@ -59,7 +72,7 @@ def suspendedLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       | [] => false
 
 def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCode) (e : MonoEnv)
-    (fr : CallFrameRel) (c : IRCursor) (depth : Nat) : Prop :=
+    (fr : CallFrameRel) (c : IRCursor) (depth : Nat) (boolMode : Bool) : Prop :=
   ∃ lbl args rest s,
     c.stmts = .call fr.dst? lbl args :: rest ∧ ctx.cert.nodes[fr.retNode]? = some s ∧
     s.srcCode = body ∧ s.irLoc.func? ctx.target = some c.func ∧ s.irLoc.blockId = c.bid ∧
@@ -70,7 +83,7 @@ def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCo
     (∀ p ∈ s.varMap, p.1 ≠ dst → ∃ v, e.vars p.1 = some v ∧ p.2.Matches c.st v) ∧
     JpEnvRel ctx s.jpMap e.jps c.st ∧
     (∀ d, s.callDepth? = some d → depth = d) ∧
-    (∀ p ∈ s.varMap, p.1 = dst → ∃ r, fr.dst? = some r ∧ p.2 = .ctorTag 0 [.reg r, .erased]) ∧
+    (∀ p ∈ s.varMap, p.1 = dst → ∃ r, fr.dst? = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased]) ∧
     (∀ r, fr.dst? = some r →
       (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
 
@@ -100,7 +113,7 @@ inductive ABIFrames (ctx : LowerCtx) (x : Input) :
       ABIFrames ctx x m ic label (.direct none) (.call dst body env :: k) (fr :: ks) (caller :: cs)
   | okCall {m ic label dst body env k fr ks caller cs t} :
       m = none → scalarizedOkLabel ctx label = true →
-      ScalarizedOkWait ctx x dst body env fr caller ks.length →
+      ScalarizedOkWait ctx x dst body env fr caller ks.length (scalarizedOkBoolLabel ctx label) →
       ctx.cert.nodes[fr.retNode]? = some t →
       (∀ sg r, modeOf ctx t.irLoc.helperLabel? = some sg → fr.dst? = some r → sg.out ≠ r) →
       ABIFrames ctx x (modeOf ctx t.irLoc.helperLabel?) caller t.irLoc.helperLabel? t.kont k ks cs →
@@ -392,12 +405,13 @@ def checkLayoutLocal (ctx : LowerCtx) (n : LowerNode) : Bool :=
         decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) &&
         (match act.write with
         | none => true
-        | some r => checkResult n.varMap rhs act.input && decide (jpProtected ctx r s.jpMap)) &&
+        | some r => decide (jpProtected ctx r s.jpMap)) &&
         s.varMap.all (fun p =>
           if p.1 = dst then
             match act.write with
             | none => checkResult n.varMap rhs p.2
-            | some r => decide (p.2 = .reg r)
+            | some r => (decide (p.2 = .reg r) && checkResult n.varMap rhs act.input) ||
+                (checkResult n.varMap rhs p.2 && avoids r p.2)
           else decide (p ∈ n.varMap) &&
             match act.write with
             | none => true
@@ -546,14 +560,20 @@ theorem sound (ctx : LowerCtx) (n : LowerNode)
                   all_goals simp_all [Action.write, Action.apply]
                 | some r =>
                   rw [hw] at hpv
-                  have hpreg : p.2 = .reg r := of_decide_eq_true hpv
-                  rw [hpreg]
-                  rw [hw] at hwrite
-                  obtain ⟨hinput, _⟩ := Bool.and_eq_true_iff.mp hwrite
-                  obtain ⟨v, hev, hmatch⟩ := result_sound hv hinput ctx mc
-                  have heq := RhsOut.val.inj (hev.symm.trans heval)
-                  obtain ⟨rfl, _⟩ := heq
-                  exact action_matches act ic.st r _ hw hmatch
+                  obtain hreg | hstatic := Bool.or_eq_true_iff.mp hpv
+                  · obtain ⟨hpreg, hinput⟩ := Bool.and_eq_true_iff.mp hreg
+                    rw [of_decide_eq_true hpreg]
+                    obtain ⟨v, hev, hmatch⟩ := result_sound hv hinput ctx mc
+                    have heq := RhsOut.val.inj (hev.symm.trans heval)
+                    obtain ⟨rfl, _⟩ := heq
+                    exact action_matches act ic.st r _ hw hmatch
+                  · obtain ⟨hresult, hav⟩ := Bool.and_eq_true_iff.mp hstatic
+                    obtain ⟨v, hev, hmatch⟩ := result_sound hv hresult ctx mc
+                    have heq := RhsOut.val.inj (hev.symm.trans heval)
+                    obtain ⟨rfl, _⟩ := heq
+                    apply action_preserves act ic.st p.2 _ ?_ hmatch
+                    rw [hw]
+                    exact hav
               · simp only [he, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hpv
                 obtain ⟨v, hev, hmatch⟩ := hv p hpv.1
                 refine ⟨v, by simpa [MonoEnv.bind, he] using hev, ?_⟩
@@ -565,11 +585,11 @@ theorem sound (ctx : LowerCtx) (n : LowerNode)
               cases act with
               | zero => exact hj'
               | imm r v =>
-                simp only [Action.write, Bool.and_eq_true, decide_eq_true_eq] at hwrite
-                exact jp_write hwrite.2 hj' v
+                simp only [Action.write, decide_eq_true_eq] at hwrite
+                exact jp_write hwrite hj' v
               | mov r t =>
-                simp only [Action.write, Bool.and_eq_true, decide_eq_true_eq] at hwrite
-                exact jp_write hwrite.2 hj' (ic.st.vregs t)
+                simp only [Action.write, decide_eq_true_eq] at hwrite
+                exact jp_write hwrite hj' (ic.st.vregs t)
           | letCall heval => exact False.elim ((layout_pure hkind ctx env mc).2 _ _ heval)
   next => contradiction
 
@@ -1066,6 +1086,7 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | boolReg => simp [hr] at hvp
           | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
@@ -1258,6 +1279,7 @@ theorem checkSuspendedCall_sound (ctx : LowerCtx) (n : LowerNode)
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | boolReg => simp [hr] at hvp
           | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
@@ -1284,7 +1306,8 @@ def checkScalarizedOkPrefix (ctx : LowerCtx) (n : LowerNode) : Bool :=
       decide (hf.isEntry = false ∧ decl.params.length = args.length ∧ regs.size = hf.params.size ∧
       c.srcCode = decl.body ∧ c.irLoc = ⟨some lbl, 0, zeros.length⟩ ∧
       (c.callDepth? = none ∨ c.callDepth? = n.callDepth?.map (· + 1)) ∧
-      c.jpMap = [] ∧ c.kont.site = none ∧ Flow n s ∧ scalarizedOkResumeSafe ctx n s dst rd ∧
+      c.jpMap = [] ∧ c.kont.site = none ∧ Flow n s ∧
+      scalarizedOkResumeSafe ctx n s dst rd (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?) ∧
       (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∧
       (∀ p ∈ n.varMap, p.1 ≠ dst → p ∈ s.varMap) ∧ n.jpMap = s.jpMap) &&
       c.varMap.all (fun p => match p.2 with
@@ -1403,7 +1426,8 @@ theorem checkScalarizedOkResume_sound (ctx : LowerCtx) (n : LowerNode)
       rcases hresume.2.2.1 with hz | hz
       · simp [hz] at heq
       · exact hd d (hz ▸ heq)
-    have hwait : ScalarizedOkWait ctx x dst body env ⟨jr, rd⟩ ic ks.length := by
+    have hwait : ScalarizedOkWait ctx x dst body env ⟨jr, rd⟩ ic ks.length
+        (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?) := by
       refine ⟨lbl, regs, rest, s, hcall', hs, ?_, ?_, ?_, ⟨blk, hblock, hrest⟩,
         hsp, hro, ?_, ?_, hresumeDepth, ?_, ?_⟩
       · simpa [scalarizedOkResumeSafe, hcode] using hresume.1
@@ -1488,6 +1512,7 @@ theorem checkScalarizedOkResume_sound (ctx : LowerCtx) (n : LowerNode)
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | boolReg => simp [hr] at hvp
           | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
@@ -1948,6 +1973,31 @@ theorem checkBranch_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {d 
             | nat _ => exact absurd hmt (by simp [VarRep.Matches])
             | ctor _ _ => exact absurd hmt (by simp [VarRep.Matches])
             | erased => exact absurd hmt (by simp [VarRep.Matches])
+      | boolReg r =>
+        cases hT : termAt ctx n with
+        | none => simp [hl, hT] at h
+        | some t =>
+          simp only [hl, hT] at h
+          cases hs : branchShape alts dflt t with
+          | none => simp [hs] at h
+          | some sh =>
+            obtain ⟨r', bT, bF, T, E⟩ := sh
+            simp only [hs, Bool.and_eq_true, beq_iff_eq] at h
+            obtain ⟨⟨hr, hTo⟩, hFo⟩ := h
+            subst hr
+            obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro,
+              hv, hj⟩ := (id hrel)
+            cases hms
+            obtain ⟨val, hval, hmt⟩ := hv _ (lookup_mem hl)
+            unfold casesTarget at hJ
+            rw [hval] at hJ
+            obtain ⟨w, hw, hsel⟩ := selectAlt_boolReg hmt env alts dflt
+            dsimp only at hJ
+            rw [hsel] at hJ
+            obtain ⟨rfl, hor⟩ := branchShape_sound hs env w _ _ hJ ic.st hw
+            rcases hor with ⟨hE, rfl⟩ | ⟨hE, rfl⟩
+            · exact arm_sound hTo hrel hT hE
+            · exact arm_sound hFo hrel hT hE
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
@@ -2117,6 +2167,7 @@ theorem checkFold_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar}
               | nat _ => exact absurd hmt (by simp [VarRep.Matches])
               | erased => exact absurd hmt (by simp [VarRep.Matches])
       | reg _ => simp [hl] at h
+      | boolReg _ => simp [hl] at h
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
@@ -2435,6 +2486,7 @@ private theorem resolve_target {rep : VarRep} {st : IRState} {val : MonoVal}
   cases rep with
   | joinedStep _ _ => simp [resolveBody, repTag?] at hr
   | reg _ => simp [resolveBody, repTag?] at hr
+  | boolReg _ => simp [resolveBody, repTag?] at hr
   | erased => simp [resolveBody, repTag?] at hr
   | constScalar v =>
     cases val with
@@ -3877,48 +3929,97 @@ theorem checkScalarReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
   next => contradiction
 
 /-- Only an actual successful step may use a scalar hardware return. -/
-def scalarizedOkReturn? (ctx : LowerCtx) (n : LowerNode) : Option (MonoVar × VReg) := do
+def scalarizedOkReturn? (ctx : LowerCtx) (n : LowerNode)
+    (facts : List RegFact := []) : Option (MonoVar × VReg) := do
   let .ret v := n.srcCode | none
-  let some (.ctorTag 0 [.reg r, .erased]) := n.varMap.lookup? v | none
+  let rep ← n.varMap.lookup? v
+  let payload ← okPayload? rep
   let f ← n.irLoc.func? ctx.target
   let b ← findBlock? f.blocks.toList n.irLoc.blockId
-  if b.term = .ret r ∧ b.stmts.size = n.irLoc.stmtIdx then some (v, r) else none
+  let .ret r := b.term | none
+  let boolMode := scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
+  if b.stmts.size = n.irLoc.stmtIdx && checkPayloadReturn boolMode facts payload r &&
+      payloadModeCompatible boolMode payload then some (v, r) else none
 
-def checkScalarizedOkReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
+def checkScalarizedOkReturn (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact := []) : Bool :=
   decide (n.kont = .direct none ∧ modeOf ctx n.irLoc.helperLabel? = none) &&
     scalarizedOkLabel ctx n.irLoc.helperLabel? &&
     (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
-    canonicalReturnCoverage ctx.cert.nodes.size n.succs && (scalarizedOkReturn? ctx n).isSome
+    canonicalReturnCoverage ctx.cert.nodes.size n.succs && (scalarizedOkReturn? ctx n facts).isSome
 
-private theorem scalarizedOkReturn_run {ctx n v r} (hs : scalarizedOkReturn? ctx n = some (v, r))
+private theorem scalarizedOkReturn_run {ctx n v r facts}
+    (hs : scalarizedOkReturn? ctx n facts = some (v, r))
     (ic : IRCursor) (blk : Block)
     (hf : n.irLoc.func? ctx.target = some ic.func) (hb : ic.bid = n.irLoc.blockId)
     (hblk : findBlock? ic.func.blocks.toList ic.bid = some blk)
     (hst : ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx)
+    (hfacts : FactsHold facts ic.st)
     {env : MonoEnv} (hv : ∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic.st val) :
-    n.srcCode = .ret v ∧ ∃ rv, env.vars v = some (.ctor 0 [.scalar rv, .erased]) ∧
-      ic.Ret rv ic.st.mem ic.env := by
+    n.srcCode = .ret v ∧ ∃ val, env.vars v = some (.ctor 0 [val, .erased]) ∧
+      (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) r).Matches ic.st val ∧
+      ic.Ret (ic.st.vregs r) ic.st.mem ic.env := by
   unfold scalarizedOkReturn? at hs
   split at hs
   next v' hc =>
-    split at hs
-    next r' hr =>
-      simp only [hf, Bind.bind, Option.bind, ← hb, hblk] at hs
-      split at hs
-      next ht =>
-        cases hs
-        obtain ⟨val, hval, hm⟩ := hv _ (LowerControl.lookup_mem hr)
-        obtain ⟨rv, rfl, hreg⟩ := scalar_ctor_matches hm
-        refine ⟨hc, rv, hval, ?_, blk, hblk, ?_, rfl, rfl⟩
-        · rw [hst, ← ht.2]
-          simp
-        · simpa [ht.1, evalIRTerm] using hreg
-      next => contradiction
-    next => contradiction
+    cases hr : n.varMap.lookup? v' with
+    | none => simp [hr] at hs
+    | some rep =>
+      simp only [hr, Bind.bind, Option.bind] at hs
+      cases hp : okPayload? rep with
+      | none => simp [hp] at hs
+      | some payload =>
+        simp only [hp, hf, ← hb, hblk] at hs
+        split at hs
+        next r' ht =>
+          split at hs
+          next hcheck =>
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hcheck
+            obtain ⟨⟨hend, hpay⟩, hmode⟩ := hcheck
+            cases hs
+            obtain ⟨val, hval, hm⟩ := hv _ (LowerControl.lookup_mem hr)
+            have hrep : rep = .ctorTag 0 [payload, .erased] := by
+              unfold okPayload? at hp
+              split at hp
+              next => simpa using hp
+              next => contradiction
+            rw [hrep] at hm
+            cases val
+            all_goals try simp [VarRep.Matches] at hm
+            next tag vs =>
+              obtain ⟨rfl, hm⟩ := hm
+              cases vs with
+              | nil => simp [VarRep.MatchesList] at hm
+              | cons val vs =>
+                cases vs with
+                | nil => simp [VarRep.MatchesList] at hm
+                | cons state tail =>
+                  cases tail
+                  all_goals try simp [VarRep.MatchesList] at hm
+                  next =>
+                    have hstate : state = .erased := by
+                      cases state
+                      all_goals simp_all [VarRep.Matches]
+                    subst state
+                    refine ⟨hc, val, hval, payloadReturn_sound hpay hmode hfacts hm.1, ?_⟩
+                    refine ⟨?_, blk, hblk, ?_, rfl, rfl⟩
+                    · rw [hst, ← hend]
+                      simp
+                    · simp [ht, evalIRTerm]
+          next => contradiction
+        next => contradiction
   next => contradiction
 
-theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
-    (h : checkScalarizedOkReturn ctx n = true) : NodeSimulationABI ctx n := by
+private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact)
+    (h : checkScalarizedOkReturn ctx n facts = true)
+    (ks : List CallFrameRel) (x : Input) (ms : MonoState) (ic : IRCursor) (cs : List IRCursor)
+    (hrel : StateRelWith abiK ctx n ks x ms ic cs) (_hInv : ABIInvariant ctx x ms)
+    (hfacts : FactsHold facts ic.st) :
+    (∀ y, MonoStep ctx.source ctx.rodata ms (.halted y) →
+      ∃ ic' z, IRSegs ctx.target ic ic' ∧ ic'.Ret z.retCode z.finalMem z.finalHost ∧ ObsEq x y z) ∧
+    (∀ code env k mc, MonoStep ctx.source ctx.rodata ms (.running code env k mc) →
+      ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+        StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+        StateRelWith abiK ctx n' ks' x (.running code env k mc) ic' cs') := by
   simp only [checkScalarizedOkReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true,
     decide_eq_true_eq, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨hmode, hscalar⟩, hok⟩, hdepth⟩, hedges⟩, hsite⟩ := h
@@ -3931,12 +4032,13 @@ theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
       | zero => simp [heq] at hdepth
       | succ d => exact ⟨d, rfl⟩
   obtain ⟨d, hpositive⟩ := hpositive
-  intro ks x ms ic cs hrel _
   obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb,
     ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro, hv, hj⟩ := hrel
   change ABIFrames ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel? n.kont k ks cs at hk
   rw [hmode, hscalar] at hk
-  obtain ⟨hcode, rv, heval, hret⟩ := scalarizedOkReturn_run hsite ic blk hf hb hblk hstmts hv
+  obtain ⟨hcode, val, heval, hmatch, hret⟩ :=
+    scalarizedOkReturn_run hsite ic blk hf hb hblk hstmts hfacts hv
+  let rv := ic.st.vregs r
   subst ms
   rw [hc, hcode]
   refine ⟨?_, ?_⟩
@@ -3985,9 +4087,15 @@ theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
           all_goals exact hro'
         · intro p hp
           by_cases he : p.1 = dst
-          · obtain ⟨r, hr, hrep⟩ := hdst p hp he
-            refine ⟨.ctor 0 [.scalar rv, .erased], by simp [MonoEnv.bind, he], ?_⟩
-            simp [callRet, hostResult, hr, hrep, VarRep.Matches, VarRep.MatchesList, IRState.setVReg]
+          · obtain ⟨rd, hr, hrep⟩ := hdst p hp he
+            refine ⟨.ctor 0 [val, .erased], by simp [MonoEnv.bind, he], ?_⟩
+            rw [hrep]
+            have hmatch' : (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) rd).Matches
+                (hostResult caller.st (some rd) rv ic.st.mem) val := by
+              cases hmBool : scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
+              all_goals cases val
+              all_goals simp_all [okResultRep, VarRep.Matches, hostResult, IRState.setVReg, rv]
+            simpa [callRet, hr, VarRep.Matches, VarRep.MatchesList] using hmatch'
           · obtain ⟨val, hval, hmatch⟩ := hvars p hp he
             refine ⟨val, by simpa [MonoEnv.bind, he] using hval, ?_⟩
             cases hr : fr.dst? with
@@ -3998,6 +4106,26 @@ theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
         · cases hr : fr.dst? with
           | none => exact jp_mem hjps ic.st.mem
           | some r => exact jp_write (hprotected r hr).2 (jp_mem hjps ic.st.mem) rv
+
+theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
+    (h : checkScalarizedOkReturn ctx n = true) : NodeSimulationABI ctx n := by
+  intro ks x ms ic cs hr hp
+  exact scalarizedOkReturn_simulation ctx n [] h ks x ms ic cs hr hp (by simp [FactsHold])
+
+theorem checkScalarizedOkReturnFacts_sound (ctx : LowerCtx) (n : LowerNode)
+    (h : checkScalarizedOkReturn ctx n (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) = true) :
+    NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
+  intro ks x ms ic cs hr hp
+  obtain ⟨hr, hfacts⟩ := withFacts_rel.mp hr
+  have hhere : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st := by
+    obtain ⟨_, _, _, _, _, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _⟩ := hr
+    exact cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
+  obtain ⟨ht, hn⟩ := scalarizedOkReturn_simulation ctx n _ h ks x ms ic cs hr hp hhere
+  refine ⟨ht, ?_⟩
+  intro code env k mc hs
+  obtain ⟨j, hj, n', ks', ic', cs', hnode, hseg, hr'⟩ := hn code env k mc hs
+  exact ⟨j, hj, n', ks', ic', cs', hnode, hseg,
+    withFacts_rel.mpr ⟨hr', StackSegs_preserves_facts (compute_checked ctx.target) hseg hfacts⟩⟩
 
 def checkRootBindingABI (m : MonoProgram) (ro : MonoRodata) (p : Program) (c : LowerCert) : Bool :=
   LowerEndToEnd.checkRootBinding m ro p c && !scalarizedOkLabel ⟨m, ro, p, c⟩ none
@@ -4901,7 +5029,9 @@ def validateLowerNodeABI (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | .helperCall => checkScalarizedOkResume ctx n || checkScalarHelperPrefix ctx n || checkFallibleCall ctx n
   | .helperRet => LowerHelpers.checkHelperReturn ctx n
   | .argPack => checkArgPack ctx n
-  | .fallibleRet => checkScalarizedOkReturn ctx n || checkFallibleReturn ctx n
+  | .fallibleRet =>
+    checkScalarizedOkReturn ctx n (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ||
+      checkFallibleReturn ctx n
   | .arithDiamond => LowerArithmetic.checkArithmeticDiamond ctx n
 
 /-! Cursor-aware composition keeps intermediate memory exact and records both host cursors.
@@ -5524,24 +5654,50 @@ def checkABICoreFacts (ctx : LowerCtx) (n : LowerNode)
     (policy : ObservationPolicy := .exactHost) : Bool :=
   match policy with
   | .allocationCursor => Cursor.checkNode ctx n
-  | .exactHost => checkABICore ctx n || LowerValue.checkReuse ctx n || ScalarLift.checkFacts ctx n
+  | .exactHost => (checkABICore ctx n || LowerValue.checkReuse ctx n || ScalarLift.checkFacts ctx n) ||
+      checkScalarizedOkReturn ctx n (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc)
 
 theorem checkABICoreFacts_sound (ctx : LowerCtx) (n : LowerNode)
     (hkind : checkFunctionKinds ctx.target = true) (hn : n ∈ ctx.cert.nodes.toList)
     (h : checkABICoreFacts ctx n = true) :
     NodeSimulationWith certifiedK (ABIInvariant ctx) ctx n := by
-  obtain ho | hf := Bool.or_eq_true_iff.mp h
-  · obtain ho | hr := Bool.or_eq_true_iff.mp ho
-    · exact lift_simulation (compute_checked ctx.target) (checkABICore_sound ctx n hkind hn ho)
-    · apply reuse_simulation (K := abiK) (fun hloc hflow hk => ?_) hr
-      simpa only [abiK, hloc, hflow.1] using hk
-  · exact ScalarLift.checkFacts_sound ctx n hf
+  obtain hold | hret := Bool.or_eq_true_iff.mp h
+  ·
+    obtain ho | hf := Bool.or_eq_true_iff.mp hold
+    · obtain ho | hr := Bool.or_eq_true_iff.mp ho
+      · exact lift_simulation (compute_checked ctx.target) (checkABICore_sound ctx n hkind hn ho)
+      · apply reuse_simulation (K := abiK) (fun hloc hflow hk => ?_) hr
+        simpa only [abiK, hloc, hflow.1] using hk
+    · exact ScalarLift.checkFacts_sound ctx n hf
+  · exact checkScalarizedOkReturnFacts_sound ctx n hret
+
+/-- Exact ABI simulations also satisfy cursor observations when no call reserves private words. -/
+def checkNoScratch (ctx : LowerCtx) : Bool :=
+  ctx.cert.nodes.toList.all fun n =>
+    match callSyntax? ctx n, siteMode? ctx n with
+    | some call, some mode => decide (reservedOffsets call mode = [])
+    | _, _ => true
+
+theorem checkNoScratch_sound {ctx : LowerCtx} (h : checkNoScratch ctx = true) (x : Input)
+    (ms : MonoState) : ABIScratch ctx x ms := by
+  intro code env k mc _ n hn _ _ call mode hc hm _ off hoff
+  have he := List.all_eq_true.mp h n hn
+  simp only [hc, hm, decide_eq_true_eq] at he
+  rw [he] at hoff
+  contradiction
 
 /-- Preserve the legacy validator and additionally accept the proven ABI core. -/
 def validateLowerProgramABI (m : MonoProgram) (ro : MonoRodata) (p : Program)
     (cert : LowerCert) (policy : ObservationPolicy := .exactHost) : Bool :=
   checkRegFacts p (computeRegFacts p) && match policy with
-  | .allocationCursor => Cursor.validateProgram m ro p cert
+  | .allocationCursor => Cursor.validateProgram m ro p cert ||
+      (checkNoScratch ⟨m, ro, p, cert⟩ &&
+        (LowerEndToEnd.validateLowerProgram m ro p cert ||
+      (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
+        checkRodataCert p p.rodataTables && checkFunctionKinds p &&
+        checkRootBindingABI m ro p cert && checkNodeLinksABI ⟨m, ro, p, cert⟩ &&
+        cert.nodes.toList.all (fun n =>
+          validateLowerNodeABI ⟨m, ro, p, cert⟩ n && checkABICoreFacts ⟨m, ro, p, cert⟩ n))))
   | .exactHost =>
     LowerEndToEnd.validateLowerProgram m ro p cert ||
       (checkMonoProgram m && checkProgramCFG p && OptimizeProofs.certifyLoweredProg p &&
@@ -5591,8 +5747,17 @@ theorem validateLowerProgramABI_stackAlloc_sound_at (m : MonoProgram) (ro : Mono
     (cert : LowerCert) (x : Input)
     (h : validateLowerProgramABI m ro p cert .allocationCursor = true)
     (hfrontier : Cursor.ReachableFrontierAt ⟨m, ro, p, cert⟩ x) :
-    LowerRefinesCursorAt EmptyPrivate m ro p x :=
-  Cursor.validateProgram_sound_at (Bool.and_eq_true_iff.mp h).2 hfrontier
+    LowerRefinesCursorAt EmptyPrivate m ro p x := by
+  obtain ⟨hf, hc⟩ := Bool.and_eq_true_iff.mp h
+  obtain hcursor | hexact := Bool.or_eq_true_iff.mp hc
+  · exact Cursor.validateProgram_sound_at hcursor hfrontier
+  · obtain ⟨hscratch, hexact⟩ := Bool.and_eq_true_iff.mp hexact
+    have hvalid : validateLowerProgramABI m ro p cert = true := Bool.and_eq_true_iff.mpr ⟨hf, hexact⟩
+    intro y hy
+    obtain ⟨z, hz, ho⟩ := validateLowerProgramABI_sound_at m ro p cert EmptyPrivate x hvalid
+      (fun ms _ => checkNoScratch_sound hscratch _ ms)
+      (fun ms _ => LowerMemory.loadsOutsidePrivate_no_private _ (fun _ h => h) ms) y hy
+    exact ⟨z, hz, ho.cursor⟩
 
 /-- Kernel composition with an explicit input-dependent lowering scratch policy. -/
 theorem validateLowerProgramABI_sound (m : MonoProgram) (ro : MonoRodata) (p : Program)
@@ -5908,3 +6073,6 @@ end LeanSVM.Compiler.LowerABIEndToEnd
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkJmp_sound
 
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.ScalarLift.checkFacts_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.checkScalarizedOkReturnFacts_sound
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.checkNoScratch_sound

@@ -47,12 +47,13 @@ def checkLayout (ctx : LowerCtx) (n : LowerNode) : Bool :=
         decide (∀ q ∈ s.jpMap, q ∈ n.jpMap) &&
         (match act.write with
         | none => true
-        | some r => checkResult n.varMap rhs act.input && decide (jpProtected ctx r s.jpMap)) &&
+        | some r => decide (jpProtected ctx r s.jpMap)) &&
         s.varMap.all (fun p =>
           if p.1 = dst then
             match act.write with
             | none => checkResult n.varMap rhs p.2
-            | some r => decide (p.2 = .reg r)
+            | some r => (decide (p.2 = .reg r) && checkResult n.varMap rhs act.input) ||
+                (checkResult n.varMap rhs p.2 && avoids r p.2)
           else decide (p ∈ n.varMap) &&
             match act.write with
             | none => true
@@ -198,14 +199,20 @@ theorem checkLayout_sound : RuleSound checkLayout := by
                   all_goals simp_all [Action.write, Action.apply]
                 | some r =>
                   rw [hw] at hpv
-                  have hpreg : p.2 = .reg r := of_decide_eq_true hpv
-                  rw [hpreg]
-                  rw [hw] at hwrite
-                  obtain ⟨hinput, _⟩ := Bool.and_eq_true_iff.mp hwrite
-                  obtain ⟨v, hev, hmatch⟩ := result_sound hv hinput ctx mc
-                  have heq := RhsOut.val.inj (hev.symm.trans heval)
-                  obtain ⟨rfl, _⟩ := heq
-                  exact action_matches act ic.st r _ hw hmatch
+                  obtain hreg | hstatic := Bool.or_eq_true_iff.mp hpv
+                  · obtain ⟨hpreg, hinput⟩ := Bool.and_eq_true_iff.mp hreg
+                    rw [of_decide_eq_true hpreg]
+                    obtain ⟨v, hev, hmatch⟩ := result_sound hv hinput ctx mc
+                    have heq := RhsOut.val.inj (hev.symm.trans heval)
+                    obtain ⟨rfl, _⟩ := heq
+                    exact action_matches act ic.st r _ hw hmatch
+                  · obtain ⟨hresult, hav⟩ := Bool.and_eq_true_iff.mp hstatic
+                    obtain ⟨v, hev, hmatch⟩ := result_sound hv hresult ctx mc
+                    have heq := RhsOut.val.inj (hev.symm.trans heval)
+                    obtain ⟨rfl, _⟩ := heq
+                    apply action_preserves act ic.st p.2 _ ?_ hmatch
+                    rw [hw]
+                    exact hav
               · simp only [he, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hpv
                 obtain ⟨v, hev, hmatch⟩ := hv p hpv.1
                 refine ⟨v, by simpa [MonoEnv.bind, he] using hev, ?_⟩
@@ -217,11 +224,11 @@ theorem checkLayout_sound : RuleSound checkLayout := by
               cases act with
               | zero => exact hj'
               | imm r v =>
-                simp only [Action.write, Bool.and_eq_true, decide_eq_true_eq] at hwrite
-                exact jp_write hwrite.2 hj' v
+                simp only [Action.write, decide_eq_true_eq] at hwrite
+                exact jp_write hwrite hj' v
               | mov r t =>
-                simp only [Action.write, Bool.and_eq_true, decide_eq_true_eq] at hwrite
-                exact jp_write hwrite.2 hj' (ic.st.vregs t)
+                simp only [Action.write, decide_eq_true_eq] at hwrite
+                exact jp_write hwrite hj' (ic.st.vregs t)
           | letCall heval => exact False.elim ((layout_pure hkind ctx env mc).2 _ _ heval)
   next => contradiction
 

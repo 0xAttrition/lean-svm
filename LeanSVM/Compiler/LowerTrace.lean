@@ -38,9 +38,15 @@ private def blockAt (p : Program) (loc : IRLoc) : Except String Block := do
 private def advance (loc : IRLoc) (count : Nat) : IRLoc :=
   { loc with stmtIdx := loc.stmtIdx + count }
 
+private def returnsBoolPayload (dst : MonoVar) : MonoCode → Bool
+  | .letBind ok (.ctor 0 [.var v, _]) (.ret ok') => v == dst && ok == ok'
+  | .ret v => v == dst
+  | _ => false
+
 /-- Bindings use actual emitted destinations. Entry error literals stay static for the
     entry-return rule. Helper error payloads materialize before their output-slot stores. -/
-private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars : VarMap) (loc : IRLoc) (rhs : MonoRhs)
+private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars : VarMap) (loc : IRLoc)
+    (dst : MonoVar) (rhs : MonoRhs)
     (body : MonoCode) (jpMap : List (MonoVar × Nat)) (kont : KontMode) (depth : Option Nat) :
     Except String (LowerRule × VarRep × IRLoc) := do
   let blk ← blockAt p loc
@@ -62,7 +68,13 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
         if s == t then return (.val, .reg r, advance loc 1)
       return (.val, rep, loc)
     | _ => return (.val, rep, loc)
-  | .ctor tag args => return (.layout, .ctorTag tag (← args.mapM (atomRep vars)), loc)
+  | .ctor tag args =>
+    let rep := VarRep.ctorTag tag (← args.mapM (atomRep vars))
+    if loc.helperLabel?.isSome && args.isEmpty && tag ≤ 1 && returnsBoolPayload dst body then
+      if let [.constImm r w] := ss then
+        if blk.term == .ret r && w == UInt64.ofNat tag then
+          return (.layout, rep, advance loc 1)
+    return (.layout, rep, loc)
   | .proj idx src =>
     let some (.ctorTag _ fs) := vars.lookup? src | throw "nonstatic replay projection"
     let rep ← requireSome "missing replay field" fs[idx]?
@@ -271,16 +283,23 @@ private def taggedHelper (hf : Func) (ptr : VReg) (extra : Nat) : Bool :=
 
 /-- Replay may propose a scalarized success only when every exposed helper return is successful.
     The independent return checker still checks each constructor against its source node. -/
-private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Bool :=
+private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Option Bool :=
   let returns := nodes.toList.filter fun n =>
     n.irLoc.helperLabel? == some label && match n.srcCode with
     | .ret _ => true
     | _ => false
-  !returns.isEmpty && returns.all fun n => match n.srcCode with
-    | .ret v => match n.varMap.lookup? v with
-      | some (.ctorTag 0 [.reg _, .erased]) => true
-      | _ => false
+  let payloads := returns.map fun n => match n.srcCode with
+    | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload?
+    | _ => none
+  let boolMode := payloads.any fun p => match p with
+    | some (.ctorTag _ []) | some (.boolReg _) => true
     | _ => false
+  if !returns.isEmpty && payloads.all (fun p => match p with
+      | some (.reg _) => true
+      | some (.constScalar w) => !boolMode || w == 0 || w == 1
+      | some (.ctorTag t []) => boolMode && decide (t ≤ 1)
+      | some (.boolReg _) => boolMode
+      | _ => false) then some boolMode else none
 
 /-- Recognize both the callee's hidden-slot ABI and the caller's exact error-word reload. -/
 private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
@@ -501,8 +520,9 @@ private def replay (source : MonoProgram) (p : Program) :
                 (.direct none) (depth.map (· + 1)) none
               modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
               let rd ← requireSome "replay scalar helper destination" rd
-              let result := if scalarizedOkHelper (← get).nodes lbl then
-                  VarRep.ctorTag 0 [.reg rd, .erased] else .reg rd
+              let result := match scalarizedOkHelper (← get).nodes lbl with
+                | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
+                | none => .reg rd
               let resume ← replay source p fuel body (advance loc 1)
                 ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
               link id [callee, resume]
@@ -567,7 +587,7 @@ private def replay (source : MonoProgram) (p : Program) :
           let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
           unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
           return id
-      let (rule, rep, next) ← binding p (← get).regFacts vars loc rhs body jpMap kont depth
+      let (rule, rep, next) ← binding p (← get).regFacts vars loc dst rhs body jpMap kont depth
       let continueBinding (rule : LowerRule) (rep : VarRep) (next : IRLoc) : ReplayM Nat := do
         let id ← node code loc vars rule kont jpMap depth reuse
         let retained := vars.filter (fun q => q.1 != dst)
@@ -678,7 +698,7 @@ private def replay (source : MonoProgram) (p : Program) :
           succs := succs ++ [arm]
         link id succs
         return id
-      | some (.reg r) =>
+      | some (.reg r) | some (.boolReg r) =>
         let blk ← blockAt p loc
         if let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term then
           let yesId ← replay source p fuel yes ⟨loc.helperLabel?, t.1, 0⟩ vars jpMap kont depth none
