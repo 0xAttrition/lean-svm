@@ -2163,7 +2163,7 @@ def checkPayloadReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .fallibleRet && n.irLoc.helperLabel?.isSome &&
   (match n.irLoc.func? ctx.target with | some f => f.isEntry == false | none => false) &&
   (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
-  (List.range ctx.cert.nodes.size).all (n.succs.contains ·) &&
+  canonicalReturnCoverage ctx.cert.nodes.size n.succs &&
   (taggedReturn? ctx n).isSome
 
 theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
@@ -2191,7 +2191,7 @@ theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
 /-- A checked tagged helper return stores the exact payload and resumes its selected caller arm. -/
 theorem checkPayloadReturn_sound (ctx : LowerCtx) (n : LowerNode)
     (h : checkPayloadReturn ctx n = true) : ABISim ctx n := by
-  simp only [checkPayloadReturn, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [checkPayloadReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, hdepth⟩, hedges⟩, h⟩ := h
   have hpositive : ∃ d, n.callDepth? = some (d + 1) := by
     cases heq : n.callDepth? with
@@ -2342,7 +2342,7 @@ def checkUnitReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .fallibleRet && n.irLoc.helperLabel?.isSome &&
   (match n.irLoc.func? ctx.target with | some f => f.isEntry == false | none => false) &&
   (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
-  (List.range ctx.cert.nodes.size).all (n.succs.contains ·) && (unitReturn? ctx n).isSome
+  canonicalReturnCoverage ctx.cert.nodes.size n.succs && (unitReturn? ctx n).isSome
 
 private theorem unit_return_run (p : Program) (ic : IRCursor) (blk : Block)
     (out payload tagReg : VReg) (off : Int16)
@@ -2398,7 +2398,7 @@ private theorem resume_unit {ctx : LowerCtx} {x : Input} {dst : MonoVar}
 /-- A checked erased success executes its zero store and resumes without a payload reload. -/
 theorem checkUnitReturn_sound (ctx : LowerCtx) (n : LowerNode)
     (h : checkUnitReturn ctx n = true) : ABISim ctx n := by
-  simp only [checkUnitReturn, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [checkUnitReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hedges⟩, h⟩ := h
   obtain ⟨site, hsite⟩ := Option.isSome_iff_exists.mp h
   unfold unitReturn? at hsite

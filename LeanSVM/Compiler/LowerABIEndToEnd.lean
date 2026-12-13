@@ -3337,7 +3337,8 @@ theorem checkHelperReturnABI_sound (ctx : LowerCtx) (n : LowerNode)
   obtain ⟨h, hscalar⟩ := Bool.and_eq_true_iff.mp hABI
   have hscalarFacts := of_decide_eq_true hscalar
   have hscalar' := hscalarFacts.1
-  simp only [LowerHelpers.checkHelperReturn, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [LowerHelpers.checkHelperReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true,
+    List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hdepth⟩, hedges⟩, h⟩ := h
   have hpositive : ∃ d, n.callDepth? = some (d + 1) := by
     cases heq : n.callDepth? with
@@ -3544,7 +3545,8 @@ theorem checkScalarReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
   obtain ⟨h, hscalar⟩ := Bool.and_eq_true_iff.mp hABI
   have hscalarFacts := of_decide_eq_true hscalar
   have hscalar' := hscalarFacts.1
-  simp only [LowerHelpers.checkHelperReturn, Bool.and_eq_true, List.all_eq_true] at h
+  simp only [LowerHelpers.checkHelperReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true,
+    List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, _⟩, hdepth⟩, hedges⟩, h⟩ := h
   have hpositive : ∃ d, n.callDepth? = some (d + 1) := by
     cases heq : n.callDepth? with
@@ -3636,7 +3638,7 @@ def checkScalarizedOkReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
   decide (n.kont = .direct none ∧ modeOf ctx n.irLoc.helperLabel? = none) &&
     scalarizedOkLabel ctx n.irLoc.helperLabel? &&
     (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
-    (List.range ctx.cert.nodes.size).all (n.succs.contains ·) && (scalarizedOkReturn? ctx n).isSome
+    canonicalReturnCoverage ctx.cert.nodes.size n.succs && (scalarizedOkReturn? ctx n).isSome
 
 private theorem scalarizedOkReturn_run {ctx n v r} (hs : scalarizedOkReturn? ctx n = some (v, r))
     (ic : IRCursor) (blk : Block)
@@ -3667,7 +3669,8 @@ private theorem scalarizedOkReturn_run {ctx n v r} (hs : scalarizedOkReturn? ctx
 
 theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
     (h : checkScalarizedOkReturn ctx n = true) : NodeSimulationABI ctx n := by
-  simp only [checkScalarizedOkReturn, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  simp only [checkScalarizedOkReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true,
+    decide_eq_true_eq, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨hmode, hscalar⟩, hok⟩, hdepth⟩, hedges⟩, hsite⟩ := h
   obtain ⟨⟨v, r⟩, hsite⟩ := Option.isSome_iff_exists.mp hsite
   have hpositive : ∃ d, n.callDepth? = some (d + 1) := by

@@ -97,10 +97,69 @@ private structure ReplayKey where
   depth : Option Nat
   deriving DecidableEq
 
+/-- Pure location buckets avoid comparing syntax at unrelated IR cursors. -/
+private abbrev IndexedMemo := List (IRLoc × List (ReplayKey × Nat))
+
+private def memoBucket (memo : IndexedMemo) (loc : IRLoc) : List (ReplayKey × Nat) :=
+  ((memo.find? (fun q => q.1 == loc)).map (·.2)).getD []
+
+private def memoLookup (memo : IndexedMemo) (key : ReplayKey) : Option (ReplayKey × Nat) :=
+  (memoBucket memo key.loc).find? (fun q => q.1 == key)
+
+private def memoInsert : IndexedMemo → ReplayKey → Nat → IndexedMemo
+  | [], key, id => [(key.loc, [(key, id)])]
+  | (loc, entries) :: rest, key, id =>
+    if loc == key.loc then (loc, (key, id) :: entries) :: rest
+    else (loc, entries) :: memoInsert rest key id
+
+private theorem memoLookup_insert (memo : IndexedMemo) (added key : ReplayKey) (id : Nat) :
+    memoLookup (memoInsert memo added id) key =
+      if added = key then some (added, id) else memoLookup memo key := by
+  induction memo with
+  | nil =>
+    by_cases h : added = key
+    · simp [memoInsert, memoLookup, memoBucket, h]
+    · by_cases hl : added.loc = key.loc
+      · simp [memoInsert, memoLookup, memoBucket, h, hl]
+      · simp [memoInsert, memoLookup, memoBucket, h, hl]
+  | cons bucket rest ih =>
+    obtain ⟨loc, entries⟩ := bucket
+    by_cases h : added = key
+    · subst added
+      by_cases hl : loc = key.loc
+      · simp [memoInsert, memoLookup, memoBucket, hl]
+      · simpa [memoInsert, memoLookup, memoBucket, hl] using ih
+    · by_cases hl : loc = added.loc
+      · subst loc
+        by_cases hk : added.loc = key.loc
+        · simp [memoInsert, memoLookup, memoBucket, h, hk]
+        · simp [memoInsert, memoLookup, memoBucket, h, hk]
+      · simp only [memoInsert, beq_iff_eq, ite_eq_right hl]
+        by_cases hk : loc = key.loc
+        · simp [memoLookup, memoBucket, h, hk]
+        · simpa [memoLookup, memoBucket, h, hk] using ih
+
+private def indexMemo : List (ReplayKey × Nat) → IndexedMemo
+  | [] => []
+  | (key, id) :: rest => memoInsert (indexMemo rest) key id
+
+/-- Indexing preserves exactly the former flat full-key lookup, including first-hit priority. -/
+theorem indexedMemo_lookup_eq (entries : List (ReplayKey × Nat)) (key : ReplayKey) :
+    memoLookup (indexMemo entries) key = entries.find? (fun q => q.1 == key) := by
+  induction entries with
+  | nil => rfl
+  | cons entry rest ih =>
+    obtain ⟨added, id⟩ := entry
+    by_cases h : added = key
+    · simp [indexMemo, memoLookup_insert, h]
+    · simp [indexMemo, memoLookup_insert, ih, h]
+
 private structure ReplayState where
   nodes : Array LowerNode := #[]
-  memo : List (ReplayKey × Nat) := []
+  memo : IndexedMemo := []
   helpers : Array HelperBinding := #[]
+  joinAttempts : Nat := 0
+  pruneJoins : Bool := true
 
 private abbrev ReplayM := StateT ReplayState (Except String)
 
@@ -110,13 +169,23 @@ private def attemptReplay (action : ReplayM α) : ReplayM (Option α) := fun st 
   | .ok (result, next) => .ok (some result, next)
   | .error _ => .ok (none, st)
 
+/-- Failed speculation restores the entire indexed memo as well as nodes and helpers. -/
+theorem indexedMemo_rollback (action : ReplayM α) (st : ReplayState) (msg : String)
+    (h : action.run st = .error msg) :
+    (attemptReplay action).run st = .ok (none, st) := by
+  change ((match action.run st with
+    | .ok (result, next) => .ok (some result, next)
+    | .error _ => .ok (none, st)) : Except String (Option α × ReplayState)) = _
+  rw [h]
+
 /-- Each unsuccessful block choice rolls back both reservations and memo entries. -/
 private def chooseBlock (attempt : Block → ReplayM Nat) : List Block → ReplayM Nat
   | [] => throw "no checked replay join block"
   | b :: bs => fun st =>
-    match (attempt b).run st with
+    let counted := { st with joinAttempts := st.joinAttempts + 1 }
+    match (attempt b).run counted with
     | .ok result => .ok result
-    | .error _ => (chooseBlock attempt bs).run st
+    | .error _ => (chooseBlock attempt bs).run counted
 
 private def context (source : MonoProgram) (p : Program) : ReplayM LowerCtx := do
   return ⟨source, [], p, ⟨(← get).nodes, 0, (← get).helpers⟩⟩
@@ -163,13 +232,13 @@ private def finish (st : ReplayState) : ReplayState := Id.run do
           for d in ds do
             nodes := nodes.push
               { n with id := nodes.size, srcCode := .ret d, varMap := [(d, rep)], jpMap := [], succs := succs }
-  let size := nodes.size
+  let returnSuccs := List.range nodes.size
   return { st with nodes := nodes.map fun n =>
     let hardwareReturn := match n.rule, n.kont, n.srcCode with
       | .inline, .loop none _, .ret _ => true
       | _, _, _ => false
     if n.rule == .helperRet || n.rule == .fallibleRet || hardwareReturn then
-      { n with succs := List.range size }
+      { n with succs := returnSuccs }
     else n }
 
 /-- The hidden output pointer receives a payload immediately before each constant return tag. -/
@@ -220,6 +289,21 @@ private def joinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option (IR
   let [tag, payload] := tb.params.toList | none
   some (⟨loc.helperLabel?, tgt, 0⟩, .joinedStep tag payload)
 
+/-- Prioritize join destinations with actual incoming IR edges. Preserve block order. -/
+def joinCandidates (f : Func) (arity : Nat) : List Block :=
+  let incoming := f.blocks.toList.flatMap (fun b => b.term.succs.toList)
+  f.blocks.toList.filter (fun b => b.params.size == arity && incoming.contains b.id)
+
+/-- A source join with no jumps still needs its independently checked body reservation. -/
+private def usesJoin (j : MonoVar) : Nat → MonoCode → Bool
+  | 0, _ => true
+  | fuel + 1, .letBind _ _ body => usesJoin j fuel body
+  | fuel + 1, .jp k _ jb body => usesJoin j fuel jb || (k != j && usesJoin j fuel body)
+  | fuel + 1, .cases _ alts dflt => alts.any (fun a => usesJoin j fuel a.2.2) ||
+      dflt.any (usesJoin j fuel)
+  | _ + 1, .jmp k _ => k == j
+  | _ + 1, _ => false
+
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
 private def replay (source : MonoProgram) (p : Program) :
@@ -227,7 +311,7 @@ private def replay (source : MonoProgram) (p : Program) :
       Option Nat → ReplayM Nat
   | fuel, code, loc, vars, jpMap, kont, depth, reuse => do
     let key : ReplayKey := ⟨code, loc, vars, jpMap, kont, depth⟩
-    if let some (_, id) := (← get).memo.find? (fun q => decide (q.1 = key)) then
+    if let some (_, id) := memoLookup (← get).memo key then
       if let some slot := reuse then
         let hit ← requireSome "missing replay memo node" (← get).nodes[id]?
         modify fun st => { st with nodes := st.nodes.set! slot { hit with id := slot } }
@@ -235,7 +319,7 @@ private def replay (source : MonoProgram) (p : Program) :
       return id
     let fuel + 1 := fuel | throw "replay fuel exhausted"
     let reserved ← node code loc vars .control kont jpMap depth reuse
-    modify fun st => { st with memo := (key, reserved) :: st.memo }
+    modify fun st => { st with memo := memoInsert st.memo key reserved }
     let reuse := some reserved
     if let .direct _ := kont then
       if let some decl := source.decls.find? (fun d => d.body == code && !(recursiveDests d).isEmpty) then
@@ -501,13 +585,18 @@ private def replay (source : MonoProgram) (p : Program) :
     | .jp j ps jb body =>
       let id := reserved
       let f ← requireSome "missing replay join function" (loc.func? p)
+      let arityOk := f.blocks.toList.filter (fun b => b.params.size == ps.length)
+      let candidates := if (← get).pruneJoins && usesJoin j 512 body then
+          let inc := joinCandidates f ps.length
+          inc ++ arityOk.filter (fun b => !(inc.any (·.id == b.id)))
+        else arityOk
       chooseBlock (fun blk => do
         if blk.params.size != ps.length then throw "replay join arity"
         let captured := vars.filter (fun q => !ps.contains q.1)
         let entryVars := ps.zip (blk.params.toList.map VarRep.reg) ++ captured
         let entryLoc : IRLoc := ⟨loc.helperLabel?, blk.id, 0⟩
         let key : ReplayKey := ⟨jb, entryLoc, entryVars, jpMap, kont, depth⟩
-        let entry ← match (← get).memo.find? (fun q => decide (q.1 = key)) with
+        let entry ← match memoLookup (← get).memo key with
           | some (_, entry) => pure entry
           | none => node jb entryLoc entryVars .control kont jpMap depth
         let succ ← replay source p fuel body loc vars ((j, entry) :: jpMap.filter (fun q => q.1 != j)) kont depth none
@@ -516,7 +605,7 @@ private def replay (source : MonoProgram) (p : Program) :
         let ctx ← context source p
         let n ← requireSome "missing replay join node" ctx.cert.nodes[id]?
         unless LowerControl.checkJp ctx n j ps jb body do throw "replay join rejected"
-        return id) f.blocks.toList
+        return id) candidates
     | .jmp j args =>
       let some (_, entry) := jpMap.find? (fun q => q.1 == j) | throw "missing replay join"
       link reserved [entry]
@@ -552,7 +641,7 @@ private def replay (source : MonoProgram) (p : Program) :
 
 /-- Replay the extracted source against the final program before independent validation. -/
 def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
-    (ro : LowerSemantics.MonoRodata) : Except String LowerEvidence :=
+    (ro : LowerSemantics.MonoRodata) (prune : Bool := true) : Except String LowerEvidence :=
   match findDecl m entry with
   | none => .error "missing replay entry"
   | some d =>
@@ -560,10 +649,20 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
     | [arg] =>
       match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
           (.direct none)
-          (some 0) none).run {} with
+          (some 0) none).run { pruneJoins := prune } with
       | .error msg => .error msg
       | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩⟩
     | _ => .error "replay entry must be unary"
+
+/-- Diagnostic count of actual block attempts, optionally using the former arity-only search.
+    Failed choices retain only this counter. Transactional replay still restores the whole state. -/
+def joinSearchAttempts (entry : Lean.Name) (p : Program) (m : MonoProgram)
+    (prune : Bool := true) : Except String Nat := do
+  let d ← requireSome "missing replay entry" (findDecl m entry)
+  let [arg] := d.params | throw "replay entry must be unary"
+  let (_, st) ← (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
+    (.direct none) (some 0) none).run { pruneJoins := prune }
+  return st.joinAttempts
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.
     No node state exists during production lowering or any of its abandoned retries. -/
@@ -826,7 +925,7 @@ private def memoBackEdge : ReplayM Nat := do
   let jps := [(10, 0)]
   let id ← node code loc [] .control (.direct none) jps (some 0)
   let key : ReplayKey := ⟨code, loc, [], jps, .direct none, some 0⟩
-  modify fun st => { st with memo := [(key, id)] }
+  modify fun st => { st with memo := memoInsert [] key id }
   let back ← replay capturedJoinSource capturedJoinTarget 0 code loc [] jps (.direct none) (some 0) none
   link id [back]
   return id
@@ -933,3 +1032,9 @@ end LeanSVM.Compiler
 
 #print axioms LeanSVM.Compiler.lowerEntrypointWithCert_program
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTrace."
+
+#print axioms LeanSVM.Compiler.LowerTrace.indexedMemo_lookup_eq
+#print axioms LeanSVM.Compiler.LowerTrace.indexedMemo_rollback
+#print axioms LeanSVM.Compiler.LowerTrace.replay_reserved_backEdge
+#print axioms LeanSVM.Compiler.LowerTrace.replay_key_fields
+#print axioms LeanSVM.Compiler.LowerTrace.replay_flow_fields

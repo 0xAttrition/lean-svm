@@ -1129,6 +1129,105 @@ theorem log64_preserves_allocation_cursor (cursor : AllocationCursor) (mc : Mono
   simpa only [LowerSyscallFraming.logHost] using hh
 
 
+namespace Step97
+
+/-- Unreferenced arity-compatible decoys precede the shared join, forcing the old search
+    to fail on each decoy. Both source branches jump to the same real destination. -/
+def sharedJoinTarget (decoys : Nat) : Program :=
+  let base := LowerTrace.capturedJoinTarget
+  let extras := (List.range decoys).map fun i =>
+    ({ id := i + 10, params := #[2 * i + 100, 2 * i + 101], term := .ret 0 } : Block)
+  { base with entry.blocks := extras.toArray ++ base.entry.blocks }
+
+open Lean Elab Term in
+elab "shared_join_evidence" : term => do
+  let source := LowerTrace.capturedJoinSource
+  match LowerTrace.emitRaw source.entry (sharedJoinTarget 24) source [] with
+  | .error msg => throwError "generated shared join: {msg}"
+  | .ok ev => return toExpr ev
+
+def sharedJoinEvidence : LowerEvidence := shared_join_evidence
+
+/-- Check the generated certificate against actual kernel reduction of the indexed replay. -/
+theorem sharedJoin_emitRaw :
+    LowerTrace.emitRaw LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
+      LowerTrace.capturedJoinSource [] = .ok sharedJoinEvidence := by
+  kernel_refl_before
+
+theorem sharedJoin_validated :
+    LowerABIEndToEnd.validateLowerProgramABI LowerTrace.capturedJoinSource []
+      (sharedJoinTarget 24) sharedJoinEvidence.lowerCert = true := by
+  decide +kernel
+
+open Lean Elab Term in
+elab "shared_join_unpruned_evidence" : term => do
+  let source := LowerTrace.capturedJoinSource
+  match LowerTrace.emitRaw source.entry (sharedJoinTarget 24) source [] false with
+  | .error msg => throwError "generated unpruned shared join: {msg}"
+  | .ok ev => return toExpr ev
+
+def sharedJoinUnprunedEvidence : LowerEvidence := shared_join_unpruned_evidence
+
+/-- Execute all 24 failed decoys and check that rollback preserves the exact certificate. -/
+theorem sharedJoin_rollback :
+    LowerTrace.emitRaw LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
+      LowerTrace.capturedJoinSource [] false = .ok sharedJoinUnprunedEvidence ∧
+    sharedJoinUnprunedEvidence.lowerCert = LowerTrace.capturedJoinCert ∧
+    sharedJoinUnprunedEvidence.lowerCert = sharedJoinEvidence.lowerCert := by
+  refine ⟨?_, ?_, ?_⟩
+  all_goals kernel_refl_before
+
+/-- The only jump is discarded by the known constructor, leaving no incoming IR join edge. -/
+def deadArmJoinSource : MonoProgram :=
+  let done := MonoCode.letBind 3 (.ctor 0 []) (.ret 3)
+  ⟨`deadArmJoin, [⟨`deadArmJoin, [0],
+    .letBind 1 (.ctor 0 [])
+      (.jp 10 [2] done (.cases 1 [(0, [], done), (1, [], .jmp 10 [.var 0])] none))⟩]⟩
+
+def deadArmJoinTarget : Program :=
+  { entry := { name := "deadArmJoin", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 3 0], term := .ret 3 },
+      { id := 1, params := #[2], stmts := #[.constImm 4 0], term := .ret 4 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "dead_arm_join_evidence" : term => do
+  match LowerTrace.emitRaw deadArmJoinSource.entry deadArmJoinTarget deadArmJoinSource [] with
+  | .error msg => throwError "generated dead-arm join: {msg}"
+  | .ok ev => return toExpr ev
+
+def deadArmJoinEvidence : LowerEvidence := dead_arm_join_evidence
+
+theorem deadArmJoin_emitRaw :
+    LowerTrace.emitRaw deadArmJoinSource.entry deadArmJoinTarget deadArmJoinSource [] =
+      .ok deadArmJoinEvidence := by
+  kernel_refl_before
+
+theorem deadArmJoin_validated :
+    LowerABIEndToEnd.validateLowerProgramABI deadArmJoinSource [] deadArmJoinTarget
+      deadArmJoinEvidence.lowerCert = true := by
+  decide +kernel
+
+/-- Counts come from executing both search strategies, including their failed speculative replays. -/
+theorem sharedJoin_fewer_attempts :
+    LowerTrace.joinSearchAttempts LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
+      LowerTrace.capturedJoinSource true = .ok 1 ∧
+    LowerTrace.joinSearchAttempts LowerTrace.capturedJoinSource.entry (sharedJoinTarget 24)
+      LowerTrace.capturedJoinSource false = .ok 25 ∧
+    1 < 25 := by
+  refine ⟨?_, ?_, by decide⟩
+  all_goals kernel_refl_before
+
+/-- Noncanonical complete lists retain acceptance, while missing edges still fail. -/
+theorem returnCoverage_fallback :
+    LowerHelpers.canonicalReturnCoverage 3 [2, 0, 1, 2] = true ∧
+    LowerHelpers.canonicalReturnCoverage 3 [0, 2] = false ∧
+    LowerHelpers.canonicalReturnCoverage 0 [] = true := by
+  decide +kernel
+
+end Step97
+
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -1150,3 +1249,12 @@ end LeanSVM.Compiler.LowerTraceRegression
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step96b.clock_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step96b.clock_whole_program_accepted
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.sharedJoin_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.sharedJoin_validated
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.sharedJoin_fewer_attempts
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.returnCoverage_fallback
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.sharedJoin_rollback
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.deadArmJoin_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.deadArmJoin_validated
