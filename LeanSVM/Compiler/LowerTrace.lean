@@ -328,6 +328,7 @@ private structure ReplayState where
   factFuncs : List (Option String) := []
   inlineResumes : List (Nat × IRLoc) := []
   boolResumes : List Nat := []
+  failedTailCalls : List (Lean.Name × IRLoc) := []
 
 private abbrev ReplayM := EStateM String ReplayState
 
@@ -700,87 +701,127 @@ private def replay (source : MonoProgram) (p : Program) :
             let blk ← blockAt p loc
             let ctx ← context source p
             let probe : LowerNode := ⟨reserved, code, loc, vars, jpMap, depth, .helperCall, [], kont⟩
+            let tailKont? : Option KontMode :=
+              if body == .ret dst && decl.params.Nodup then
+                match kont with
+                | .direct i => some (.loop i [dst])
+                | .loop i ds => if dst ∈ ds then some (.loop i ds) else none
+              else none
+            let tryTailWrapperBody : ReplayM Nat := do
+              let some nextKont := tailKont? | throw "missing tail wrapper kont"
+              let reps ← args.mapM (fun a => (atomRep vars a : Except String VarRep))
+              let id ← node code loc vars .inline kont jpMap depth reuse
+              let callee ← replay source p fuel decl.body loc (decl.params.zip reps) []
+                nextKont depth none
+              link id [callee]
+              let ctx ← context source p
+              let n ← requireSome "missing tail wrapper node" ctx.cert.nodes[id]?
+              unless LowerTailWrapper.checkTailWrapper ctx n do
+                throw "replay tail wrapper rejected"
+              return id
+            let runWithTailFallback (action : ReplayM Nat) : ReplayM Nat := do
+              if tailKont?.isNone then return ← action
+              if (← get).failedTailCalls.contains (fn, loc) then
+                throw "replay tail call failed"
+              let saved ← get
+              match EStateM.run action saved with
+              | .ok result next =>
+                set next
+                return result
+              | .error msg failed =>
+                let seen := (fn, loc) :: failed.failedTailCalls
+                match EStateM.run tryTailWrapperBody { saved with failedTailCalls := seen } with
+                | .ok result next =>
+                  set next
+                  return result
+                | .error _ next =>
+                  set { failed with failedTailCalls := next.failedTailCalls }
+                  throw msg
             if let some call := LowerHelperABI.callSyntax? ctx probe then
               if let some pack := call.pack then
-                let hf ← requireSome "missing replay ABI helper"
-                  (ProgramRefinement.findHelper? p.helpers.toList call.label)
-                let cb ← blockAt p ⟨some call.label, 0, 0⟩
-                let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
-                let ptr ← requireSome "missing replay pack parameter" hf.params.toList.getLast?
-                let unpacked ← requireSome "invalid replay unpack prefix"
-                  (LowerHelperABI.unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length))
-                let packed := !pack.stores.isEmpty
-                let fallible := fallibleCall p loc blk call pack hf ptr
-                let payloadOff := pack.base.toInt + Int.ofNat (8 * pack.stores.length)
-                let sourceRegs := if packed then
-                    call.args.toList.take 4 ++ pack.stores.map Prod.snd
-                  else call.args.toList.dropLast
-                let calleeRegs := if packed then hf.params.toList.take 4 ++ unpacked
-                  else hf.params.toList.dropLast
-                let rs ← requireSome "replay ABI arguments"
-                  (LowerHelpers.Support.argumentReps vars args sourceRegs)
-                let sm ← requireSome "replay ABI parameters" (LowerHelpers.Support.bindReps [] decl.params rs)
-                let live := sm.reverse.filter (fun q => q.2 != .erased)
-                if live.length != calleeRegs.length then throw "replay ABI parameter arity"
-                let cm := sm.filter (fun q => q.2 == .erased) ++
-                  (live.zip calleeRegs).map (fun (q, r) => (q.1, VarRep.reg r))
-                let rule := if packed then LowerRule.argPack else .helperCall
-                let id ← node code loc vars rule kont jpMap depth reuse
-                -- Reserve resumes before replaying the callee so its ABI mode is visible.
-                let saved := vars.filter (fun q => q.1 != dst)
-                let mut resumes := []
-                if fallible then
-                  let .brCmpImm .eq _ 0 ok _ err _ := blk.term | throw "missing replay tagged branch"
-                  let eb ← blockAt p ⟨loc.helperLabel?, err, 0⟩
-                  let some (Stmt.loadStack .b8 er _) := eb.stmts[0]? | throw "missing replay error reload"
-                  let ob ← blockAt p ⟨loc.helperLabel?, ok, 0⟩
-                  let (value, start) := match ob.stmts[0]? with
-                    | some (Stmt.loadStack .b8 r off) =>
-                      if off.toInt == payloadOff then (VarRep.reg r, 1) else (.erased, 0)
-                    | _ => (.erased, 0)
-                  let oi ← node body ⟨loc.helperLabel?, ok, start⟩
-                    ((dst, .ctorTag 0 [value, .erased]) :: saved) .control kont jpMap depth
-                  let ei ← node body ⟨loc.helperLabel?, err, 1⟩
-                    ((dst, .ctorTag 1 [.reg er, .erased]) :: saved) .control kont jpMap depth
-                  resumes := [oi, ei]
-                else
-                  let rd ← requireSome "missing replay packed destination" call.dst
-                  let ri ← node body (advance loc (pack.stores.length + 2))
-                    ((dst, .reg rd) :: saved) .control kont jpMap depth
-                  resumes := [ri]
-                let callee ← node decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm .control
-                  (.direct none) [] (depth.map (· + 1))
-                link id (callee :: resumes)
-                modify fun st => { st with helpers := st.helpers.push ⟨fn, call.label, callee⟩ }
-                let _ ← replay source p fuel decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm []
-                  (.direct none) (depth.map (· + 1)) (some callee)
-                for ri in resumes do
-                  let rn ← requireSome "missing replay ABI resume" (← get).nodes[ri]?
-                  let _ ← replay source p fuel body rn.irLoc rn.varMap jpMap kont depth (some ri)
-                return id
+                let abiCall : ReplayM Nat := do
+                  let hf ← requireSome "missing replay ABI helper"
+                    (ProgramRefinement.findHelper? p.helpers.toList call.label)
+                  let cb ← blockAt p ⟨some call.label, 0, 0⟩
+                  let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
+                  let ptr ← requireSome "missing replay pack parameter" hf.params.toList.getLast?
+                  let unpacked ← requireSome "invalid replay unpack prefix"
+                    (LowerHelperABI.unpackPrefix? ptr pack.stores.length 0 (cb.stmts.toList.drop zeros.length))
+                  let packed := !pack.stores.isEmpty
+                  let fallible := fallibleCall p loc blk call pack hf ptr
+                  let payloadOff := pack.base.toInt + Int.ofNat (8 * pack.stores.length)
+                  let sourceRegs := if packed then
+                      call.args.toList.take 4 ++ pack.stores.map Prod.snd
+                    else call.args.toList.dropLast
+                  let calleeRegs := if packed then hf.params.toList.take 4 ++ unpacked
+                    else hf.params.toList.dropLast
+                  let rs ← requireSome "replay ABI arguments"
+                    (LowerHelpers.Support.argumentReps vars args sourceRegs)
+                  let sm ← requireSome "replay ABI parameters" (LowerHelpers.Support.bindReps [] decl.params rs)
+                  let live := sm.reverse.filter (fun q => q.2 != .erased)
+                  if live.length != calleeRegs.length then throw "replay ABI parameter arity"
+                  let cm := sm.filter (fun q => q.2 == .erased) ++
+                    (live.zip calleeRegs).map (fun (q, r) => (q.1, VarRep.reg r))
+                  let rule := if packed then LowerRule.argPack else .helperCall
+                  let id ← node code loc vars rule kont jpMap depth reuse
+                  -- Reserve resumes before replaying the callee so its ABI mode is visible.
+                  let saved := vars.filter (fun q => q.1 != dst)
+                  let mut resumes := []
+                  if fallible then
+                    let .brCmpImm .eq _ 0 ok _ err _ := blk.term | throw "missing replay tagged branch"
+                    let eb ← blockAt p ⟨loc.helperLabel?, err, 0⟩
+                    let some (Stmt.loadStack .b8 er _) := eb.stmts[0]? | throw "missing replay error reload"
+                    let ob ← blockAt p ⟨loc.helperLabel?, ok, 0⟩
+                    let (value, start) := match ob.stmts[0]? with
+                      | some (Stmt.loadStack .b8 r off) =>
+                        if off.toInt == payloadOff then (VarRep.reg r, 1) else (.erased, 0)
+                      | _ => (.erased, 0)
+                    let oi ← node body ⟨loc.helperLabel?, ok, start⟩
+                      ((dst, .ctorTag 0 [value, .erased]) :: saved) .control kont jpMap depth
+                    let ei ← node body ⟨loc.helperLabel?, err, 1⟩
+                      ((dst, .ctorTag 1 [.reg er, .erased]) :: saved) .control kont jpMap depth
+                    resumes := [oi, ei]
+                  else
+                    let rd ← requireSome "missing replay packed destination" call.dst
+                    let ri ← node body (advance loc (pack.stores.length + 2))
+                      ((dst, .reg rd) :: saved) .control kont jpMap depth
+                    resumes := [ri]
+                  let callee ← node decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm .control
+                    (.direct none) [] (depth.map (· + 1))
+                  link id (callee :: resumes)
+                  modify fun st => { st with helpers := st.helpers.push ⟨fn, call.label, callee⟩ }
+                  let _ ← replay source p fuel decl.body ⟨some call.label, 0, zeros.length + pack.stores.length⟩ cm []
+                    (.direct none) (depth.map (· + 1)) (some callee)
+                  for ri in resumes do
+                    let rn ← requireSome "missing replay ABI resume" (← get).nodes[ri]?
+                    let _ ← replay source p fuel body rn.irLoc rn.varMap jpMap kont depth (some ri)
+                  return id
+                return ← runWithTailFallback abiCall
             if let some (.call rd lbl regs) := blk.stmts[loc.stmtIdx]? then
-              let hf ← requireSome "missing replay helper" (ProgramRefinement.findHelper? p.helpers.toList lbl)
-              let cb ← blockAt p ⟨some lbl, 0, 0⟩
-              let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
-              let rs ← requireSome "replay helper arguments"
-                (LowerHelpers.Support.argumentReps vars args regs.toList)
-              let sm ← requireSome "replay helper parameters" (LowerHelpers.Support.bindReps [] decl.params rs)
-              let live := sm.reverse.filter (fun q => q.2 != .erased)
-              if live.length != hf.params.size then throw "replay helper parameter arity"
-              let cm := sm.filter (fun q => q.2 == .erased) ++
-                (live.zip hf.params.toList).map (fun (q, r) => (q.1, VarRep.reg r))
-              let id ← node code loc vars .helperCall kont jpMap depth reuse
-              let callee ← replay source p fuel decl.body ⟨some lbl, 0, zeros.length⟩ cm []
-                (.direct none) (depth.map (· + 1)) none
-              modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
-              let rd ← requireSome "replay scalar helper destination" rd
-              let result := match scalarizedOkHelper (← get).nodes lbl with
-                | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
-                | none => .reg rd
-              let resume ← replay source p fuel body (advance loc 1)
-                ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
-              link id [callee, resume]
-              return id
+              let scalarCall : ReplayM Nat := do
+                let hf ← requireSome "missing replay helper" (ProgramRefinement.findHelper? p.helpers.toList lbl)
+                let cb ← blockAt p ⟨some lbl, 0, 0⟩
+                let zeros ← requireSome "invalid replay zero prefix" (zeroPrefix? hf cb.stmts.toList)
+                let rs ← requireSome "replay helper arguments"
+                  (LowerHelpers.Support.argumentReps vars args regs.toList)
+                let sm ← requireSome "replay helper parameters" (LowerHelpers.Support.bindReps [] decl.params rs)
+                let live := sm.reverse.filter (fun q => q.2 != .erased)
+                if live.length != hf.params.size then throw "replay helper parameter arity"
+                let cm := sm.filter (fun q => q.2 == .erased) ++
+                  (live.zip hf.params.toList).map (fun (q, r) => (q.1, VarRep.reg r))
+                let id ← node code loc vars .helperCall kont jpMap depth reuse
+                let callee ← replay source p fuel decl.body ⟨some lbl, 0, zeros.length⟩ cm []
+                  (.direct none) (depth.map (· + 1)) none
+                modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
+                let rd ← requireSome "replay scalar helper destination" rd
+                let result := match scalarizedOkHelper (← get).nodes lbl with
+                  | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
+                  | none => .reg rd
+                let resume ← replay source p fuel body (advance loc 1)
+                  ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
+                link id [callee, resume]
+                return id
+              return ← runWithTailFallback scalarCall
             if body != .ret dst && !(recursiveDests decl).isEmpty then
               if let .jmp tgt irArgs := blk.term then
                 if loc.stmtIdx == blk.stmts.size then

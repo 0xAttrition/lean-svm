@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerABIEndToEnd
+import LeanSVM.Compiler.LowerABIFrames
 import LeanSVM.Verify.Hygiene
 
 /-!

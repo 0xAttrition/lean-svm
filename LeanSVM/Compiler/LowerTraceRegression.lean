@@ -3427,6 +3427,95 @@ theorem live_erased_join_rejected :
 
 end Step98f3c
 
+namespace Step98f3b
+
+/-- `entry` tail-calls transparent wrapper `wrap`, whose body calls hardware helper `inner`
+    (`fn_1_`). The wrapper is not a hardware helper itself, so `LowerTrace` falls back to
+    `LowerTailWrapper.checkTailWrapper` and replays `wrap`'s body at the same IR cursor. -/
+def tailWrapSource : MonoProgram :=
+  ⟨`entry, [
+    ⟨`entry, [0],
+      .letBind 1 (.app `wrap [.var 0]) (.ret 1)⟩,
+    ⟨`wrap, [10],
+      .letBind 11 (.app `inner [.var 10])
+        (.letBind 12 (.app `UInt64.add [.var 11, .var 10]) (.ret 12))⟩,
+    ⟨`inner, [20],
+      .letBind 21 (.app `UInt64.add [.var 20, .var 20]) (.ret 21)⟩]⟩
+
+def tailWrapTarget : Program :=
+  { entry := { name := "entry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.call (some 1) "fn_1_" #[0], .binOp .add64 2 1 0],
+        term := .ret 2 }] },
+    helpers := #[
+      { name := "inner", labelPrefix := "fn_1_", params := #[0], isEntry := false, blocks := #[
+        { id := 0, stmts := #[.binOp .add64 1 0 0], term := .ret 1 }] }],
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98f3b_tail_wrap_evidence" : term => do
+  match LowerTrace.emitRaw tailWrapSource.entry tailWrapTarget tailWrapSource [] with
+  | .error msg => throwError "Step98f3b tail wrapper replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def tailWrapEvidence : LowerEvidence := step98f3b_tail_wrap_evidence
+
+theorem tail_wrapper_replay :
+    LowerTrace.emitRaw tailWrapSource.entry tailWrapTarget tailWrapSource [] =
+      .ok tailWrapEvidence := by
+  kernel_refl_before
+
+theorem tail_wrapper_accepted :
+    LowerABIEndToEnd.validateLowerProgramABI tailWrapSource [] tailWrapTarget
+      tailWrapEvidence.lowerCert .exactHost = true := by
+  decide +kernel
+
+/-- Negative test: the replayed wrapper node passes `LowerTailWrapper.checkTailWrapper`
+    and `checkABICore`, while mutating the tail return variable from `1` to `0` is rejected. -/
+theorem wrong_tail_ret_rejected :
+    (let ctx : LowerCtx :=
+      ⟨tailWrapSource, [], tailWrapTarget, tailWrapEvidence.lowerCert⟩
+    let wraps := ctx.cert.nodes.toList.filter fun n =>
+      LowerTailWrapper.checkTailWrapper ctx n
+    wraps.length == 1 &&
+    wraps.all fun n =>
+      LowerABIEndToEnd.checkABICore ctx n &&
+      !LowerTailWrapper.checkTailWrapper ctx
+        { n with srcCode := .letBind 1 (.app `wrap [.var 0]) (.ret 0) }) = true := by
+  decide +kernel
+
+/-- Depth-10 failing scalar tail-call chain: confirms `(fn, loc)` failure memoization keeps
+    failing tail-call replay polynomial instead of exponential. -/
+def failingTailChainSource (depth : Nat) : MonoProgram :=
+  let decls := (List.range depth).map fun i =>
+    let nm := Lean.Name.mkSimple s!"f{i}"
+    let next := Lean.Name.mkSimple s!"f{i + 1}"
+    ⟨nm, [0], .letBind 1 (.app next [.var 0]) (.ret 1)⟩
+  let leaf : MonoDecl :=
+    ⟨Lean.Name.mkSimple s!"f{depth}", [0],
+      .letBind 1 (.app `UInt64.sub [.var 0, .var 0]) (.ret 1)⟩
+  ⟨`f0, decls ++ [leaf]⟩
+
+def failingTailChainTarget (depth : Nat) : Program :=
+  let mkHelper (i : Nat) : Func :=
+    if i < depth then
+      { name := s!"f{i}", labelPrefix := s!"fn_{i}_", params := #[0], isEntry := i == 0,
+        blocks := #[{ id := 0, stmts := #[.call (some 1) s!"fn_{i + 1}_" #[0]], term := .ret 1 }] }
+    else
+      { name := s!"f{i}", labelPrefix := s!"fn_{i}_", params := #[0], isEntry := i == 0,
+        blocks := #[{ id := 0, stmts := #[.binOp .add64 1 0 0], term := .ret 1 }] }
+  { entry := mkHelper 0,
+    helpers := ((List.range depth).map (fun i => mkHelper (i + 1))).toArray,
+    rodata := ByteArray.empty }
+
+theorem failing_tail_chain_depth10_fast :
+    (match LowerTrace.emitRaw (failingTailChainSource 10).entry (failingTailChainTarget 10)
+        (failingTailChainSource 10) [] with
+      | .error _ => true
+      | .ok _ => false) = true := by
+  decide +kernel
+
+end Step98f3b
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -3662,3 +3751,7 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3c.unknown_first_replay
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3c.later_erased_join_accepted
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3c.live_erased_join_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.tail_wrapper_replay
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.tail_wrapper_accepted
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.wrong_tail_ret_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f3b.failing_tail_chain_depth10_fast
