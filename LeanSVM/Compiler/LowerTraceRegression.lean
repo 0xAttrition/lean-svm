@@ -2728,6 +2728,168 @@ theorem incentives_erased_join :
 
 end Step98f2
 
+namespace Step98e3
+
+open LowerStackAlloc
+
+def allocCode : MonoCode :=
+  .letBind 3 (.app `LeanSVM.rawStackAlloc [.var 1, .var 0])
+    (.letBind 4 (.proj 0 3) (.ret 4))
+
+def source (bytes : UInt64 := 40) : MonoProgram :=
+  ⟨`insuranceClock, [⟨`insuranceClock, [9],
+    .letBind 0 (.atom .erased) (.letBind 1 (.atom (.lit (.uint64 bytes))) allocCode)⟩]⟩
+
+def target (constant : Bool) (bytes : UInt64 := 40) (off : Int16 := -40) : Program :=
+  { entry := {
+      name := "insuranceClock"
+      params := #[0]
+      isEntry := true
+      stackAllocBytes := 64
+      blocks := #[{
+        id := 0
+        stmts := (if constant then #[] else #[.constImm 1 bytes]) ++ #[.stackAddr 2 off]
+        term := .ret 2 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "insurance_alloc_evidence" c:ident : term => do
+  let constant := c.getId == `constant
+  match LowerTrace.emitRaw source.entry (target constant) source [] with
+  | .error msg => throwError "Insurance allocation replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def regEvidence : LowerEvidence := insurance_alloc_evidence register
+def constEvidence : LowerEvidence := insurance_alloc_evidence constant
+
+def ctx (constant : Bool) : LowerCtx :=
+  ⟨source, [], target constant, (if constant then constEvidence else regEvidence).lowerCert⟩
+
+def allocNode (constant : Bool) : LowerNode :=
+  ((ctx constant).cert.nodes.toList.find? (fun n => decide (n.rule = .mem))).getD
+    ⟨0, .unreach, ⟨none, 0, 0⟩, [], [], none, .mem, [], .direct none⟩
+
+theorem register_replayCert :
+    LowerTrace.emitRaw source.entry (target false) source [] = .ok regEvidence := by
+  kernel_refl_before
+
+theorem constant_replayCert :
+    LowerTrace.emitRaw source.entry (target true) source [] = .ok constEvidence := by
+  kernel_refl_before
+
+theorem register_accepted :
+    checkStackAllocNode (ctx false) (allocNode false) = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI source [] (target false)
+      regEvidence.lowerCert .allocationCursor = true ∧
+    (allocNode false).varMap.lookup? 1 = some (.reg 1) ∧
+    (allocNode false).varMap.lookup? 0 = some .erased := by
+  decide +kernel
+
+theorem constant_accepted :
+    checkStackAllocNode (ctx true) (allocNode true) = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI source [] (target true)
+      constEvidence.lowerCert .allocationCursor = true ∧
+    (allocNode true).varMap.lookup? 1 = some (.constScalar 40) ∧
+    (allocNode true).varMap.lookup? 0 = some .erased := by
+  decide +kernel
+
+abbrev rejected (p : Program) (n : LowerNode := allocNode false) : Prop :=
+  checkStackAllocNode { ctx false with target := p } n = false ∧
+  LowerABIEndToEnd.validateLowerProgramABI source [] p
+    { regEvidence.lowerCert with nodes := regEvidence.lowerCert.nodes.map fun old =>
+        if old.id == n.id then n else old } .allocationCursor = false
+
+def wrongSizeCert : LowerCert :=
+  { regEvidence.lowerCert with nodes := regEvidence.lowerCert.nodes.map fun n =>
+      { n with srcCode := match n.id with
+          | 0 => .letBind 0 (.atom .erased) (.letBind 1 (.atom (.lit (.uint64 48))) allocCode)
+          | 1 => .letBind 1 (.atom (.lit (.uint64 48))) allocCode
+          | _ => n.srcCode } }
+
+def wrongSizeCtx : LowerCtx := ⟨source 48, [], target false 48, wrongSizeCert⟩
+
+/-- Every other node and root binding pass, isolating allocation geometry. -/
+theorem wrong_size_rejected :
+    LowerEndToEnd.checkRootBinding (source 48) [] (target false 48) wrongSizeCert = true ∧
+    (wrongSizeCert.nodes.toList.filter (fun n => n.id != 2)).all
+      (LowerABIEndToEnd.Cursor.checkNode wrongSizeCtx) = true ∧
+    nodeSite? wrongSizeCtx (wrongSizeCert.nodes[2]'(by decide +kernel)) = some ⟨48, -40, 2, [], []⟩ ∧
+    checkStackAllocNode wrongSizeCtx (wrongSizeCert.nodes[2]'(by decide +kernel)) = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI (source 48) [] (target false 48)
+      wrongSizeCert .allocationCursor = false := by
+  refine ⟨by decide +kernel, by decide +kernel, ?_, by decide +kernel, by decide +kernel⟩
+  kernel_refl_before
+
+theorem wrong_offset_rejected : rejected (target false 40 (-56)) := by
+  decide +kernel
+
+def unknownTarget : Program :=
+  { target false with entry := { (target false).entry with
+      params := #[0], blocks := #[{ id := 0, stmts := #[.stackAddr 2 (-40)], term := .ret 2 }] } }
+
+def unknownSource : MonoProgram :=
+  ⟨`insuranceClock, [⟨`insuranceClock, [1], .letBind 0 (.atom .erased) allocCode⟩]⟩
+
+def unknownCert : LowerCert :=
+  { regEvidence.lowerCert with nodes :=
+      regEvidence.lowerCert.nodes.map fun n =>
+        { n with
+          srcCode := if n.id ≤ 1 then .letBind 0 (.atom .erased) allocCode else n.srcCode
+          irLoc := { n.irLoc with stmtIdx := n.irLoc.stmtIdx - 1 }
+          varMap := if n.id == 0 then [(1, .reg 0)] else if n.id ≤ 2 then
+            [(0, .erased), (1, .reg 0)] else
+            n.varMap.filterMap fun p =>
+              if p.1 == 9 then none else some (if p.1 == 1 then (1, .reg 0) else p)
+          succs := n.succs.map fun j => if j == 1 then 2 else j } }
+
+def unknownCtx : LowerCtx := ⟨unknownSource, [], unknownTarget, unknownCert⟩
+
+/-- Root binding and all non-allocation checks pass for an unknown size register. -/
+theorem unknown_register_rejected :
+    LowerEndToEnd.checkRootBinding unknownSource [] unknownTarget unknownCert = true ∧
+    (unknownCert.nodes.toList.filter (fun n => n.id != 2)).all
+      (LowerABIEndToEnd.Cursor.checkNode unknownCtx) = true ∧
+    NodePreserves unknownCtx (unknownCert.nodes[2]'(by decide +kernel)) (unknownCert.nodes[3]'(by decide +kernel))
+      3 ⟨40, -40, 2, [], []⟩ ∧
+    allocSize? (LowerRegFacts.atLoc unknownTarget (LowerRegFacts.computeRegFacts unknownTarget)
+      (unknownCert.nodes[2]'(by decide +kernel)).irLoc)
+      (unknownCert.nodes[2]'(by decide +kernel)).varMap (.var 1) = none ∧
+    checkStackAllocNode unknownCtx (unknownCert.nodes[2]'(by decide +kernel)) = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI unknownSource [] unknownTarget
+      unknownCert .allocationCursor = false := by
+  decide +kernel
+
+def nonerasedSource : MonoProgram :=
+  ⟨`insuranceClock, [⟨`insuranceClock, [0],
+    .letBind 1 (.atom (.lit (.uint64 40))) allocCode⟩]⟩
+
+def nonerasedCert : LowerCert :=
+  { regEvidence.lowerCert with
+    entry := 0
+    nodes := (regEvidence.lowerCert.nodes.extract 1 5).map fun n =>
+      { n with
+        id := n.id - 1
+        succs := n.succs.map (· - 1)
+        varMap := n.varMap.filterMap fun p =>
+          if p.1 == 9 then none else some (if p.1 == 0 then (0, .reg 0) else p) } }
+
+def nonerasedCtx : LowerCtx := ⟨nonerasedSource, [], target false, nonerasedCert⟩
+
+/-- The state argument alone is unsupported, with live-register preservation intact. -/
+theorem nonerased_state_rejected :
+    LowerEndToEnd.checkRootBinding nonerasedSource [] (target false) nonerasedCert = true ∧
+    (nonerasedCert.nodes.toList.filter (fun n => n.id != 1)).all
+      (LowerABIEndToEnd.Cursor.checkNode nonerasedCtx) = true ∧
+    NodePreserves nonerasedCtx (nonerasedCert.nodes[1]'(by decide +kernel)) (nonerasedCert.nodes[2]'(by decide +kernel))
+      3 ⟨40, -40, 2, [], []⟩ ∧
+    allocErased (nonerasedCert.nodes[1]'(by decide +kernel)).varMap (.var 0) = false ∧
+    checkStackAllocNode nonerasedCtx (nonerasedCert.nodes[1]'(by decide +kernel)) = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI nonerasedSource [] (target false)
+      nonerasedCert .allocationCursor = false := by
+  decide +kernel
+
+end Step98e3
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -2938,3 +3100,12 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.incentives_validated
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.incentives_erased_join
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.register_replayCert
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.constant_replayCert
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.register_accepted
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.constant_accepted
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.wrong_size_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.wrong_offset_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.unknown_register_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e3.nonerased_state_rejected

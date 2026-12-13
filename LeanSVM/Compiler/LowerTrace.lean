@@ -136,9 +136,13 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
     return (.layout, rep, loc)
   | .app fn args =>
     if fn == `LeanSVM.rawStackAlloc then
+      let fs := LowerRegFacts.atLoc p regFacts loc
       match args, ss with
-      | [.lit (.uint64 _), .erased], .stackAddr dst _ :: _ =>
-        return (.mem, .ctorTag 0 [.reg dst, .erased], advance loc 1)
+      | [sizeAtom, stateAtom], .stackAddr dst _ :: _ =>
+        if LowerStackAlloc.allocErased vars stateAtom &&
+            (LowerStackAlloc.allocSize? fs vars sizeAtom).isSome then
+          return (.mem, .ctorTag 0 [.reg dst, .erased], advance loc 1)
+        else throw "unsupported replay stack allocation"
       | _, _ => throw "unsupported replay stack allocation"
     let ctx : LowerCtx := ⟨⟨.anonymous, []⟩, [], p, ⟨#[], 0, #[]⟩⟩
     let n : LowerNode := ⟨0, .unreach, loc, vars, jpMap, depth, .mem, [], kont⟩
@@ -784,7 +788,10 @@ private def replay (source : MonoProgram) (p : Program) :
         if let .app `LeanSVM.rawStackAlloc _ := rhs then
           let ctx ← context source p
           let n ← requireSome "missing replay allocation node" ctx.cert.nodes[id]?
-          unless LowerStackAlloc.checkStackAllocNode ctx n do throw "replay stack allocation rejected"
+          let regFacts := (← get).regFacts
+          unless LowerStackAlloc.checkStackAllocNodeWithFacts
+              (LowerRegFacts.atLoc p regFacts n.irLoc) ctx n do
+            throw "replay stack allocation rejected"
         return id
       continueBinding rule rep next
     | .cases discr alts dflt =>

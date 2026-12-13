@@ -224,15 +224,95 @@ open LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
 
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
+open LeanSVM.Compiler.LowerRegFacts
+
+/-- Resolve an allocation size from a literal, static value, or certified register fact. -/
+def allocSize? (fs : List RegFact) (m : VarMap) : MonoAtom → Option UInt64
+  | .lit (.uint64 bytes) => some bytes
+  | .var v =>
+    match m.lookup? v with
+    | some (.constScalar bytes) => some bytes
+    | some (.reg r) => fs.findSome? (fun
+      | .eqImm r' w => if r' == r then some w else none
+      | _ => none)
+    | _ => none
+  | _ => none
+
+/-- Recognize the erased source state argument, including its variable representation. -/
+def allocErased (m : VarMap) : MonoAtom → Bool
+  | .erased => true
+  | .var v => m.lookup? v == some .erased
+  | _ => false
+
+theorem allocSize?_sound {fs m a bytes env st}
+    (hs : allocSize? fs m a = some bytes) (hf : FactsHold fs st)
+    (hv : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v) :
+    evalAtom env a = some (.scalar bytes) := by
+  cases a with
+  | lit l =>
+    cases l
+    all_goals simp_all [allocSize?, evalAtom, litVal]
+  | erased => simp [allocSize?] at hs
+  | var x =>
+    simp only [allocSize?] at hs
+    split at hs
+    next w hl =>
+      cases hs
+      obtain ⟨v, he, hm⟩ := hv _ (LowerControl.lookup_mem hl)
+      cases v
+      all_goals simp_all [VarRep.Matches, evalAtom]
+    next r hl =>
+      obtain ⟨fact, hmem, heq⟩ := List.exists_of_findSome?_eq_some hs
+      cases fact with
+      | isBit r => contradiction
+      | eqImm r' w =>
+        dsimp only at heq
+        split at heq
+        next hr =>
+          have hr' : r' = r := by simpa using hr
+          subst r'
+          cases heq
+          have hreg := hf _ hmem
+          obtain ⟨v, he, hm⟩ := hv _ (LowerControl.lookup_mem hl)
+          cases v
+          all_goals simp_all [VarRep.Matches, RegFact.Holds, evalAtom]
+        next => contradiction
+    next => contradiction
+
+theorem allocErased_sound {m a env st}
+    (hs : allocErased m a = true)
+    (hv : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v) :
+    evalAtom env a = some .erased := by
+  cases a with
+  | erased => rfl
+  | lit l => simp [allocErased] at hs
+  | var x =>
+    have hl : m.lookup? x = some .erased := by simpa [allocErased] using hs
+    obtain ⟨v, he, hm⟩ := hv _ (LowerControl.lookup_mem hl)
+    cases v
+    all_goals simp_all [VarRep.Matches, evalAtom]
+
+theorem allocArgs_evalAtoms {fs m sizeAtom stateAtom bytes env st}
+    (hs : allocSize? fs m sizeAtom = some bytes) (he : allocErased m stateAtom = true)
+    (hf : FactsHold fs st)
+    (hv : ∀ p ∈ m, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v) :
+    evalAtoms env [sizeAtom, stateAtom] = some [.scalar bytes, .erased] := by
+  simp [evalAtoms, allocSize?_sound hs hf hv, allocErased_sound he hv]
+
 /-- The first supported allocation reserves its entire aligned buffer below r10.
 The source frontier remains a separate dynamic obligation. -/
-def nodeSite? (ctx : LowerCtx) (n : LowerNode) : Option Site := do
-  let .letBind _ (.app fn [.lit (.uint64 bytes), .erased]) _ := n.srcCode | none
+def nodeSiteWithFacts? (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Option Site := do
+  let .letBind _ (.app fn [sizeAtom, stateAtom]) _ := n.srcCode | none
   if fn != `LeanSVM.rawStackAlloc then none else do
-    let f ← n.irLoc.func? ctx.target
-    let b ← findBlock? f.blocks.toList n.irLoc.blockId
-    let .stackAddr dst off :: _ := b.stmts.toList.drop n.irLoc.stmtIdx | none
-    some ⟨bytes.toNat, off, dst, [], []⟩
+    if !allocErased n.varMap stateAtom then none else do
+      let bytes ← allocSize? fs n.varMap sizeAtom
+      let f ← n.irLoc.func? ctx.target
+      let b ← findBlock? f.blocks.toList n.irLoc.blockId
+      let .stackAddr dst off :: _ := b.stmts.toList.drop n.irLoc.stmtIdx | none
+      some ⟨bytes.toNat, off, dst, [], []⟩
+
+def nodeSite? (ctx : LowerCtx) (n : LowerNode) : Option Site :=
+  nodeSiteWithFacts? (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ctx n
 
 /-- Live representations, captured join environments and hidden helper result pointers
 must survive the one register written by `stackAddr`. -/
@@ -254,8 +334,8 @@ instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (site : Site) :
 
 /-- Syntax evidence is independent of the operational frontier hypothesis. Reservations
 are scanned from the actual function, including zero stores and address-taken ABI packs. -/
-def checkStackAllocNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  match n.srcCode, n.succs, nodeSite? ctx n, n.irLoc.func? ctx.target with
+def checkStackAllocNodeWithFacts (fs : List RegFact) (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.srcCode, n.succs, nodeSiteWithFacts? fs ctx n, n.irLoc.func? ctx.target with
   | .letBind dst (.app fn _) body, [j], some site, some f =>
     match ctx.cert.nodes[j]? with
     | none => false
@@ -264,6 +344,9 @@ def checkStackAllocNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
           site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
           NodePreserves ctx n s dst site)
   | _, _, _, _ => false
+
+def checkStackAllocNode (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  checkStackAllocNodeWithFacts (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ctx n
 
 /-- Acceptance exposes both checked frame geometry and register-preservation evidence.
 It deliberately does not infer a dynamic frontier from syntax alone. -/
@@ -276,7 +359,7 @@ theorem checkStackAllocNode_sound {ctx : LowerCtx} {n : LowerNode}
       fn = `LeanSVM.rawStackAlloc ∧ findDecl ctx.source fn = none ∧
       site.off.toInt = -(align8 site.bytes : Int) ∧ s.srcCode = body ∧
       NodePreserves ctx n s dst site := by
-  unfold checkStackAllocNode at h
+  unfold checkStackAllocNode checkStackAllocNodeWithFacts at h
   split at h
   next dst fn args body j site f hc hs hsite hf =>
     split at h
@@ -1294,3 +1377,7 @@ end Cursor
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerStackAlloc."
 
 end LeanSVM.Compiler.LowerStackAlloc
+
+#print axioms LeanSVM.Compiler.LowerStackAlloc.allocSize?_sound
+#print axioms LeanSVM.Compiler.LowerStackAlloc.allocErased_sound
+#print axioms LeanSVM.Compiler.LowerStackAlloc.allocArgs_evalAtoms

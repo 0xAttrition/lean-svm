@@ -6024,31 +6024,41 @@ theorem negative_offset {site : Site} (h : site.off.toInt = -(align8 site.bytes 
   rw [UInt64.ofInt_neg, he, UInt64.add_comm, ← UInt64.sub_eq_add_neg, UInt64.sub_self]
 
 theorem site_code {ctx n site} (h : nodeSite? ctx n = some site) :
-    ∃ dst bytes body, n.srcCode = .letBind dst
-      (.app `LeanSVM.rawStackAlloc [.lit (.uint64 bytes), .erased]) body ∧
-      site.bytes = bytes.toNat := by
-  unfold nodeSite? at h
+    ∃ dst sizeAtom stateAtom bytes body, n.srcCode = .letBind dst
+      (.app `LeanSVM.rawStackAlloc [sizeAtom, stateAtom]) body ∧
+      allocSize? (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc)
+        n.varMap sizeAtom = some bytes ∧
+      allocErased n.varMap stateAtom = true ∧ site.bytes = bytes.toNat := by
+  unfold nodeSite? nodeSiteWithFacts? at h
   split at h
-  next var fn bytes body he =>
+  next var fn sizeAtom stateAtom body he =>
     split at h
     next => contradiction
     next hf =>
       have hefn : fn = `LeanSVM.rawStackAlloc := by simpa using hf
       subst fn
-      simp only [Bind.bind, Option.bind] at h
       split at h
       next => contradiction
-      next f hfun =>
-        dsimp only at h
+      next herased =>
+        have he' : allocErased n.varMap stateAtom = true := by simpa using herased
+        simp only [Bind.bind, Option.bind] at h
         split at h
         next => contradiction
-        next b hb =>
+        next bytes hsize =>
           dsimp only at h
           split at h
-          next d off rest hstmts =>
-            cases h
-            exact ⟨var, bytes, body, he, rfl⟩
           next => contradiction
+          next f hfun =>
+            dsimp only at h
+            split at h
+            next => contradiction
+            next b hb =>
+              dsimp only at h
+              split at h
+              next d off rest hstmts =>
+                cases h
+                exact ⟨var, sizeAtom, stateAtom, bytes, body, he, hsize, he', rfl⟩
+              next => contradiction
   next => contradiction
 
 end Cursor
@@ -6057,18 +6067,20 @@ open LeanSVM LeanSVM.Compiler LowerSource LowerSemantics LowerObservation LowerC
 open CompileProofs LowerIRBridge LowerProofs ProgramRefinement LowerValue SBPF Proofs
 open LowerStackAlloc LowerStackAlloc.Cursor
 
-theorem site_tail {ctx n site dst bytes body} {ic : IRCursor} {blk : Block}
+theorem site_tail {ctx n site dst sizeAtom stateAtom body} {ic : IRCursor} {blk : Block}
     (hcode : n.srcCode = .letBind dst
-      (.app `LeanSVM.rawStackAlloc [.lit (.uint64 bytes), .erased]) body)
+      (.app `LeanSVM.rawStackAlloc [sizeAtom, stateAtom]) body)
     (hs : nodeSite? ctx n = some site)
     (hf : n.irLoc.func? ctx.target = some ic.func) (hb : ic.bid = n.irLoc.blockId)
     (hblk : findBlock? ic.func.blocks.toList ic.bid = some blk)
     (hstmts : ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx) :
     ∃ rest, ic.stmts = .stackAddr site.dst site.off :: rest ∧
       rest = blk.stmts.toList.drop (n.irLoc.stmtIdx + 1) := by
-  unfold nodeSite? at hs
+  obtain ⟨_, _, _, bytes, _, hc, hsize, herased, _⟩ := site_code hs
+  cases hcode.symm.trans hc
+  unfold nodeSite? nodeSiteWithFacts? at hs
   simp only [hcode, bne_self_eq_false, Bool.false_eq_true, ite_false,
-    hf, Bind.bind, Option.bind] at hs
+    herased, Bool.not_true, hsize, hf, Bind.bind, Option.bind] at hs
   rw [← hb, hblk] at hs
   dsimp only at hs
   cases ht : blk.stmts.toList.drop n.irLoc.stmtIdx with
@@ -6091,7 +6103,7 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
   obtain ⟨hcheck, hdepth⟩ := Bool.and_eq_true_iff.mp h
   obtain ⟨dst, fn, args, body, j, site, f, s, hcode, hsucc, hsite, hfunc, hnode,
     hl, hfn, hdecl, hoff, hbody, hpres⟩ := checkStackAllocNode_sound hcheck
-  obtain ⟨dst', bytes, body', hcode', hbytes⟩ := site_code hsite
+  obtain ⟨dst', sizeAtom, stateAtom, bytes, body', hcode', hsize, herased, hbytes⟩ := site_code hsite
   cases hcode.symm.trans hcode'
   obtain ⟨hloc, hflow, hjps, hjprot, hout, hresult, hvars⟩ := hpres
   have hinst : checkStackAlloc f site (.stackAddr site.dst site.off) = true := by
@@ -6101,6 +6113,12 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
   obtain ⟨c, e, kont, mach, he, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
     hm, hh, hsp, hro, hv, hj⟩ := hr
   cases he
+  have hhere : FactsHold (atLoc ctx.target (computeRegFacts ctx.target) n.irLoc) ic.st :=
+    cursor_atLoc (hk.2 ic List.mem_cons_self) hf hb hblk hstmts
+  have hargs : evalAtoms env [sizeAtom, stateAtom] =
+      some [.scalar (UInt64.ofNat site.bytes), .erased] := by
+    rw [hbytes, UInt64.ofNat_toNat]
+    exact allocArgs_evalAtoms hsize herased hhere hv
   have hff : f = ic.func := Option.some.inj (hfunc.symm.trans hf)
   subst f
   obtain ⟨rest, htail, hrest⟩ := site_tail hcode hsite hf hb hblk hstmts
@@ -6127,8 +6145,7 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
       have heval' : RhsOut.val (okVal (.scalar ptr))
           { mc with sp := ptr, host := { mc.host with stackSp := ptr } } =
             RhsOut.val val mc' := by
-        rw [show bytes = UInt64.ofNat site.bytes by rw [hbytes, UInt64.ofNat_toNat]] at heval
-        simp only [evalRhs, evalAtoms, evalAtom, litVal, hdecl] at heval
+        simp only [evalRhs, hargs, hdecl] at heval
         change evalMemPrim ctx.rodata `LeanSVM.rawStackAlloc
           [.scalar (UInt64.ofNat site.bytes), .erased] mc = _ at heval
         exact hop.2.1.symm.trans heval
@@ -6155,8 +6172,9 @@ theorem allocation {ctx n} (hn : n ∈ ctx.cert.nodes.toList)
             matches_write _ _ _ _ _ hsave.2 hm⟩
       · exact jp_write hjprot (jp_subset hjps hj) ptr
     | letCall heval =>
-      simp only [evalRhs, evalAtoms, evalAtom, litVal, hdecl] at heval
-      change evalMemPrim ctx.rodata `LeanSVM.rawStackAlloc [.scalar bytes, .erased] mc = _ at heval
+      simp only [evalRhs, hargs, hdecl] at heval
+      change evalMemPrim ctx.rodata `LeanSVM.rawStackAlloc
+        [.scalar (UInt64.ofNat site.bytes), .erased] mc = _ at heval
       rw [source_allocation] at heval
       contradiction
 
