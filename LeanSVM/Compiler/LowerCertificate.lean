@@ -36,6 +36,8 @@ open LeanSVM.Compiler.LowerIRBridge
 /-- How a source variable is represented at an IR cursor. -/
 inductive VarRep where
   | reg (r : VReg)
+  /-- Zero selects ok, nonzero selects err. Both carry a scalar payload and an erased state. -/
+  | joinedStep (tag payload : VReg)
   | constScalar (v : UInt64)
   | constNat (n : Nat)
   | erased
@@ -164,6 +166,8 @@ instance (ro : MonoRodata) (p : Program) : Decidable (RodataBound ro p) := by
 mutual
 /-- A variable representation matches a runtime value under IR state `st`. -/
 def VarRep.Matches (st : IRState) : VarRep → MonoVal → Prop
+  | .joinedStep tag payload, v =>
+    v = .ctor (if st.vregs tag = 0 then 0 else 1) [.scalar (st.vregs payload), .erased]
   | .reg r, .scalar v => st.vregs r = v
   | .constScalar a, .scalar v => a = v
   | .constNat a, .nat b => a = b
@@ -204,6 +208,7 @@ theorem JpEnvRel.nil (ctx : LowerCtx) (jps : List (MonoVar × MonoJp)) (st : IRS
 mutual
 /-- Registers recursively occurring in constructor representations must also survive. -/
 def avoids (r : VReg) : VarRep → Bool
+  | .joinedStep tag payload => r != tag && r != payload
   | .reg s => r != s
   | .ctorTag _ fs => avoidsFields r fs
   | _ => true

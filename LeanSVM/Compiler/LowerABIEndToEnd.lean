@@ -933,6 +933,7 @@ theorem checkScalarHelperCallABI_sound (ctx : LowerCtx) (n : LowerNode)
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
           exact JpEnvRel.nil _ _ _
@@ -1124,6 +1125,7 @@ theorem checkSuspendedCall_sound (ctx : LowerCtx) (n : LowerNode)
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
           exact JpEnvRel.nil _ _ _
@@ -1353,6 +1355,7 @@ theorem checkScalarizedOkResume_sound (ctx : LowerCtx) (n : LowerNode)
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
           exact JpEnvRel.nil _ _ _
@@ -1815,6 +1818,7 @@ theorem checkBranch_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {d 
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
+      | joinedStep _ _ => simp [hl] at h
       | ctorTag _ _ => simp [hl] at h
 
 
@@ -1894,6 +1898,7 @@ theorem checkFold_sound {ctx : LowerCtx} {n : LowerNode} {d : MonoVar}
       | constScalar _ => simp [hl] at h
       | constNat _ => simp [hl] at h
       | erased => simp [hl] at h
+      | joinedStep _ _ => simp [hl] at h
 
 
 theorem checkJp_sound {ctx : LowerCtx} {n : LowerNode} {j : MonoVar} {ps : List MonoVar}
@@ -2065,6 +2070,80 @@ theorem checkJmp_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {j : M
       | _ => simp [hT] at h
 
 
+theorem joinedArm_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {payload : VReg}
+    {ps : List MonoVar} {body : MonoCode} {tgt : BlockId}
+    {ks : List CallFrameRel} {x : Input} {env env' : MonoEnv} {k : MonoKont}
+    {mc : MonoMach} {ic : IRCursor} {cs : List IRCursor} {t : Term}
+    (hA : joinedArm ctx n payload ps body tgt = true)
+    (hrel : StateRel ctx n ks x (.running n.srcCode env k mc) ic cs)
+    (hbind : bindAll env ps [.scalar (ic.st.vregs payload), .erased] = some env')
+    (hT : termAt ctx n = some t) (hE : evalIRTerm t ic.st = .jump tgt #[]) :
+    ∃ j ∈ n.succs, ∃ n' ks' ic' cs', ctx.cert.nodes[j]? = some n' ∧
+      StackSegs ctx.target (ic :: cs) (ic' :: cs') ∧
+      StateRel ctx n' ks' x (.running body env' k mc) ic' cs' := by
+  simp only [joinedArm, Bool.and_eq_true, decide_eq_true_eq, List.any_eq_true] at hA
+  obtain ⟨⟨hnd, _⟩, i, hi, ha⟩ := hA
+  split at ha
+  next s tb hn htb =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at ha
+    obtain ⟨⟨⟨⟨hbody, hparams⟩, hedge⟩, hjpsub⟩, hvars⟩ := ha
+    have hrel0 := hrel
+    obtain ⟨_, _, _, _, hms, _, _, _, hf, hb, ⟨blk, hblk, hstmts⟩, _, _, _, _, hv, hj⟩ := hrel0
+    cases hms
+    obtain ⟨tb', htb', hfind, _, _, hprot, hloc, hflow, hstep⟩ :=
+      edge_run hT hE hedge hf hb hblk hstmts
+    cases Option.some.inj (htb.symm.trans htb')
+    have hst : (jumpCursor ic tb tgt #[]).st = ic.st := by
+      simp [jumpCursor, hparams, bindBlockParams_empty]
+    refine ⟨i, hi, s, ks, _, cs, hn, StackSegs.of_segs (IRSegs.single hstep) cs, ?_⟩
+    refine jump_rel hrel hfind hloc hflow hbody.symm ?_ ?_ (.step hstep (.refl _))
+    · intro p hp
+      rw [hst]
+      by_cases hmem : p.1 ∈ ps
+      · have hzip := hvars p hp
+        simp only [hmem, ↓reduceIte, decide_eq_true_eq] at hzip
+        exact bindAll_zip_matches ps [.reg payload, .erased] _ env env' hbind hnd
+          (by simp [VarRep.MatchesList, VarRep.Matches]) p.1 p.2 hzip
+      · have hmem' := hvars p hp
+        simp only [hmem, ↓reduceIte, decide_eq_true_eq] at hmem'
+        obtain ⟨v, he, hm⟩ := hv p hmem'
+        exact ⟨v, (bindAll_not_mem ps _ env env' hbind hmem).trans he, hm⟩
+    · rw [hst, bindAll_jps env ps _ env' hbind]
+      exact jp_subset hjpsub hj
+  next => contradiction
+
+theorem checkJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n]
+    (h : checkJoinedStepCases ctx n = true) : NodeSimulation ctx n := by
+  unfold checkJoinedStepCases at h
+  split at h
+  next d ps okBody qs errBody hc =>
+    split at h
+    next tag payload r imm ok ys err ns hl ht =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨⟨⟨rfl, rfl, rfl, rfl⟩, hok⟩, herr⟩ := h
+      refine sim_intro (fun v hv => nomatch hc.symm.trans hv) ?_
+      intro ks x env k mc ic cs hr code' env' k' mc' hs
+      have hr0 := hr
+      obtain ⟨_, _, _, _, hms, _, _, _, _, _, _, _, _, _, _, hv, _⟩ := hr0
+      cases hms
+      obtain ⟨v, he, hm⟩ := hv _ (lookup_mem hl)
+      change v = .ctor (if ic.st.vregs tag = 0 then 0 else 1)
+        [.scalar (ic.st.vregs payload), .erased] at hm
+      subst v
+      rw [hc] at hs
+      cases hs with
+      | casesTake htake =>
+        have hzext : signExt32 0 = 0 := rfl
+        by_cases hz : ic.st.vregs tag = 0
+        · simp [casesTarget, he, hz, selectAlt] at htake
+          obtain ⟨e, hb, rfl, rfl⟩ := htake
+          exact joinedArm_sound hok hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+        · simp [casesTarget, he, hz, selectAlt] at htake
+          obtain ⟨e, hb, rfl, rfl⟩ := htake
+          exact joinedArm_sound herr hr hb ht (by simp [evalIRTerm, CmpOp.evalU64, hzext, hz])
+    next => contradiction
+  next => contradiction
+
 theorem checkControl_sound (ctx : LowerCtx) (n : LowerNode) [JumpGuard ctx n]
     (h : checkControl ctx n = true) : NodeSimulation ctx n := by
   unfold checkControl at h
@@ -2072,7 +2151,8 @@ theorem checkControl_sound (ctx : LowerCtx) (n : LowerNode) [JumpGuard ctx n]
   cases hc : n.srcCode with
   | cases d alts dflt =>
     simp only [hc, Bool.or_eq_true] at h
-    rcases h with h | h
+    rcases h with h | h | h
+    · exact checkJoinedStepCases_sound h
     · exact checkFold_sound hc h
     · exact checkBranch_sound hc h
   | jp j ps jb body =>
@@ -2102,6 +2182,7 @@ private theorem resolve_target {rep : VarRep} {st : IRState} {val : MonoVal}
     (hr : resolveBody rep alts dflt = some body) :
     casesTarget env scrut alts dflt = some (env, body) := by
   cases rep with
+  | joinedStep _ _ => simp [resolveBody, repTag?] at hr
   | reg _ => simp [resolveBody, repTag?] at hr
   | erased => simp [resolveBody, repTag?] at hr
   | constScalar v =>
@@ -4361,8 +4442,131 @@ theorem unwind_sound {ctx : LowerCtx} {n : LowerNode} {i : InlineSite} {ds : Lis
     next => contradiction
 
 
+/-- A constructor return materializes its tag and joins the caller's two block parameters. -/
+def checkJoinedStepReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.kont, n.srcCode with
+  | .direct (some (j, dst)), .ret v => Id.run do
+    let some t := ctx.cert.nodes[j]? | return false
+    let some (.ctorTag tag [.reg payload, .erased]) := n.varMap.lookup? v | return false
+    let some (.joinedStep tagReg payloadReg) := t.varMap.lookup? dst | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let .jmp target args := b.term | return false
+    let some tb := findBlock? f.blocks.toList target | return false
+    return decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
+      imm = (if tag = 0 then 0 else 1) ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
+      args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
+      t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
+      (∀ p ∈ t.varMap, p.1 = dst → p.2 = .joinedStep tagReg payloadReg) ∧
+      ∀ sg ∈ (modeOf ctx n.irLoc.helperLabel?).toList,
+        sg.out ≠ tr ∧ sg.out ≠ tagReg ∧ sg.out ≠ payloadReg)
+  | _, _ => false
+
+theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
+  intro ctx n h
+  unfold checkJoinedStepReturn at h
+  split at h
+  next j dst v hmode hcode =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i t ht
+    split at h
+    all_goals try contradiction
+    rename_i tag payload hr
+    split at h
+    all_goals try contradiction
+    rename_i tagReg payloadReg hdstrep
+    split at h
+    all_goals try contradiction
+    rename_i f hf0
+    split at h
+    all_goals try contradiction
+    rename_i b hb0
+    split at h
+    all_goals try contradiction
+    rename_i tr imm hss
+    split at h
+    all_goals try contradiction
+    rename_i target args hterm
+    split at h
+    all_goals try contradiction
+    rename_i tb htb
+    obtain ⟨hj, htag, rfl, hne, hregs, rfl, hparams, hloc, hdst, hsafe⟩ := of_decide_eq_true h
+    intro ks x ms ic cs hrel _
+    obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+      hmem, hen, hsp, hro, hv, hjp⟩ := hrel
+    have hff : ic.func = f := Option.some.inj (hf.symm.trans hf0)
+    have hbb : blk = b := by
+      apply Option.some.inj
+      rw [hff, hb] at hblk
+      exact hblk.symm.trans hb0
+    subst blk
+    have hstmts' : ic.stmts = [.constImm tr (if tag = 0 then 0 else 1)] := hstmts.trans hss
+    let mid := { ic with stmts := [], st := ic.st.setVReg tr (if tag = 0 then 0 else 1) }
+    have hfirst : IRStep ctx.target ic mid := by
+      exact IRStep.plain hstmts' rfl rfl
+    have hfind : findBlock? ic.func.blocks.toList target = some tb := by
+      rw [hff]
+      exact htb
+    let out : IRCursor :=
+      { mid with
+        bid := target
+        stmts := tb.stmts.toList
+        st := LowerProofs.bindBlockParams tb.params #[tr, payload] mid.st }
+    have hsecond : IRStep ctx.target mid out := by
+      apply IRStep.jump (c := mid) (blk := b) (tb := tb) (args := #[tr, payload]) rfl hblk
+        (by simp [hterm, evalIRTerm]) hfind
+      simp [hparams]
+    have hseg : IRSegs ctx.target ic out := (IRSegs.single hfirst).trans (IRSegs.single hsecond)
+    change ABIFrames ctx x _ _ n.irLoc.helperLabel? n.kont _ _ _ at hk
+    rw [hmode] at hk
+    cases hk with
+    | inline ht' hbody htjp hdepth hsave hrest =>
+      cases Option.some.inj (ht.symm.trans ht')
+      subst ms
+      rw [hc, hcode]
+      refine ⟨?_, ?_⟩
+      · intro y hy
+        cases hy
+      · intro code' env' k' mc' hs
+        cases hs with
+        | retFrame hx =>
+          refine ⟨j, hj, t, ks, out, cs, ht, StackSegs.of_segs hseg cs, ?_⟩
+          refine ⟨_, _, _, _, rfl, hbody.symm, ?_, hdepth, ?_, ?_, ⟨tb, hfind, ?_⟩,
+            ?_, hen, ?_, ?_, ?_, ?_⟩
+          · change ABIFrames ctx x (modeOf ctx t.irLoc.helperLabel?) out t.irLoc.helperLabel? t.kont _ _ _
+            rw [hloc]
+            apply ABIFrames.transport hrest (.of_segs hseg)
+            intro sg hsg
+            obtain ⟨htr, htag, hpay⟩ := hsafe sg (by simp [hsg])
+            simp [out, mid, LowerProofs.bindBlockParams, bindParallelVals, hparams, IRState.setVReg,
+              htr, htag, hpay]
+          · rw [hloc]
+            exact hf
+          · rw [hloc]
+          · rw [hloc]
+            rfl
+          · simpa [out, mid, LowerProofs.bindBlockParams, bindParallelVals_mem, IRState.setVReg] using hmem
+          · simpa [out, mid, LowerProofs.bindBlockParams,
+              LowerProofs.bindParallelVals_stackPtr, IRState.setVReg] using hsp
+          · simpa [out, mid, LowerProofs.bindBlockParams, bindParallelVals, IRState.setVReg, hparams] using hro
+          · intro p hp
+            by_cases he : p.1 = dst
+            · obtain ⟨val, hval, hm⟩ := hv _ (lookup_mem hr)
+              refine ⟨val, by simpa [MonoEnv.bind, he] using hx.symm.trans hval, ?_⟩
+              rw [hdst p hp he]
+              simpa only [out, mid, hparams] using joinedStep_match ic.st tag tr payload tagReg payloadReg
+                htag hne hregs hm
+            · obtain ⟨val, hval, hm⟩ := hsave p hp he
+              exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (.of_segs hseg)⟩
+          · rw [htjp]
+            exact JpEnvRel.nil _ _ _
+  next => contradiction
+
 def checkBase (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkScalarizedOkReturn ctx n || checkDirect ctx n || (checkBaseABI ctx n &&
+  checkScalarizedOkReturn ctx n || (checkJoinedStepReturn ctx n || checkDirect ctx n) || (checkBaseABI ctx n &&
     (LowerReturn.checkReturn ctx {n with rule := .ret} ||
       checkHelperReturnABI ctx {n with rule := .helperRet} ||
       checkFallibleReturn ctx {n with rule := .fallibleRet}))
@@ -4373,7 +4577,9 @@ theorem checkBase_sound (ctx : LowerCtx) (n : LowerNode)
   obtain hnew | hb := Bool.or_eq_true_iff.mp h
   · obtain hok | hd := Bool.or_eq_true_iff.mp hnew
     · exact checkScalarizedOkReturn_sound ctx n hok
-    · exact checkDirect_sound ctx n hd
+    · obtain hj | hd := Bool.or_eq_true_iff.mp hd
+      · exact checkJoinedStepReturn_sound ctx n hj
+      · exact checkDirect_sound ctx n hd
   · obtain ⟨hg, hb⟩ := Bool.and_eq_true_iff.mp hb
     apply base_simulation hg
     rcases Bool.or_eq_true_iff.mp hb with hab | hf
@@ -4384,7 +4590,7 @@ theorem checkBase_sound (ctx : LowerCtx) (n : LowerNode)
 
 def checkInlineRet (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.kont with
-  | .direct _ => checkDirect ctx n
+  | .direct _ => checkJoinedStepReturn ctx n || checkDirect ctx n
   | .loop i ds => checkUnwind ctx n ds && checkBase ctx {n with kont := .direct i}
 
 theorem checkInlineRet_sound (ctx : LowerCtx) (n : LowerNode)
@@ -4392,7 +4598,9 @@ theorem checkInlineRet_sound (ctx : LowerCtx) (n : LowerNode)
     NodeSimulation ctx n := by
   obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
   split at h
-  · exact checkDirect_sound _ _ h
+  · obtain h | h := Bool.or_eq_true_iff.mp h
+    · exact checkJoinedStepReturn_sound _ _ h
+    · exact checkDirect_sound _ _ h
   next i ds he =>
     obtain ⟨hu, hb⟩ := Bool.and_eq_true_iff.mp h
     exact unwind_sound he hu (checkBase_sound _ _ hkind hb)
@@ -4866,3 +5074,8 @@ end LeanSVM.Compiler.LowerABIEndToEnd
 
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.checkScalarizedOkReturn_sound
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.checkScalarizedOkResume_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkJoinedStepCases_sound
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.InlineLift.checkJoinedStepReturn_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.validateLowerProgramABI_sound_at

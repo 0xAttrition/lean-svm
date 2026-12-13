@@ -690,10 +690,30 @@ theorem evil_closed_actual_replay_and_abi :
   · kernel_refl_before
   · decide +kernel
 
-/-- The production fixture still contains the Step 95 dynamic tag/payload join. -/
+/-- Preserve the pre-95b mistake: resume with a static constructor at the exit cursor. -/
+def evilStaticJoinCert : LowerCert :=
+  { evilReplayEvidence.lowerCert with nodes := evilReplayEvidence.lowerCert.nodes.map fun n =>
+    if n.irLoc == ⟨some "fn_0_", 2, 0⟩ then
+      { n with
+        irLoc := ⟨some "fn_0_", 4, 0⟩
+        varMap := n.varMap.map fun (v, rep) =>
+          (v, match rep with
+            | .joinedStep _ _ => .ctorTag 0 [.reg 5, .erased]
+            | other => other) }
+    else n }
+
+/-- A static constructor at bb4 still cannot certify the dynamic join. -/
 theorem evil_dynamic_join_remains_unchecked :
-    LowerABIEndToEnd.validateLowerProgramABI evilSource [] evilTarget evilReplayEvidence.lowerCert = false := by
-  decide
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] evilTarget evilStaticJoinCert = false := by
+  decide +kernel
+
+/-- The full production-shaped fixture now checks its dynamic tag/payload join. -/
+theorem evil_dynamic_join_now_checked :
+    LowerTrace.emitRaw evilSource.entry evilTarget evilSource [] = .ok evilReplayEvidence ∧
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] evilTarget evilReplayEvidence.lowerCert = true := by
+  constructor
+  · kernel_refl_before
+  · decide +kernel
 
 /-- Change only the split edge or its first materialized value. -/
 def evilSplitMutation (term : Term) (params : Array VReg) (literal : UInt64) : Program :=
@@ -825,6 +845,125 @@ theorem error_return_cannot_be_scalarized :
 
 end Step95
 
+namespace Step95b
+
+/-- Mutate only the join's argument order or its zero-tag branch destinations. -/
+def mutateTarget (swapArgs swapBranches : Bool) : Program :=
+  { evilTarget with helpers := evilTarget.helpers.map fun f =>
+    { f with blocks := f.blocks.map fun b =>
+      if b.id == 4 && swapArgs then { b with term := .jmp 2 #[5, 30] }
+      else if b.id == 2 && swapBranches then { b with term := .brCmpImm .eq 7 0 11 #[] 10 #[] }
+      else b } }
+
+def swappedRepCert : LowerCert :=
+  { evilReplayEvidence.lowerCert with nodes := evilReplayEvidence.lowerCert.nodes.map fun n =>
+    { n with varMap := n.varMap.map fun (v, rep) =>
+      (v, match rep with
+        | .joinedStep tag payload => .joinedStep payload tag
+        | other => other) } }
+
+/-- The actual replay includes both independently checked dynamic rules. -/
+theorem joined_rules_present :
+    let ctx : LowerCtx := ⟨evilSource, [], evilTarget, evilReplayEvidence.lowerCert⟩
+    ctx.cert.nodes.toList.any (fun n =>
+      LowerInline.checkJoinedStepReturn ctx {n with kont := .direct n.kont.site} &&
+      LowerABIEndToEnd.InlineLift.checkJoinedStepReturn ctx {n with kont := .direct n.kont.site}) = true ∧
+    ctx.cert.nodes.toList.any (fun n => LowerControl.checkJoinedStepCases ctx n) = true := by
+  decide +kernel
+
+/-- Exercise the error constructor at the same two-register loop exit. -/
+def errorJoinTarget : Program :=
+  { evilTarget with helpers := evilTarget.helpers.map fun f =>
+    { f with blocks := f.blocks.map fun b =>
+      if b.id == 4 then { b with stmts := #[.constImm 30 1] } else b } }
+
+def errorJoinNode (n : LowerNode) : LowerNode :=
+  { n with
+    kont := .direct n.kont.site
+    varMap := n.varMap.map fun (v, rep) =>
+      (v, match rep with
+        | .ctorTag 0 [.reg payload, .erased] => .ctorTag 1 [.reg payload, .erased]
+        | other => other) }
+
+theorem joined_error_return_checked :
+    let ctx : LowerCtx := ⟨evilSource, [], errorJoinTarget, evilReplayEvidence.lowerCert⟩
+    ctx.cert.nodes.toList.any (fun n =>
+      LowerInline.checkJoinedStepReturn ctx (errorJoinNode n) &&
+      LowerABIEndToEnd.InlineLift.checkJoinedStepReturn ctx (errorJoinNode n)) = true := by
+  decide +kernel
+
+theorem swapped_join_arguments_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] (mutateTarget true false)
+      evilReplayEvidence.lowerCert = false := by
+  decide +kernel
+
+theorem swapped_join_representation_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] evilTarget swappedRepCert = false := by
+  decide +kernel
+
+theorem swapped_ok_err_branches_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI evilSource [] (mutateTarget false true)
+      evilReplayEvidence.lowerCert = false := by
+  decide +kernel
+
+/-- Distinct ok/err arm results distinguish valid and swapped targets even after fresh replay. -/
+def distinctLoaded : MonoCode :=
+  .letBind 5 (.atom (.lit (.uint64 8)))
+    (.letBind 6 (.app `UInt64.add [.var 0, .var 5])
+      (.letBind 7 (.app `LeanSVM.Input.skipAccounts [.var 6, .var 3, .var 4])
+        (.cases 7 [
+          (0, [8, 9], .ret 8),
+          (1, [10, 11], .letBind 12 (.atom (.lit (.uint64 1))) (.ret 12))] none)))
+
+def distinctBranchSource : MonoProgram :=
+  ⟨`evilEntry, [
+    ⟨`evilEntry, [0], .letBind 1
+      (.app `Percolator.EvilMatcher.handleEvil [.var 0, .erased]) (.ret 1)⟩,
+    ⟨`Percolator.EvilMatcher.handleEvil, [0, 1],
+      .letBind 2 (.app `LeanSVM.rawLoadU64 [.var 0, .var 1])
+        (.cases 2 [(0, [3, 4], distinctLoaded)] none)⟩,
+    ⟨`LeanSVM.Input.skipAccounts, [0, 1, 2], skipCode⟩]⟩
+
+def distinctBranchTarget (swapBranches : Bool) : Program :=
+  let base := if swapBranches then mutateTarget false true else evilTarget
+  { base with helpers := base.helpers.map fun f =>
+    { f with blocks := f.blocks.map fun b =>
+      if b.id == 11 then { b with stmts := #[.constImm 31 1], term := .ret 31 } else b } }
+
+open Lean Meta Elab Term in
+elab "distinct_ok_evidence" : term => do
+  match LowerTrace.emitRaw distinctBranchSource.entry (distinctBranchTarget false)
+      distinctBranchSource [] with
+  | .error msg => throwError "distinct ok replay: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Meta Elab Term in
+elab "distinct_swapped_evidence" : term => do
+  match LowerTrace.emitRaw distinctBranchSource.entry (distinctBranchTarget true)
+      distinctBranchSource [] with
+  | .error msg => throwError "distinct swapped replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def distinctOkEvidence : LowerEvidence := distinct_ok_evidence
+def distinctSwappedEvidence : LowerEvidence := distinct_swapped_evidence
+
+theorem distinct_branches_fresh_replay_discriminates :
+    LowerTrace.emitRaw distinctBranchSource.entry (distinctBranchTarget false)
+      distinctBranchSource [] = .ok distinctOkEvidence ∧
+    LowerABIEndToEnd.validateLowerProgramABI distinctBranchSource [] (distinctBranchTarget false)
+      distinctOkEvidence.lowerCert = true ∧
+    LowerTrace.emitRaw distinctBranchSource.entry (distinctBranchTarget true)
+      distinctBranchSource [] = .ok distinctSwappedEvidence ∧
+    LowerABIEndToEnd.validateLowerProgramABI distinctBranchSource [] (distinctBranchTarget true)
+      distinctSwappedEvidence.lowerCert = false := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · kernel_refl_before
+  · decide +kernel
+  · kernel_refl_before
+  · decide +kernel
+
+end Step95b
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -834,3 +973,9 @@ end LeanSVM.Compiler.LowerTraceRegression
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step95.governance_abi
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step95.error_return_cannot_be_scalarized
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.evil_dynamic_join_now_checked
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.swapped_join_arguments_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.swapped_join_representation_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.swapped_ok_err_branches_rejected
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step95b.distinct_branches_fresh_replay_discriminates

@@ -465,6 +465,7 @@ theorem diamond_run (p : Plan) (T : Program) (ic : IRCursor) (b0 zb nb jb : Bloc
 mutual
 /-- Structurally recursive (kernel-reducible) variant of `avoids`. -/
 def avoidsB (r : VReg) : VarRep → Bool
+  | .joinedStep t p => r != t && r != p
   | .reg s => r != s
   | .ctorTag _ fs => avoidsListB r fs
   | _ => true

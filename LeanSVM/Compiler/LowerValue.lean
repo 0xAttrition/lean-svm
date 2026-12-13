@@ -11,6 +11,7 @@ open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerCertificate
 /- Structural equality keeps the syntax checks computable for these nested inductives. -/
 mutual
 private def repEq : VarRep → VarRep → Bool
+  | .joinedStep a b, .joinedStep c d => a == c && b == d
   | .reg a, .reg b => a == b
   | .constScalar a, .constScalar b => a == b
   | .constNat a, .constNat b => a == b
@@ -193,6 +194,9 @@ theorem matches_write (r : VReg) (w : UInt64) (st : IRState) (rep : VarRep) :
     (motive_2 := fun fs => ∀ vs, fs.all (avoids r) = true →
       VarRep.MatchesList st fs vs → VarRep.MatchesList (st.setVReg r w) fs vs)
   all_goals intros
+  case joinedStep t p v ha hm =>
+    have hn : r ≠ t ∧ r ≠ p := by simpa [avoids] using ha
+    simpa [VarRep.Matches, IRState.setVReg, Ne.symm hn.1, Ne.symm hn.2] using hm
   case reg s v ha hm =>
     cases v
     all_goals simp_all [avoids, VarRep.Matches, IRState.setVReg, Ne.symm]

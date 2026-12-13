@@ -1135,7 +1135,7 @@ theorem checkLayoutABI_sound (ctx : LowerCtx) (n : LowerNode)
                   have hvseq := Option.some.inj (he.symm.trans hev)
                   subst vs'
                   exact ⟨ht.symm, hmatch⟩
-                | reg | constScalar | constNat | erased => simp [hr] at hpv
+                | reg | constScalar | constNat | erased | joinedStep => simp [hr] at hpv
               · simp only [heq, ↓reduceIte, decide_eq_true_eq] at hpv
                 obtain ⟨v, hev, hmatch⟩ := hv p hpv
                 exact ⟨v, by simpa [MonoEnv.bind, heq] using hev, hmatch⟩
@@ -2017,6 +2017,7 @@ private theorem checkedCall_sound (ctx : LowerCtx) (n : LowerNode)
                 exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
               | constScalar => simp [hr] at hvp
               | constNat => simp [hr] at hvp
+              | joinedStep => simp [hr] at hvp
               | ctorTag => simp [hr] at hvp
             · rw [hjnil]
               exact JpEnvRel.nil _ _ _

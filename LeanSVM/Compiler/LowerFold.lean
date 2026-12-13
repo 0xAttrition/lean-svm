@@ -79,6 +79,7 @@ private theorem resolve_target {rep : VarRep} {st : IRState} {val : MonoVal}
     (hr : resolveBody rep alts dflt = some body) :
     casesTarget env scrut alts dflt = some (env, body) := by
   cases rep with
+  | joinedStep _ _ => simp [resolveBody, repTag?] at hr
   | reg _ => simp [resolveBody, repTag?] at hr
   | erased => simp [resolveBody, repTag?] at hr
   | constScalar v =>

@@ -203,6 +203,17 @@ private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
   return tag == actual && blk.stmts.size == loc.stmtIdx + pack.stores.length + 2 &&
     off.toInt == pack.base.toInt + Int.ofNat (8 * pack.stores.length) + 8
 
+/-- Propose the actual two-register join. The independent exit rule checks its tag and payload. -/
+private def joinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option (IRLoc × VarRep) := do
+  let .ctorTag _ [.reg _, .erased] := rep | none
+  let f ← loc.func? p
+  let b ← findBlock? f.blocks.toList loc.blockId
+  let [.constImm _ _] := b.stmts.toList.drop loc.stmtIdx | none
+  let .jmp tgt _ := b.term | none
+  let tb ← findBlock? f.blocks.toList tgt
+  let [tag, payload] := tb.params.toList | none
+  some (⟨loc.helperLabel?, tgt, 0⟩, .joinedStep tag payload)
+
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
 private def replay (source : MonoProgram) (p : Program) :
@@ -448,6 +459,22 @@ private def replay (source : MonoProgram) (p : Program) :
               if let some result := accepted then return result
       match vars.lookup? discr with
       | some (.ctorTag tag fields) => replayStatic tag fields
+      | some (.joinedStep tag payload) =>
+        let blk ← blockAt p loc
+        let .brCmpImm .eq r imm ok ys err ns := blk.term
+          | throw s!"missing joined replay branch at {loc.helperLabel?}:{loc.blockId}:{loc.stmtIdx}"
+        unless r == tag && imm == 0 && ys.isEmpty && ns.isEmpty do throw "invalid joined replay branch"
+        let mut succs := []
+        for (ctor, tgt) in [(0, ok), (1, err)] do
+          let some (_, ps, body) := alts.find? (fun a => a.1 == ctor)
+            | throw "missing joined replay alternative"
+          unless ps.length == 2 do throw "joined replay field arity"
+          let fields := ps.zip [.reg payload, .erased]
+          let armVars := fields ++ vars.filter (fun q => !ps.contains q.1)
+          let arm ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
+          succs := succs ++ [arm]
+        link id succs
+        return id
       | some (.reg _) =>
         let blk ← blockAt p loc
         let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term
@@ -487,16 +514,18 @@ private def replay (source : MonoProgram) (p : Program) :
       match kont with
       | .direct (some (resumeId, dst)) =>
         let rep ← requireSome "missing replay return value" (vars.lookup? v)
+        let (resumeLoc, resumeRep) := (joinedResume p loc rep).getD (loc, rep)
         modify fun st => { st with nodes := st.nodes.modify resumeId fun n =>
-          { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) } }
+          { n with irLoc := resumeLoc, varMap := (dst, resumeRep) :: n.varMap.filter (fun q => q.1 != dst) } }
         let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
         return id
       | .loop site _ =>
         if let some (resumeId, dst) := site then
           let rep ← requireSome "missing replay loop return" (vars.lookup? v)
+          let (resumeLoc, resumeRep) := (joinedResume p loc rep).getD (loc, rep)
           modify fun st => { st with nodes := st.nodes.modify resumeId fun n =>
-            { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) } }
+            { n with irLoc := resumeLoc, varMap := (dst, resumeRep) :: n.varMap.filter (fun q => q.1 != dst) } }
         node code loc vars .inline kont jpMap depth reuse
       | _ =>
         let rule := if loc.helperLabel?.isSome then

@@ -213,6 +213,7 @@ theorem checkHelperCall_sound : RuleSound checkHelperCall := by
             exact ⟨.erased, by simp [symbolicEnv, hvp, value], True.intro⟩
           | constScalar => simp [hr] at hvp
           | constNat => simp [hr] at hvp
+          | joinedStep => simp [hr] at hvp
           | ctorTag => simp [hr] at hvp
         · rw [hj]
           exact JpEnvRel.nil _ _ _

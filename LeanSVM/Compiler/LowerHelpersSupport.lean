@@ -138,7 +138,8 @@ theorem matches_mem (st : IRState) (m : UInt64 → UInt8) (rep : VarRep) :
   all_goals intros
   all_goals rename_i v h
   all_goals cases v
-  all_goals simp_all [VarRep.Matches, VarRep.MatchesList]
+  all_goals simp_all [VarRep.Matches, VarRep.MatchesList, IRState.setMem]
+  all_goals rfl
 
 theorem jp_mem {ctx : LowerCtx} {roots} {jps} {st : IRState}
     (h : JpEnvRel ctx roots jps st) (m : UInt64 → UInt8) : JpEnvRel ctx roots jps (st.setMem m) := by
@@ -153,3 +154,5 @@ theorem jp_mem {ctx : LowerCtx} {roots} {jps} {st : IRState}
     exact ⟨v, hv, matches_mem _ m p.2 v hr⟩
 
 end LeanSVM.Compiler.LowerHelpers.Support
+
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerHelpers.Support."

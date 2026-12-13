@@ -150,6 +150,7 @@ theorem saved_sound {ctx : LowerCtx} {n : LowerNode} {ic : IRCursor}
   | constScalar w => exact stable_sound (r := .constScalar w) h hm c.st
   | constNat w => exact stable_sound (r := .constNat w) h hm c.st
   | erased => exact stable_sound (r := .erased) h hm c.st
+  | joinedStep _ _ => contradiction
   | ctorTag tag fs => contradiction
 
 def checkUnique (m : VarMap) : Bool :=
@@ -644,6 +645,7 @@ theorem checkTailParams_getElem {cm sm : VarMap} {ps : List MonoVar}
               | constScalar a2 => simp [hl] at h
               | constNat a2 => simp [hl] at h
               | erased => simp [hl] at h
+              | joinedStep _ _ => simp [hl] at h
               | ctorTag a2 a3 => simp [hl] at h
           | succ i =>
             simp only [List.getElem?_cons_succ] at hpi hai hphi hii
@@ -1367,28 +1369,178 @@ theorem unwind_sound {ctx : LowerCtx} {n : LowerNode} {i : InlineSite} {ds : Lis
             exact JpEnvRel.nil _ _ _
     next => contradiction
 
+/-- A constructor return materializes its tag and joins the caller's two block parameters. -/
+def checkJoinedStepReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.kont, n.srcCode with
+  | .direct (some (j, dst)), .ret v => Id.run do
+    let some t := ctx.cert.nodes[j]? | return false
+    let some (.ctorTag tag [.reg payload, .erased]) := n.varMap.lookup? v | return false
+    let some (.joinedStep tagReg payloadReg) := t.varMap.lookup? dst | return false
+    let some f := n.irLoc.func? ctx.target | return false
+    let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
+    let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
+    let .jmp target args := b.term | return false
+    let some tb := findBlock? f.blocks.toList target | return false
+    return decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
+      imm = (if tag = 0 then 0 else 1) ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
+      args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
+      t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
+      ∀ p ∈ t.varMap, p.1 = dst → p.2 = .joinedStep tagReg payloadReg)
+  | _, _ => false
+
+/-- Executing the tag materialization and parallel join preserves the exact source constructor. -/
+theorem joinedStep_match (st : IRState) (tag : Nat) (tr payload tagReg payloadReg : VReg)
+    (htag : tag = 0 ∨ tag = 1) (hne : tr ≠ payload) (hregs : tagReg ≠ payloadReg)
+    {v : MonoVal} (hm : (VarRep.ctorTag tag [.reg payload, .erased]).Matches st v) :
+    (VarRep.joinedStep tagReg payloadReg).Matches
+      (bindBlockParams #[tagReg, payloadReg] #[tr, payload]
+        (st.setVReg tr (if tag = 0 then 0 else 1))) v := by
+  cases v
+  all_goals try contradiction
+  next t fs =>
+    obtain ⟨rfl, hfields⟩ := hm
+    cases fs with
+    | nil => contradiction
+    | cons a fs =>
+      cases fs with
+      | nil => simp [VarRep.MatchesList] at hfields
+      | cons b fs =>
+        cases fs with
+        | cons _ _ => simp [VarRep.MatchesList] at hfields
+        | nil =>
+          obtain ⟨ha, hb, _⟩ := hfields
+          cases a
+          all_goals try contradiction
+          next w =>
+            cases b
+            all_goals try contradiction
+            next =>
+              change st.vregs payload = w at ha
+              subst w
+              rcases htag with rfl | rfl
+              all_goals simp [VarRep.Matches, LowerProofs.bindBlockParams, bindParallelVals,
+                IRState.setVReg, Ne.symm hne, hregs]
+
+theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
+  intro ctx n h
+  unfold checkJoinedStepReturn at h
+  split at h
+  next j dst v hmode hcode =>
+    dsimp only [Id.run, Bind.bind, Pure.pure] at h
+    split at h
+    all_goals try contradiction
+    rename_i t ht
+    split at h
+    all_goals try contradiction
+    rename_i tag payload hr
+    split at h
+    all_goals try contradiction
+    rename_i tagReg payloadReg hdstrep
+    split at h
+    all_goals try contradiction
+    rename_i f hf0
+    split at h
+    all_goals try contradiction
+    rename_i b hb0
+    split at h
+    all_goals try contradiction
+    rename_i tr imm hss
+    split at h
+    all_goals try contradiction
+    rename_i target args hterm
+    split at h
+    all_goals try contradiction
+    rename_i tb htb
+    obtain ⟨hj, htag, rfl, hne, hregs, rfl, hparams, hloc, hdst⟩ := of_decide_eq_true h
+    intro ks x ms ic cs hrel
+    obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+      hmem, hen, hsp, hro, hv, hjp⟩ := hrel
+    have hff : ic.func = f := Option.some.inj (hf.symm.trans hf0)
+    have hbb : blk = b := by
+      apply Option.some.inj
+      rw [hff, hb] at hblk
+      exact hblk.symm.trans hb0
+    subst blk
+    have hstmts' : ic.stmts = [.constImm tr (if tag = 0 then 0 else 1)] := hstmts.trans hss
+    let mid := { ic with stmts := [], st := ic.st.setVReg tr (if tag = 0 then 0 else 1) }
+    have hfirst : IRStep ctx.target ic mid := by
+      exact IRStep.plain hstmts' rfl rfl
+    have hfind : findBlock? ic.func.blocks.toList target = some tb := by
+      rw [hff]
+      exact htb
+    let out : IRCursor :=
+      { mid with
+        bid := target
+        stmts := tb.stmts.toList
+        st := LowerProofs.bindBlockParams tb.params #[tr, payload] mid.st }
+    have hsecond : IRStep ctx.target mid out := by
+      apply IRStep.jump (c := mid) (blk := b) (tb := tb) (args := #[tr, payload]) rfl hblk
+        (by simp [hterm, evalIRTerm]) hfind
+      simp [hparams]
+    have hseg : IRSegs ctx.target ic out := (IRSegs.single hfirst).trans (IRSegs.single hsecond)
+    rw [hmode] at hk
+    cases hk with
+    | inline ht' hbody htjp hdepth hsave hrest =>
+      cases Option.some.inj (ht.symm.trans ht')
+      subst ms
+      rw [hc, hcode]
+      refine ⟨?_, ?_⟩
+      · intro y hy
+        cases hy
+      · intro code' env' k' mc' hs
+        cases hs with
+        | retFrame hx =>
+          refine ⟨j, hj, t, ks, out, cs, ht, StackSegs.of_segs hseg cs, ?_⟩
+          refine ⟨_, _, _, _, rfl, hbody.symm, ?_, hdepth, ?_, ?_, ⟨tb, hfind, ?_⟩,
+            ?_, hen, ?_, ?_, ?_, ?_⟩
+          · exact hrest.transport (.of_segs hseg)
+          · rw [hloc]
+            exact hf
+          · rw [hloc]
+          · rw [hloc]
+            rfl
+          · simpa [out, mid, LowerProofs.bindBlockParams, bindParallelVals_mem, IRState.setVReg] using hmem
+          · simpa [out, mid, LowerProofs.bindBlockParams,
+              LowerProofs.bindParallelVals_stackPtr, IRState.setVReg] using hsp
+          · simpa [out, mid, LowerProofs.bindBlockParams, bindParallelVals, IRState.setVReg, hparams] using hro
+          · intro p hp
+            by_cases he : p.1 = dst
+            · obtain ⟨val, hval, hm⟩ := hv _ (lookup_mem hr)
+              refine ⟨val, by simpa [MonoEnv.bind, he] using hx.symm.trans hval, ?_⟩
+              rw [hdst p hp he]
+              simpa only [out, mid, hparams] using joinedStep_match ic.st tag tr payload tagReg payloadReg
+                htag hne hregs hm
+            · obtain ⟨val, hval, hm⟩ := hsave p hp he
+              exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (.of_segs hseg)⟩
+          · rw [htjp]
+            exact JpEnvRel.nil _ _ _
+  next => contradiction
+
 def checkBase (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkDirect ctx n || LowerReturn.checkReturn ctx {n with rule := .ret} ||
+  checkJoinedStepReturn ctx n || checkDirect ctx n || LowerReturn.checkReturn ctx {n with rule := .ret} ||
     LowerHelpers.checkHelperReturn ctx {n with rule := .helperRet}
 
 theorem checkBase_sound : RuleSound checkBase := by
   intro ctx n h
   simp only [checkBase, Bool.or_eq_true] at h
-  rcases h with (h | h) | h
+  rcases h with ((h | h) | h) | h
+  · exact checkJoinedStepReturn_sound _ _ h
   · exact checkDirect_sound _ _ h
   · exact LowerReturn.checkReturn_sound _ {n with rule := .ret} h
   · exact LowerHelpers.checkHelperReturn_sound _ {n with rule := .helperRet} h
 
 def checkInlineRet (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .inline && match n.kont with
-  | .direct _ => checkDirect ctx n
+  | .direct _ => checkJoinedStepReturn ctx n || checkDirect ctx n
   | .loop i ds => checkUnwind ctx n ds && checkBase ctx {n with kont := .direct i}
 
 theorem checkInlineRet_sound : RuleSound checkInlineRet := by
   intro ctx n h
   obtain ⟨_, h⟩ := Bool.and_eq_true_iff.mp h
   split at h
-  · exact checkDirect_sound _ _ h
+  · obtain h | h := Bool.or_eq_true_iff.mp h
+    · exact checkJoinedStepReturn_sound _ _ h
+    · exact checkDirect_sound _ _ h
   next i ds he =>
     obtain ⟨hu, hb⟩ := Bool.and_eq_true_iff.mp h
     exact unwind_sound he hu (checkBase_sound _ _ hb)
@@ -1674,3 +1826,5 @@ end LeanSVM.Compiler.LowerInline
 #print axioms LeanSVM.Compiler.LowerInline.inlineLoop_preserves_suspended_caller
 
 #print axioms LeanSVM.Compiler.LowerInline.checkJumpValue_sound
+
+#print axioms LeanSVM.Compiler.LowerInline.checkJoinedStepReturn_sound
