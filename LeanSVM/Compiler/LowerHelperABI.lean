@@ -2165,7 +2165,7 @@ def checkPayloadReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
   (List.range ctx.cert.nodes.size).all (n.succs.contains ·) &&
   (taggedReturn? ctx n).isSome
 
-private theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
+theorem scalar_ctor_matches {st : IRState} {t : Nat} {r : VReg} {val : MonoVal}
     (h : VarRep.Matches st (.ctorTag t [.reg r, .erased]) val) :
     ∃ v, val = .ctor t [.scalar v, .erased] ∧ st.vregs r = v := by
   cases val with

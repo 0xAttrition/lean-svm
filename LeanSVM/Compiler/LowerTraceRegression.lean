@@ -722,9 +722,115 @@ theorem evil_split_wrong_target_rejected :
 theorem evil_split_wrong_literal_rejected :
     evilSplitRejected (evilSplitMutation (.jmp 8 #[]) #[] 2) = true := by decide +kernel
 
+namespace Step95
+
+/-- The outlined cursor helper returns an actual successful step with erased state. -/
+def advanceCode : MonoCode :=
+  .letBind 2 (.atom (.lit (.uint64 8)))
+    (.letBind 3 (.app `UInt64.add [.var 0, .var 2])
+      (.letBind 4 (.ctor 0 [.var 3, .var 1]) (.ret 4)))
+
+def skipAgain : MonoCode :=
+  .letBind 5 (.app `advance [.var 0, .var 2])
+    (.cases 5 [(0, [6, 7],
+      .letBind 10 (.atom (.lit (.uint64 1)))
+        (.letBind 11 (.app `UInt64.sub [.var 1, .var 10])
+          (.letBind 9 (.app `LeanSVM.Input.skipAccounts [.var 6, .var 11, .var 7]) (.ret 9))))] none)
+
+def skipCode : MonoCode :=
+  .letBind 3 (.atom (.lit (.uint64 0)))
+    (.letBind 4 (.app `UInt64.decEq [.var 1, .var 3])
+      (.cases 4 [(0, [], skipAgain), (1, [], skipDone)] none))
+
+/-- Include the production load and comparison following fn_1_'s scalarized result. -/
+def dispatchResume : MonoCode :=
+  .letBind 12 (.app `LeanSVM.rawLoadU64 [.var 8, .var 9])
+    (.cases 12 [(0, [13, 14],
+      .letBind 15 (.atom (.lit (.uint64 1)))
+        (.letBind 16 (.app `UInt64.decLe [.var 15, .var 13])
+          (.cases 16 [(0, [], .ret 8), (1, [], .ret 8)] none)))] none)
+
+def governanceCode : MonoCode :=
+  .letBind 2 (.app `LeanSVM.rawLoadU64 [.var 0, .var 1])
+    (.cases 2 [(0, [3, 4],
+      .letBind 5 (.atom (.lit (.uint64 8)))
+        (.letBind 6 (.app `UInt64.add [.var 0, .var 5])
+          (.letBind 7 (.app `LeanSVM.Input.skipAccounts [.var 6, .var 3, .var 4])
+            (.cases 7 [(0, [8, 9], dispatchResume), (1, [10, 11], .ret 10)] none))))] none)
+
+def governanceSource : MonoProgram :=
+  ⟨`governanceEntry, [
+    ⟨`governanceEntry, [0], .letBind 1
+      (.app `Percolator.GovernanceModule.dispatch [.var 0, .erased]) (.ret 1)⟩,
+    ⟨`Percolator.GovernanceModule.dispatch, [0, 1], governanceCode⟩,
+    ⟨`LeanSVM.Input.skipAccounts, [0, 1, 2], skipCode⟩,
+    ⟨`advance, [0, 1], advanceCode⟩]⟩
+
+def governanceTarget : Program := LowerTraceRegression.governanceTarget
+
+open Lean Elab Term in
+elab "governance_step95_evidence" : term => do
+  match LowerTrace.emitRaw governanceSource.entry governanceTarget governanceSource [] with
+  | .error msg => throwError "Governance Step 95 replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def governanceEvidence : LowerEvidence := governance_step95_evidence
+
+theorem governance_replay :
+    LowerTrace.emitRaw governanceSource.entry governanceTarget governanceSource [] =
+      .ok governanceEvidence := by
+  kernel_refl_before
+
+theorem governance_abi :
+    LowerABIEndToEnd.validateLowerProgramABI governanceSource [] governanceTarget
+      governanceEvidence.lowerCert = true := by
+  decide +kernel
+
+/-- Change the actual constructed return to an error while retaining the caller's ok resume. -/
+def failingAdvanceCode : MonoCode :=
+  .letBind 2 (.atom (.lit (.uint64 8)))
+    (.letBind 3 (.app `UInt64.add [.var 0, .var 2])
+      (.letBind 4 (.ctor 1 [.var 3, .var 1]) (.ret 4)))
+
+def failingSource : MonoProgram :=
+  { governanceSource with decls := governanceSource.decls.map fun d =>
+      if d.name == `advance then { d with body := failingAdvanceCode } else d }
+
+def errorCode : MonoCode → MonoCode
+  | .letBind dst rhs body =>
+    let rhs := match rhs with
+      | .ctor 0 args => MonoRhs.ctor 1 args
+      | other => other
+    .letBind dst rhs (errorCode body)
+  | other => other
+
+def errorReturn (n : LowerNode) : LowerNode :=
+  if n.irLoc.helperLabel? == some "fn_2_" then
+    { n with
+      srcCode := errorCode n.srcCode
+      varMap := n.varMap.map fun q =>
+        if q.1 == 4 then (4, .ctorTag 1 [.reg 2, .erased]) else q }
+  else n
+
+def failingCertificate : LowerCert :=
+  { governanceEvidence.lowerCert with nodes := governanceEvidence.lowerCert.nodes.map errorReturn }
+
+theorem error_return_cannot_be_scalarized :
+    failingCertificate.nodes.toList.any (fun n =>
+      n.irLoc.helperLabel? == some "fn_2_" && n.srcCode == .ret 4 &&
+        !LowerABIEndToEnd.checkScalarizedOkReturn
+          ⟨failingSource, [], governanceTarget, failingCertificate⟩ n) = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI failingSource [] governanceTarget failingCertificate = false := by
+  decide +kernel
+
+end Step95
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.evil_actual_replay_closes_bb8_bb1
 #print axioms LeanSVM.Compiler.LowerTraceRegression.evil_closed_actual_replay_and_abi
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step95.governance_abi
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step95.error_return_cannot_be_scalarized

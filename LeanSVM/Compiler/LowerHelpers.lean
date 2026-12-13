@@ -25,6 +25,21 @@ instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) :
     Decidable (resumeSafe ctx n s dst rd) := by
   unfold resumeSafe
   infer_instance
+/- Scalarized successful steps retain their erased state field. -/
+def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) : Prop :=
+  s.srcCode = (match n.srcCode with | .letBind _ _ b => b | c => c) ∧
+  s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 } ∧
+  (s.callDepth? = none ∨ s.callDepth? = n.callDepth?) ∧
+  (∀ q ∈ s.jpMap, q ∈ n.jpMap) ∧
+  (∃ p ∈ s.varMap, p.1 = dst) ∧
+  (∀ p ∈ s.varMap, if p.1 = dst then ∃ r, rd = some r ∧ p.2 = .ctorTag 0 [.reg r, .erased] else p ∈ n.varMap) ∧
+  (∀ r ∈ rd.toList,
+    (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
+
+instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) :
+    Decidable (scalarizedOkResumeSafe ctx n s dst rd) := by
+  unfold scalarizedOkResumeSafe
+  infer_instance
 /-- Exact declaration-to-label binding, positional scalar arguments, erased parameters,
     and both graph successors are checked using only finite syntax. -/
 def checkHelperCall (ctx : LowerCtx) (n : LowerNode) : Bool :=

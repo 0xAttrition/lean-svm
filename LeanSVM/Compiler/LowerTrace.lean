@@ -177,6 +177,19 @@ private def taggedHelper (hf : Func) (ptr : VReg) (extra : Nat) : Bool :=
         | _ => false
       | _ => true)
 
+/-- Replay may propose a scalarized success only when every exposed helper return is successful.
+    The independent return checker still checks each constructor against its source node. -/
+private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Bool :=
+  let returns := nodes.toList.filter fun n =>
+    n.irLoc.helperLabel? == some label && match n.srcCode with
+    | .ret _ => true
+    | _ => false
+  !returns.isEmpty && returns.all fun n => match n.srcCode with
+    | .ret v => match n.varMap.lookup? v with
+      | some (.ctorTag 0 [.reg _, .erased]) => true
+      | _ => false
+    | _ => false
+
 /-- Recognize both the callee's hidden-slot ABI and the caller's exact error-word reload. -/
 private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
     (call : LowerHelperABI.CallSyntax) (pack : LowerHelperABI.Pack) (hf : Func) (ptr : VReg) : Bool := Id.run do
@@ -323,8 +336,10 @@ private def replay (source : MonoProgram) (p : Program) :
                 (.direct none) (depth.map (· + 1)) none
               modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
               let rd ← requireSome "replay scalar helper destination" rd
+              let result := if scalarizedOkHelper (← get).nodes lbl then
+                  VarRep.ctorTag 0 [.reg rd, .erased] else .reg rd
               let resume ← replay source p fuel body (advance loc 1)
-                ((dst, .reg rd) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
+                ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
               link id [callee, resume]
               return id
             if body != .ret dst && !(recursiveDests decl).isEmpty then
