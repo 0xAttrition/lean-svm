@@ -22,7 +22,12 @@
 
   Zero extra axioms (`Lean.MetaM` metaprogramming utility only; never used in proofs).
 -/
-import Lean
+module
+
+public import Lean
+import all Lean.Util.CollectAxioms
+
+public section
 
 namespace LeanSVM.Verify.Hygiene
 
@@ -350,32 +355,89 @@ private partial def vacuityIssues (thmName : Name) (e : Expr) : MetaM (Array Str
 private def scanStatement (thmName : Name) (e : Expr) : MetaM (Array String) := do
   return (← vacuityIssues thmName e) ++ (← scanExpr thmName e)
 
-/-- Audit every `thmInfo` constant (public AND private) whose user name starts with `nsPrefix`
-    for vacuous/unused existentials AND non-standard axioms (outside `[propext, Classical.choice, Quot.sound]`).
-    Throws an error if any violation is found. -/
-def auditNamespace (nsPrefix : String) (allowEmpty : Bool := false) : MetaM Unit := do
-  let env ← getEnv
+/-- Walk exactly the declaration dependencies used by `Lean.collectAxioms`.
+    Commit visited constants only after the whole reachable graph passes. In particular,
+    an inductive/constructor cycle cannot publish a clean entry before a back edge is checked. -/
+private def auditAxioms (env : Environment) (root : Name) (clean : Std.HashSet Name) :
+    List Name × Std.HashSet Name := Id.run do
   let allowed : Std.HashSet Name := Std.HashSet.ofList [`propext, `Classical.choice, `Quot.sound]
-  let mut checked : Nat := 0
-  let mut issues : Array String := #[]
-  for (n, info) in env.constants.fold (init := #[]) (fun acc n info => acc.push (n, info)) do
-    let userName := (Lean.privateToUserName? n).getD n
-    if userName.toString.startsWith nsPrefix then
-      if let .thmInfo val := info then
-        checked := checked + 1
-        let extra := (← collectAxioms n).toList.filter (!allowed.contains ·)
-        if !extra.isEmpty then
-          issues := issues.push s!"{n}: DISALLOWED AXIOMS {extra}"
-        -- Fresh heartbeat budget per theorem: the audit is cumulative over thousands of theorems.
-        let hb ← IO.getNumHeartbeats
-        let w ← withTheReader Core.Context (fun c => { c with initHeartbeats := hb })
-          (scanStatement userName val.type)
-        issues := issues ++ w
-  if checked == 0 && !allowEmpty then
-    throwError s!"Statement hygiene audit: 0 theorems matched prefix `{nsPrefix}` (stale/empty namespace? pass allowEmpty := true to silence)."
-  if !issues.isEmpty then
-    throwError ("Statement hygiene / axiom audit FAILED:\n" ++ String.intercalate "\n" issues.toList)
-  IO.println s!"[Hygiene & Axiom Audit PASSED] {checked} theorems under `{nsPrefix}`: 0 unconstrained existentials, strictly [propext, Classical.choice, Quot.sound]."
+  let mut pending := #[root]
+  let mut visited : Std.HashSet Name := {}
+  let mut extra : NameSet := {}
+  while !pending.isEmpty do
+    let c := pending.back!
+    pending := pending.pop
+    if clean.contains c || visited.contains c then continue
+    visited := visited.insert c
+    if let some axs := (exportedAxiomsExt.getState (asyncMode := .mainOnly) env).find? env c then
+      for ax in axs do
+        if !allowed.contains ax then extra := extra.insert ax
+      continue
+    let mut exprs : Array Expr := #[]
+    match env.checked.get.find? c with
+    | some (.axiomInfo v) =>
+      if !allowed.contains c then extra := extra.insert c
+      exprs := #[v.type]
+    | some (.defnInfo v) => exprs := #[v.type, v.value]
+    | some (.thmInfo v) => exprs := #[v.type, v.value]
+    | some (.opaqueInfo v) => exprs := #[v.type, v.value]
+    | some (.quotInfo _) => pure ()
+    | some (.inductInfo v) =>
+      exprs := #[v.type]
+      pending := pending ++ v.ctors.toArray
+    | some (.ctorInfo v) => exprs := #[v.type]
+    | some (.recInfo v) => exprs := #[v.type]
+    | none => pure ()
+    for e in exprs do
+      pending := pending ++ e.getUsedConstants
+  let disallowed := (extra.toArray.qsort Name.lt).toList
+  let clean := if disallowed.isEmpty then visited.fold (fun acc c => acc.insert c) clean else clean
+  return (disallowed, clean)
+
+/-- Audit all prefixes with one environment fold and one shared clean dependency cache.
+    Prefix order, overlapping prefixes, private user names, and diagnostics follow `auditNamespace`. -/
+def auditNamespaces (prefixes : List String) (allowEmpty : Bool := false) : MetaM Unit := do
+  let env := (← getEnv).setExporting false
+  let prefixes := prefixes.toArray
+  let buckets := env.constants.fold
+    (init := Array.replicate prefixes.size (#[] : Array (Name × Name × Expr))) fun buckets n info => Id.run do
+      let .thmInfo val := info | return buckets
+      let userName := (Lean.privateToUserName? n).getD n
+      let userString := userName.toString
+      let mut buckets := buckets
+      for i in [:prefixes.size] do
+        if userString.startsWith prefixes[i]! then
+          buckets := buckets.modify i (·.push (n, userName, val.type))
+      return buckets
+  let mut clean : Std.HashSet Name := {}
+  for i in [:prefixes.size] do
+    let nsPrefix := prefixes[i]!
+    let bucket := buckets[i]!
+    let checked := bucket.size
+    let mut issues : Array String := #[]
+    for (n, userName, type) in bucket do
+      let (extra, nextClean) := auditAxioms env n clean
+      clean := nextClean
+      if !extra.isEmpty then
+        issues := issues.push s!"{n}: DISALLOWED AXIOMS {extra}"
+      -- Fresh heartbeat budget per theorem: the audit is cumulative over thousands of theorems.
+      let hb ← IO.getNumHeartbeats
+      let w ← withTheReader Core.Context (fun c => { c with initHeartbeats := hb })
+        (scanStatement userName type)
+      issues := issues ++ w
+    if checked == 0 && !allowEmpty then
+      throwError (s!"Statement hygiene audit: 0 theorems matched prefix `{nsPrefix}` " ++
+        "(stale/empty namespace? pass allowEmpty := true to silence).")
+    if !issues.isEmpty then
+      throwError ("Statement hygiene / axiom audit FAILED:\n" ++ String.intercalate "\n" issues.toList)
+    IO.println (s!"[Hygiene & Axiom Audit PASSED] {checked} theorems under `{nsPrefix}`: " ++
+      "0 unconstrained existentials, strictly [propext, Classical.choice, Quot.sound].")
+
+/-- Audit every `thmInfo` constant (public AND private) whose user name starts with `nsPrefix`
+    for vacuous/unused existentials AND non-standard axioms (outside the three standard axioms).
+    Throws an error if any violation is found. -/
+def auditNamespace (nsPrefix : String) (allowEmpty : Bool := false) : MetaM Unit :=
+  auditNamespaces [nsPrefix] allowEmpty
 
 /-! ### 2. Witness-Structure Field-Linkage Audit (`auditRecordLinkage` & `auditWitnessStructures`) -/
 
@@ -704,10 +766,81 @@ private def expectAccepted (label : String) (stx : Syntax) : TermElabM Unit := d
     (← `(∀ n : Nat, ∃ xs : List Nat, xs.length = n ∧ ∀ y ∈ xs, y = 0))
 
 #eval show CommandElabM Unit from liftTermElabM do
-  let r ← try auditNamespace "LeanSVM.Verify.Hygiene.NoSuchNamespace."; pure false
+  let r ← try
+      auditNamespace "LeanSVM.Verify.Hygiene.NoSuchNamespace."
+      pure false
     catch _ => pure true
   unless r do throwError "auditNamespace must reject an empty namespace prefix"
   auditNamespace "LeanSVM.Verify.Hygiene.NoSuchNamespace." (allowEmpty := true)
+
+-- Negative fixtures live only in a temporary environment, so they cannot pollute downstream audits.
+#eval show CommandElabM Unit from liftTermElabM do
+  withoutModifyingEnv do
+    let base := `LeanSVM.Verify.Hygiene.BatchTest
+    let zero := mkNatLit 0
+    let eq ← mkEq zero zero
+    let refl ← mkEqRefl zero
+    let addTheorem (name : Name) (type value : Expr) : MetaM Unit :=
+      addDecl (.thmDecl { name, levelParams := [], type, value })
+    addTheorem (base ++ `Clean.first) eq refl
+    addTheorem (base ++ `Clean.second) eq (.const (base ++ `Clean.first) [])
+    for name in [``Nat.add_comm, ``Classical.em] do
+      addTheorem (base ++ name) (← getConstInfo name).type (mkConst name)
+    let messages := (← getThe Core.State).messages
+    withOptions (Elab.async.set · false) do
+      addTheorem (base ++ `BadAxiom.first) eq
+        (mkApp2 (.const ``sorryAx [Level.zero]) eq (.const ``Bool.true []))
+    -- Discard the expected warning from constructing the deliberately contaminated fixture.
+    modifyThe Core.State fun s => { s with messages }
+    addTheorem (base ++ `BadAxiom.second) eq (.const (base ++ `BadAxiom.first) [])
+    let existsType ← elabTerm (← `(∃ x : Nat, x ≠ 0)) none
+    let existsValue ← elabTerm (← `(Exists.intro 1 (Nat.noConfusion))) (some existsType)
+    synthesizeSyntheticMVarsNoPostponing
+    addTheorem (base ++ `Unconstrained.witness)
+      (← instantiateMVars existsType) (← instantiateMVars existsValue)
+    let expectFailure (nsPrefix detail : String) : MetaM Unit := do
+      let failure ← try
+          auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Clean.", nsPrefix]
+          pure none
+        catch e => pure (some (← e.toMessageData.toString))
+      let some message := failure | throwError "auditNamespaces accepted {nsPrefix}"
+      unless (message.splitOn detail).length > 1 do
+        throwError "auditNamespaces: expected {detail}, got {message}"
+    expectFailure "LeanSVM.Verify.Hygiene.BatchTest.BadAxiom." "DISALLOWED AXIOMS [sorryAx]"
+    expectFailure "LeanSVM.Verify.Hygiene.BatchTest.Unconstrained." "UNCONSTRAINED existential"
+    expectFailure "LeanSVM.Verify.Hygiene.BatchTest.Empty." "0 theorems matched prefix"
+    auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Clean.",
+      "LeanSVM.Verify.Hygiene.BatchTest.Clean.first", "LeanSVM.Verify.Hygiene.BatchTest.Clean."]
+    auditNamespaces ["LeanSVM.Verify.Hygiene.BatchTest.Empty."] (allowEmpty := true)
+    let custom := base ++ `custom
+    addDecl (.axiomDecl { name := custom, levelParams := [], type := eq, isUnsafe := false })
+    let cycle := base ++ `Cycle
+    let first := cycle ++ `first
+    let second := cycle ++ `second
+    let customEq ← mkEq (mkConst custom) (mkConst custom)
+    let secondType ← mkArrow customEq (mkConst cycle)
+    addDecl (.inductDecl [] 0 [{ name := cycle, type := mkSort Level.zero, ctors := [
+      { name := first, type := mkConst cycle },
+      { name := second, type := secondType }] }] false)
+    let env := (← getEnv).setExporting false
+    let (_, clean) := auditAxioms env (base ++ `Clean.second) {}
+    unless clean.contains (base ++ `Clean.first) && clean.contains (base ++ `Clean.second) do
+      throwError "auditNamespaces failed to cache clean dependencies"
+    let (bad, afterBad) := auditAxioms env (base ++ `BadAxiom.second) clean
+    unless bad == [``sorryAx] && !afterBad.contains (base ++ `BadAxiom.first) &&
+        !afterBad.contains (base ++ `BadAxiom.second) do
+      throwError "auditNamespaces cached a forbidden dependency"
+    let (cycleBad, afterCycle) := auditAxioms env cycle clean
+    let (firstBad, _) := auditAxioms env first afterCycle
+    unless cycleBad == [custom] && firstBad == [custom] && !afterCycle.contains first do
+      throwError "auditNamespaces cached a cycle before checking all its constructors"
+    for name in [base ++ `Clean.second, base ++ `BadAxiom.second, cycle, first, ``Nat.rec, ``Quot.sound,
+        ``Nat.add_comm, ``Classical.em, base ++ ``Nat.add_comm, base ++ ``Classical.em] do
+      let (actual, _) := auditAxioms env name clean
+      let expected := (← collectAxioms name).toList.filter fun ax =>
+        !([`propext, `Classical.choice, `Quot.sound].contains ax)
+      unless actual == expected do
+        throwError "auditNamespaces axiom traversal differs on {name}: {actual} vs {expected}"
 
 end Tests
 
