@@ -93,8 +93,15 @@ private structure ReplayKey where
 private structure ReplayState where
   nodes : Array LowerNode := #[]
   memo : List (ReplayKey × Nat) := []
+  helpers : Array HelperBinding := #[]
 
 private abbrev ReplayM := StateT ReplayState (Except String)
+
+/-- A speculative rule restores every replay component when its continuation fails. -/
+private def attemptReplay (action : ReplayM α) : ReplayM (Option α) := fun st =>
+  match action.run st with
+  | .ok (result, next) => .ok (some result, next)
+  | .error _ => .ok (none, st)
 
 /-- Each unsuccessful block choice rolls back both reservations and memo entries. -/
 private def chooseBlock (attempt : Block → ReplayM Nat) : List Block → ReplayM Nat
@@ -105,7 +112,7 @@ private def chooseBlock (attempt : Block → ReplayM Nat) : List Block → Repla
     | .error _ => (chooseBlock attempt bs).run st
 
 private def context (source : MonoProgram) (p : Program) : ReplayM LowerCtx := do
-  return ⟨source, [], p, ⟨(← get).nodes, 0, #[]⟩⟩
+  return ⟨source, [], p, ⟨(← get).nodes, 0, (← get).helpers⟩⟩
 
 private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule)
     (kont : KontMode) (jpMap : List (MonoVar × Nat)) (depth : Option Nat)
@@ -117,6 +124,42 @@ private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRu
 
 private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
   modify fun st => { st with nodes := st.nodes.modify id (fun n => { n with succs }) }
+
+/-- Trivial tail destinations are finite even when their dynamic call stack is unbounded. -/
+private def tailSites : Nat → MonoCode → List (Lean.Name × MonoVar)
+  | 0, _ => []
+  | fuel + 1, .letBind dst rhs body =>
+    let here := match rhs, body with
+      | .app fn _, .ret v => if v == dst then [(fn, dst)] else []
+      | _, _ => []
+    here ++ tailSites fuel body
+  | fuel + 1, .cases _ alts dflt =>
+    alts.flatMap (fun a => tailSites fuel a.2.2) ++ dflt.toList.flatMap (tailSites fuel)
+  | fuel + 1, .jp _ _ jb body => tailSites fuel jb ++ tailSites fuel body
+  | _ + 1, _ => []
+
+private def loopMode (source : MonoProgram) (site : InlineSite) : KontMode :=
+  if source.decls.any (fun d => (tailSites 512 d.body).any (fun q => q.1 == d.name)) then
+    .loop site ((source.decls.flatMap fun d => (tailSites 512 d.body).map (·.2)).eraseDups)
+  else .direct site
+
+/-- Expand finite loop-unwind alternatives after replay. Helper returns cover the final graph
+    because the saved hardware frame selects their actual successor dynamically. -/
+private def finish (st : ReplayState) : ReplayState := Id.run do
+  let mut nodes := st.nodes
+  for n in st.nodes do
+    if let .loop _ ds := n.kont then
+      if let .ret v := n.srcCode then
+        if let some rep := n.varMap.lookup? v then
+          let ids := (List.range ds.length).map (nodes.size + ·)
+          let succs := n.kont.site.toList.map (·.1) ++ ids
+          nodes := nodes.modify n.id (fun q => { q with succs })
+          for d in ds do
+            nodes := nodes.push
+              { n with id := nodes.size, srcCode := .ret d, varMap := [(d, rep)], jpMap := [], succs := succs }
+  let size := nodes.size
+  return { st with nodes := nodes.map fun n =>
+    if n.rule == .helperRet then { n with succs := List.range size } else n }
 
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
@@ -141,6 +184,39 @@ private def replay (source : MonoProgram) (p : Program) :
         if !LowerExtract.modeledPrimitive fn then
           if let some decl := findDecl source fn then
             if decl.params.length != args.length then throw "replay inline arity"
+            let blk ← blockAt p loc
+            if let some (.call rd lbl regs) := blk.stmts[loc.stmtIdx]? then
+              let hf ← requireSome "missing replay helper" (ProgramRefinement.findHelper? p.helpers.toList lbl)
+              let rs ← requireSome "replay helper arguments"
+                (LowerHelpers.Support.argumentReps vars args regs.toList)
+              let sm ← requireSome "replay helper parameters" (LowerHelpers.Support.bindReps [] decl.params rs)
+              let live := sm.reverse.filter (fun q => q.2 != .erased)
+              if live.length != hf.params.size then throw "replay helper parameter arity"
+              let cm := sm.filter (fun q => q.2 == .erased) ++
+                (live.zip hf.params.toList).map (fun (q, r) => (q.1, VarRep.reg r))
+              let id ← node code loc vars .helperCall kont jpMap depth reuse
+              let callee ← replay source p fuel decl.body ⟨some lbl, 0, 0⟩ cm []
+                (.direct none) (depth.map (· + 1)) none
+              modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
+              let rd ← requireSome "replay scalar helper destination" rd
+              let resume ← replay source p fuel body (advance loc 1)
+                ((dst, .reg rd) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
+              link id [callee, resume]
+              return id
+            if body == .ret dst then
+              if let .loop _ _ := kont then
+                if let .jmp tgt irArgs := blk.term then
+                  if loc.stmtIdx == blk.stmts.size then
+                    let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
+                    if hdr.params.size == decl.params.length && irArgs.size == hdr.params.size then
+                      let id ← node code loc vars .inline kont jpMap depth reuse
+                      let cm := decl.params.zip (hdr.params.toList.map VarRep.reg)
+                      let callee ← replay source p fuel decl.body ⟨loc.helperLabel?, tgt, 0⟩ cm [] kont depth none
+                      link id [callee]
+                      let ctx ← context source p
+                      let n ← requireSome "missing tail replay node" ctx.cert.nodes[id]?
+                      unless LowerInline.checkTailCall ctx n do throw "replay tail call rejected"
+                      return id
             let id ← node code loc vars .inline kont jpMap depth reuse
             let saved := vars.filter (fun q => q.1 != dst && LowerInline.stable q.2)
             let resumeId ← node body loc saved .ret kont [] depth
@@ -151,6 +227,23 @@ private def replay (source : MonoProgram) (p : Program) :
             let resume ← requireSome "missing replay resume" (← get).nodes[resumeId]?
             let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
             return id
+      if let .app fn _ := rhs then
+        if let some _ := LowerArithmetic.arithTable.find? (fun t => t.1 == fn) then
+          let blk ← blockAt p loc
+          let some (_, nz, _, _) := LowerArithmetic.zeroGuard? blk.term
+            | throw "missing replay arithmetic guard"
+          let nb ← blockAt p ⟨loc.helperLabel?, nz, 0⟩
+          let .jmp join _ := nb.term | throw "missing replay arithmetic join"
+          let jb ← blockAt p ⟨loc.helperLabel?, join, 0⟩
+          let some out := jb.params[0]? | throw "missing replay arithmetic result"
+          let id ← node code loc vars .arithDiamond kont jpMap depth reuse
+          let succ ← replay source p fuel body ⟨loc.helperLabel?, join, 0⟩
+            ((dst, .reg out) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
+          link id [succ]
+          let ctx ← context source p
+          let n ← requireSome "missing replay arithmetic node" ctx.cert.nodes[id]?
+          unless LowerArithmetic.checkArithmeticDiamond ctx n do throw "replay arithmetic diamond rejected"
+          return id
       let (rule, rep, next) ← binding p vars loc rhs body jpMap kont depth
       let id ← node code loc vars rule kont jpMap depth reuse
       let retained := vars.filter (fun q => q.1 != dst)
@@ -162,8 +255,7 @@ private def replay (source : MonoProgram) (p : Program) :
       return id
     | .cases discr alts dflt =>
       let id ← node code loc vars .control kont jpMap depth reuse
-      match vars.lookup? discr with
-      | some (.ctorTag tag fields) =>
+      let replayStatic tag fields : ReplayM Nat := do
         let (ps, body) ← match alts.find? (fun a => a.1 == tag) with
           | some (_, ps, body) => pure (ps, body)
           | none => do
@@ -174,6 +266,30 @@ private def replay (source : MonoProgram) (p : Program) :
         let succ ← replay source p fuel body loc vars jpMap kont depth none
         link id [succ]
         return id
+      -- An inline return resumes at this location, which may hold the caller's jump.
+      -- Prefer the static case before speculating that this jump belongs to a fold.
+      if kont.site.isSome then
+        if let some (.ctorTag tag fields) := vars.lookup? discr then
+          if let some result ← attemptReplay (replayStatic tag fields) then return result
+      if let some rep := vars.lookup? discr then
+        let blk ← blockAt p loc
+        if let .jmp tgt args := blk.term then
+          if args.isEmpty && loc.stmtIdx == blk.stmts.size then
+            let bodies : List MonoCode := match rep with
+              | .reg _ => alts.filterMap (fun a => if a.2.1.isEmpty then some a.2.2 else none) ++ dflt.toList
+              | _ => (LowerFold.resolveBody rep alts dflt).toList
+            for body in bodies do
+              let accepted ← attemptReplay do
+                let _ ← node code loc vars .zeroFold kont jpMap depth reuse
+                let succ ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ vars jpMap kont depth none
+                link id [succ]
+                let ctx ← context source p
+                let n ← requireSome "missing replay zero fold" ctx.cert.nodes[id]?
+                unless LowerFold.checkZeroFold ctx n do throw "replay zero fold rejected"
+                return id
+              if let some result := accepted then return result
+      match vars.lookup? discr with
+      | some (.ctorTag tag fields) => replayStatic tag fields
       | some (.reg _) =>
         let blk ← blockAt p loc
         let some (_, yes, no, t, e) := LowerControl.branchShape alts dflt blk.term
@@ -218,7 +334,14 @@ private def replay (source : MonoProgram) (p : Program) :
         let id ← node code loc vars .inline kont jpMap depth reuse
         link id [resumeId]
         return id
-      | _ => node code loc vars .ret kont jpMap depth reuse
+      | .loop site _ =>
+        if let some (resumeId, dst) := site then
+          let rep ← requireSome "missing replay loop return" (vars.lookup? v)
+          modify fun st => { st with nodes := st.nodes.modify resumeId fun n =>
+            { n with irLoc := loc, varMap := (dst, rep) :: n.varMap.filter (fun q => q.1 != dst) } }
+        node code loc vars .inline kont jpMap depth reuse
+      | _ =>
+        node code loc vars (if loc.helperLabel?.isSome then .helperRet else .ret) kont jpMap depth reuse
     | _ => throw "unsupported replay control flow"
 
 /-- Replay the extracted source against the final program before independent validation. -/
@@ -229,9 +352,11 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
   | some d =>
     match d.params with
     | [arg] =>
-      match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] [] (.direct none) (some 0) none).run {} with
+      match (replay m p 512 d.body ⟨none, 0, 0⟩ [(arg, .reg 0)] []
+          (loopMode m none)
+          (some 0) none).run {} with
       | .error msg => .error msg
-      | .ok (root, st) => .ok ⟨m, ro, ⟨st.nodes, root, #[]⟩⟩
+      | .ok (root, st) => .ok ⟨m, ro, ⟨(finish st).nodes, root, st.helpers⟩⟩
     | _ => .error "replay entry must be unary"
 
 /-- Replay only the supplied final program, then run the independent whole-program checker.
