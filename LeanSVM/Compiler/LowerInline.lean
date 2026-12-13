@@ -1375,17 +1375,19 @@ def checkJoinedStepReturn (ctx : LowerCtx) (n : LowerNode) : Bool :=
   | .direct (some (j, dst)), .ret v => Id.run do
     let some t := ctx.cert.nodes[j]? | return false
     let some (.ctorTag tag [.reg payload, .erased]) := n.varMap.lookup? v | return false
-    let some (.joinedStep tagReg payloadReg) := t.varMap.lookup? dst | return false
+    let some rep := t.varMap.lookup? dst | return false
     let some f := n.irLoc.func? ctx.target | return false
     let some b := findBlock? f.blocks.toList n.irLoc.blockId | return false
     let [.constImm tr imm] := b.stmts.toList.drop n.irLoc.stmtIdx | return false
     let .jmp target args := b.term | return false
     let some tb := findBlock? f.blocks.toList target | return false
+    let [tagReg, payloadReg] := tb.params.toList | return false
     return decide (j ∈ n.succs ∧ (tag = 0 ∨ tag = 1) ∧
       imm = (if tag = 0 then 0 else 1) ∧ tr ≠ payload ∧ tagReg ≠ payloadReg ∧
       args = #[tr, payload] ∧ tb.params = #[tagReg, payloadReg] ∧
       t.irLoc = ⟨n.irLoc.helperLabel?, target, 0⟩ ∧
-      ∀ p ∈ t.varMap, p.1 = dst → p.2 = .joinedStep tagReg payloadReg)
+      (rep = .joinedStep tagReg payloadReg ∨ rep = .ctorTag tag [.reg payloadReg, .erased]) ∧
+      ∀ p ∈ t.varMap, p.1 = dst → p.2 = rep)
   | _, _ => false
 
 /-- Executing the tag materialization and parallel join preserves the exact source constructor. -/
@@ -1421,6 +1423,38 @@ theorem joinedStep_match (st : IRState) (tag : Nat) (tr payload tagReg payloadRe
               all_goals simp [VarRep.Matches, LowerProofs.bindBlockParams, bindParallelVals,
                 IRState.setVReg, Ne.symm hne, hregs]
 
+/-- The checked return edge establishes the static tag directly, independently of incoming agreement. -/
+theorem joinedStep_const_match (st : IRState) (tag : Nat) (tr payload tagReg payloadReg : VReg)
+    (hne : tr ≠ payload)
+    {v : MonoVal} (hm : (VarRep.ctorTag tag [.reg payload, .erased]).Matches st v) :
+    (VarRep.ctorTag tag [.reg payloadReg, .erased]).Matches
+      (bindBlockParams #[tagReg, payloadReg] #[tr, payload]
+        (st.setVReg tr (if tag = 0 then 0 else 1))) v := by
+  cases v
+  all_goals try contradiction
+  next t fs =>
+    obtain ⟨rfl, hfields⟩ := hm
+    cases fs with
+    | nil => contradiction
+    | cons a fs =>
+      cases fs with
+      | nil => simp [VarRep.MatchesList] at hfields
+      | cons b fs =>
+        cases fs with
+        | cons _ _ => simp [VarRep.MatchesList] at hfields
+        | nil =>
+          obtain ⟨ha, hb, _⟩ := hfields
+          cases a
+          all_goals try contradiction
+          next w =>
+            cases b
+            all_goals try contradiction
+            next =>
+              change st.vregs payload = w at ha
+              subst w
+              simp [VarRep.Matches, VarRep.MatchesList, LowerProofs.bindBlockParams, bindParallelVals,
+                IRState.setVReg, Ne.symm hne]
+
 theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
   intro ctx n h
   unfold checkJoinedStepReturn at h
@@ -1435,7 +1469,7 @@ theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
     rename_i tag payload hr
     split at h
     all_goals try contradiction
-    rename_i tagReg payloadReg hdstrep
+    rename_i rep hdstrep
     split at h
     all_goals try contradiction
     rename_i f hf0
@@ -1451,7 +1485,10 @@ theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
     split at h
     all_goals try contradiction
     rename_i tb htb
-    obtain ⟨hj, htag, rfl, hne, hregs, rfl, hparams, hloc, hdst⟩ := of_decide_eq_true h
+    split at h
+    all_goals try contradiction
+    rename_i tagReg payloadReg hps
+    obtain ⟨hj, htag, rfl, hne, hregs, rfl, hparams, hloc, hrep, hdst⟩ := of_decide_eq_true h
     intro ks x ms ic cs hrel
     obtain ⟨code, env, k, mc, hms, hc, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
       hmem, hen, hsp, hro, hv, hjp⟩ := hrel
@@ -1508,8 +1545,11 @@ theorem checkJoinedStepReturn_sound : RuleSound checkJoinedStepReturn := by
             · obtain ⟨val, hval, hm⟩ := hv _ (lookup_mem hr)
               refine ⟨val, by simpa [MonoEnv.bind, he] using hx.symm.trans hval, ?_⟩
               rw [hdst p hp he]
-              simpa only [out, mid, hparams] using joinedStep_match ic.st tag tr payload tagReg payloadReg
-                htag hne hregs hm
+              rcases hrep with rfl | rfl
+              · simpa only [out, mid, hparams] using
+                  joinedStep_match ic.st tag tr payload tagReg payloadReg htag hne hregs hm
+              · simpa only [out, mid, hparams] using
+                  joinedStep_const_match ic.st tag tr payload tagReg payloadReg hne hm
             · obtain ⟨val, hval, hm⟩ := hsave p hp he
               exact ⟨val, by simpa [MonoEnv.bind, he] using hval, hm out (.of_segs hseg)⟩
           · rw [htjp]
@@ -1828,3 +1868,5 @@ end LeanSVM.Compiler.LowerInline
 #print axioms LeanSVM.Compiler.LowerInline.checkJumpValue_sound
 
 #print axioms LeanSVM.Compiler.LowerInline.checkJoinedStepReturn_sound
+
+#print axioms LeanSVM.Compiler.LowerInline.joinedStep_const_match

@@ -1228,6 +1228,74 @@ theorem returnCoverage_fallback :
 end Step97
 
 
+namespace Step98a
+
+/-- Both inline paths construct success, carrying distinct scalar payloads and erased state. -/
+def returning (dst : MonoVar) (value : UInt64) : MonoCode :=
+  .letBind dst (.atom (.lit (.uint64 value)))
+    (.letBind (dst + 1) (.ctor 0 [.var dst, .var 1]) (.ret (dst + 1)))
+
+def source : MonoProgram :=
+  ⟨`foldedEntry, [
+    ⟨`foldedEntry, [0],
+      .letBind 2 (.app `foldedHelper [.var 0, .erased])
+        (.cases 2 [(0, [3, 4], .ret 3), (1, [5, 6], .ret 5)] none)⟩,
+    ⟨`foldedHelper, [0, 1], .cases 0 [(0, [], returning 17 42)] (some (returning 26 43))⟩]⟩
+
+/-- Production bb6/bb7 → bb5 → bb8, with the tag test already folded to an unconditional jump. -/
+def target : Program :=
+  { entry := { name := "foldedEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 6 #[] 7 #[] },
+      { id := 6, stmts := #[.constImm 17 42, .constImm 18 0], term := .jmp 5 #[18, 17] },
+      { id := 7, stmts := #[.constImm 26 43, .constImm 27 0], term := .jmp 5 #[27, 26] },
+      { id := 5, params := #[11, 12], stmts := #[], term := .jmp 8 #[] },
+      { id := 8, term := .ret 12 },
+      { id := 9, stmts := #[.constImm 30 99], term := .ret 30 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98a_evidence" : term => do
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "folded joined SvmStep replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def evidence : LowerEvidence := step98a_evidence
+
+theorem folded_emitRaw :
+    LowerTrace.emitRaw source.entry target source [] = .ok evidence := by
+  kernel_refl_before
+
+theorem folded_validated :
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert = true := by
+  decide +kernel
+
+/-- Check that replay used both the new static case rule and both exact constructor-return edges. -/
+theorem folded_rules_present :
+    let ctx : LowerCtx := ⟨source, [], target, evidence.lowerCert⟩
+    ctx.cert.nodes.toList.any (LowerControl.checkFoldedJoinedStepCases ctx) = true ∧
+    (ctx.cert.nodes.toList.filter (fun n => LowerInline.checkJoinedStepReturn ctx n &&
+      LowerABIEndToEnd.InlineLift.checkJoinedStepReturn ctx n)).length = 2 := by
+  decide +kernel
+
+def mismatchedTag : Program :=
+  { target with entry.blocks := target.entry.blocks.map fun b =>
+    if b.id == 7 then { b with stmts := #[.constImm 26 43, .constImm 27 1] } else b }
+
+def wrongTarget : Program :=
+  { target with entry.blocks := target.entry.blocks.map fun b =>
+    if b.id == 5 then { b with term := .jmp 9 #[] } else b }
+
+theorem mismatched_tag_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI source [] mismatchedTag evidence.lowerCert = false := by
+  decide +kernel
+
+theorem wrong_target_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI source [] wrongTarget evidence.lowerCert = false := by
+  decide +kernel
+
+end Step98a
+
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -1258,3 +1326,13 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.sharedJoin_rollback
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.deadArmJoin_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step97.deadArmJoin_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.folded_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.folded_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.folded_rules_present
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.mismatched_tag_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98a.wrong_target_rejected

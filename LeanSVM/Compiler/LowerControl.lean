@@ -1069,6 +1069,76 @@ theorem checkJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode}
     next => contradiction
   next => contradiction
 
+/-- A folded two-parameter SvmStep join jumps directly to its statically selected arm. -/
+def checkFoldedJoinedStepCases (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  match n.srcCode with
+  | .cases d alts _ =>
+    match n.varMap.lookup? d, blockAt ctx n n.irLoc.blockId, termAt ctx n with
+    | some (.ctorTag tag [.reg payload, .erased]), some b, some (.jmp tgt args) =>
+      decide (args = #[] ∧ b.params.size = 2 ∧ b.stmts = #[] ∧ n.irLoc.stmtIdx = 0) &&
+        match alts.find? (fun a => a.1 == tag) with
+        | some (_, ps, body) => joinedArm ctx n payload ps body tgt
+        | none => false
+    | _, _, _ => false
+  | _ => false
+
+/-- Exact static constructor fields, without interpreting a dynamic joined tag. -/
+theorem ctor_payload_match {st : IRState} {tag : Nat} {payload : VReg} {v : MonoVal}
+    (hm : (VarRep.ctorTag tag [.reg payload, .erased]).Matches st v) :
+    v = .ctor tag [.scalar (st.vregs payload), .erased] := by
+  cases v
+  all_goals try contradiction
+  next t fs =>
+    obtain ⟨rfl, hm⟩ := hm
+    cases fs with
+    | nil => contradiction
+    | cons a fs =>
+      cases fs with
+      | nil => simp [VarRep.MatchesList] at hm
+      | cons b fs =>
+        cases fs with
+        | cons _ _ => simp [VarRep.MatchesList] at hm
+        | nil =>
+          obtain ⟨ha, hb, _⟩ := hm
+          cases a
+          all_goals try contradiction
+          next w =>
+            cases b
+            all_goals try contradiction
+            next =>
+              change st.vregs payload = w at ha
+              subst w
+              rfl
+
+theorem checkFoldedJoinedStepCases_sound {ctx : LowerCtx} {n : LowerNode}
+    (h : checkFoldedJoinedStepCases ctx n = true) : NodeSimulation ctx n := by
+  unfold checkFoldedJoinedStepCases at h
+  split at h
+  next d alts dflt hc =>
+    split at h
+    next tag payload b tgt args hl hb ht =>
+      obtain ⟨hshape, hArm⟩ := Bool.and_eq_true_iff.mp h
+      obtain ⟨rfl, _⟩ := of_decide_eq_true hshape
+      split at hArm
+      next armTag ps body hfind =>
+        refine sim_intro (fun v hv => nomatch hc.symm.trans hv) ?_
+        intro ks x env k mc ic cs hr code' env' k' mc' hs
+        have hr0 := hr
+        obtain ⟨_, _, _, _, hms, _, _, _, _, _, _, _, _, _, _, hv, _⟩ := hr0
+        cases hms
+        obtain ⟨v, he, hm⟩ := hv _ (lookup_mem hl)
+        have hm := ctor_payload_match hm
+        subst v
+        rw [hc] at hs
+        cases hs with
+        | casesTake htake =>
+          simp [casesTarget, he, selectAlt, hfind] at htake
+          obtain ⟨e, hbind, rfl, rfl⟩ := htake
+          exact joinedArm_sound hArm hr hbind ht rfl
+      next => contradiction
+    next => contradiction
+  next => contradiction
+
 /-! ## 7. The control rule -/
 
 /-- Control-flow lowering: static fold / dynamic branch, join-point declaration, join-point jump. -/
@@ -1076,7 +1146,8 @@ def checkControl (ctx : LowerCtx) (n : LowerNode) : Bool :=
   n.rule == .control &&
   match n.srcCode with
   | .cases d alts dflt =>
-    checkJoinedStepCases ctx n || (checkFold ctx n d alts dflt || checkBranch ctx n d alts dflt)
+    checkFoldedJoinedStepCases ctx n || checkJoinedStepCases ctx n ||
+      (checkFold ctx n d alts dflt || checkBranch ctx n d alts dflt)
   | .jp j ps jb body => checkJp ctx n j ps jb body
   | .jmp j args => checkJmp ctx n j args
   | _ => false
@@ -1088,7 +1159,8 @@ theorem checkControl_sound : RuleSound checkControl := by
   cases hc : n.srcCode with
   | cases d alts dflt =>
     simp only [hc, Bool.or_eq_true] at h
-    rcases h with h | h | h
+    rcases h with (h | h) | h | h
+    · exact checkFoldedJoinedStepCases_sound h
     · exact checkJoinedStepCases_sound h
     · exact checkFold_sound hc h
     · exact checkBranch_sound hc h
@@ -1315,3 +1387,7 @@ theorem branch_swapped_arms_rejected :
 end LeanSVM.Compiler.LowerControl
 
 #print axioms LeanSVM.Compiler.LowerControl.checkJoinedStepCases_sound
+
+#print axioms LeanSVM.Compiler.LowerControl.ctor_payload_match
+
+#print axioms LeanSVM.Compiler.LowerControl.checkFoldedJoinedStepCases_sound

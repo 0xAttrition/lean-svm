@@ -280,13 +280,19 @@ private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
 
 /-- Propose the actual two-register join. The independent exit rule checks its tag and payload. -/
 private def joinedResume (p : Program) (loc : IRLoc) (rep : VarRep) : Option (IRLoc × VarRep) := do
-  let .ctorTag _ [.reg _, .erased] := rep | none
+  let .ctorTag k [.reg _, .erased] := rep | none
   let f ← loc.func? p
   let b ← findBlock? f.blocks.toList loc.blockId
   let [.constImm _ _] := b.stmts.toList.drop loc.stmtIdx | none
   let .jmp tgt _ := b.term | none
   let tb ← findBlock? f.blocks.toList tgt
   let [tag, payload] := tb.params.toList | none
+  if tb.stmts.isEmpty then
+    if let .jmp _ args := tb.term then
+      if args.isEmpty then
+        if let some z := (LowerFold.edgeLits f tb 0).bind LowerFold.agree? then
+          if z == (k == 0) then
+            return (⟨loc.helperLabel?, tgt, 0⟩, .ctorTag k [.reg payload, .erased])
   some (⟨loc.helperLabel?, tgt, 0⟩, .joinedStep tag payload)
 
 /-- Prioritize join destinations with actual incoming IR edges. Preserve block order. -/
@@ -533,6 +539,20 @@ private def replay (source : MonoProgram) (p : Program) :
         let succ ← replay source p fuel body loc vars jpMap kont depth none
         link id [succ]
         return id
+      if let some (.ctorTag tag [.reg payload, .erased]) := vars.lookup? discr then
+        let blk ← blockAt p loc
+        if let .jmp tgt args := blk.term then
+          if blk.params.size == 2 && blk.stmts.isEmpty && loc.stmtIdx == 0 && args.isEmpty then
+            if let some (_, ps, body) := alts.find? (fun a => a.1 == tag) then
+              if ps.length == 2 then
+                let armVars := ps.zip [.reg payload, .erased] ++ vars.filter (fun q => !ps.contains q.1)
+                let succ ← replay source p fuel body ⟨loc.helperLabel?, tgt, 0⟩ armVars jpMap kont depth none
+                link id [succ]
+                let ctx ← context source p
+                let n ← requireSome "missing folded joined replay node" ctx.cert.nodes[id]?
+                unless LowerControl.checkFoldedJoinedStepCases ctx n do
+                  throw "replay folded joined cases rejected"
+                return id
       -- An inline return resumes at this location, which may hold the caller's jump.
       -- Prefer the static case before speculating that this jump belongs to a fold.
       if kont.site.isSome then
