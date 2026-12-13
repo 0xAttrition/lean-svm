@@ -861,13 +861,81 @@ theorem narrowCmpPlans_sound {fs vars env st fn x y sh a b}
     rw [narrowCmp_direct_sound (hasMask_sound hf hma) (hasMask_sound hf hmb)]
     exact eval_bin false ro fn _ (narrowCmpSpecs_ok _ (lookup_mem _ _ _ hs)) _ _ mc
 
+def narrowBitRows (t : String) (m : Mk) : List (Lean.Name × Mk × BinOp) :=
+  [(wn t "land", m, .and64), (wn t "lor", m, .or64), (wn t "xor", m, .xor64)]
+
+/-- Direct narrow bitwise ops require both operands to have the primitive's width. -/
+def narrowBitSpecs : List (Lean.Name × Mk × BinOp) :=
+  [(`Bool.and, .m1, .and64), (`Bool.or, .m1, .or64), (`Bool.xor, .m1, .xor64)] ++
+    narrowBitRows "UInt8" .m8 ++ narrowBitRows "UInt16" .m16
+
+theorem narrowBitSpecs_ok : ∀ r ∈ narrowBitSpecs,
+    (binSpecs false).lookup r.1 = some (.binM r.2.1 r.2.2) := by
+  simp only [narrowBitSpecs, narrowBitRows, wn, List.forall_mem_append, List.forall_mem_cons,
+    List.not_mem_nil, false_imp_iff, implies_true, and_true]
+  repeat' constructor
+  all_goals rfl
+
+theorem narrowBitSpecs_op : ∀ r ∈ narrowBitSpecs,
+    r.2.2 = .and64 ∨ r.2.2 = .or64 ∨ r.2.2 = .xor64 := by
+  simp [narrowBitSpecs, narrowBitRows]
+
+theorem narrowBit_direct_sound {st : IRState} {a b m op}
+    (hop : op = .and64 ∨ op = .or64 ∨ op = .xor64)
+    (ha : st.vregs a &&& m.val = st.vregs a) (hb : st.vregs b &&& m.val = st.vregs b) :
+    (Shape.bin64 op).out (st.vregs a) (st.vregs b) =
+      (Shape.binM m op).out (st.vregs a) (st.vregs b) := by
+  rcases hop with rfl | rfl | rfl
+  · simp only [Shape.out, evalBinOp, BinOp.is32, Bool.false_eq_true, ↓reduceIte,
+      BinOp.toAluOp, evalAlu64]
+    rw [UInt64.and_assoc, hb]
+  · simp only [Shape.out, evalBinOp, BinOp.is32, Bool.false_eq_true, ↓reduceIte,
+      BinOp.toAluOp, evalAlu64]
+    exact (LowerRegFacts.masked_or ha hb).symm
+  · simp only [Shape.out, evalBinOp, BinOp.is32, Bool.false_eq_true, ↓reduceIte,
+      BinOp.toAluOp, evalAlu64]
+    exact (LowerRegFacts.masked_xor ha hb).symm
+
+def narrowBitPlans (fs : List RegFact) (vars : VarMap) (fn : Lean.Name) (x y : MonoAtom) :
+    List (Shape × VReg × VReg) :=
+  match narrowBitSpecs.lookup fn with
+  | none => []
+  | some (m, op) =>
+    ((regsWithFacts fs vars x).filter (fun a => hasMask fs a m.val)).flatMap fun a =>
+      ((regsWithFacts fs vars y).filter (fun b => hasMask fs b m.val)).map fun b =>
+        (.bin64 op, a, b)
+
+theorem narrowBitPlans_sound {fs vars env st fn x y sh a b}
+    (hf : FactsHold fs st)
+    (hv : ∀ p ∈ vars, ∃ v, env.vars p.1 = some v ∧ p.2.Matches st v)
+    (hp : (sh, a, b) ∈ narrowBitPlans fs vars fn x y) :
+    ∃ xs, evalAtoms env [x, y] = some xs ∧
+      ∀ ro mc, evalPrim ro fn xs mc = .val (.scalar (sh.out (st.vregs a) (st.vregs b))) mc := by
+  unfold narrowBitPlans at hp
+  cases hs : narrowBitSpecs.lookup fn with
+  | none => simp [hs] at hp
+  | some spec =>
+    obtain ⟨m, op⟩ := spec
+    rw [hs] at hp
+    obtain ⟨ra, hra, hr⟩ := List.mem_flatMap.mp hp
+    obtain ⟨rb, hrb, he⟩ := List.mem_map.mp hr
+    cases he
+    obtain ⟨hra, hma⟩ := List.mem_filter.mp hra
+    obtain ⟨hrb, hmb⟩ := List.mem_filter.mp hrb
+    refine ⟨[.scalar (st.vregs a), .scalar (st.vregs b)], ?_, ?_⟩
+    · simp [evalAtoms, regsWithFacts_sound hf hv hra, regsWithFacts_sound hf hv hrb]
+    intro ro mc
+    have hmem := lookup_mem _ _ _ hs
+    rw [narrowBit_direct_sound (narrowBitSpecs_op _ hmem) (hasMask_sound hf hma) (hasMask_sound hf hmb)]
+    exact eval_bin false ro fn _ (narrowBitSpecs_ok _ hmem) _ _ mc
+
 /-- All operand plans are checked against the actual slice before selecting a register. -/
 def planWithFacts (production : Bool) (fs : List RegFact) (m : VarMap) (fn : Lean.Name) :
     List MonoAtom → List (Shape × VReg × VReg)
   | [x] => match (unSpecs production).lookup fn with
     | some sh => (regsWithFacts fs m x).map (fun a => (sh, a, a))
     | none => []
-  | [x, y] => narrowCmpPlans fs m fn x y ++
+  | [x, y] => narrowCmpPlans fs m fn x y ++ narrowBitPlans fs m fn x y ++
     (match (binSpecs production).lookup fn with
     | some sh => (regsWithFacts fs m x).flatMap fun a =>
         (regsWithFacts fs m y).map (fun b => (sh, a, b))
@@ -893,8 +961,9 @@ theorem planWithFacts_sound {production fs m env st args fn sh a b}
         fun ro mc => eval_un production ro fn _ hs _ _ mc⟩
   | [x, y] =>
     simp only [planWithFacts, List.mem_append] at hp
-    rcases hp with hp | hp
+    rcases hp with (hp | hp) | hp
     · exact narrowCmpPlans_sound hf hv hp
+    · exact narrowBitPlans_sound hf hv hp
     cases hs : (binSpecs production).lookup fn with
     | none => simp [hs] at hp
     | some sh' =>
@@ -1415,6 +1484,35 @@ theorem production_wrong_shift_mask_rejected :
         .constImm 6 255, .binOp .and64 7 5 6] 5 7)
       (scalarNode (wn "UInt8" "shiftLeft")) = false := by decide
 
+def scalarFactsNode (fn : Lean.Name) (start : Nat) : LowerNode :=
+  { scalarNode fn with irLoc := { (scalarNode fn).irLoc with stmtIdx := start } }
+
+def scalarFactsCtx (fn : Lean.Name) (stmts : Array Stmt) (start len : Nat) (rd : VReg) : LowerCtx :=
+  { source := witnessSource, rodata := []
+    target := { entry := { name := "scalar", params := #[0], blocks := #[
+      { id := 0, stmts := stmts, term := .ret 2 }] }, rodata := ByteArray.empty }
+    cert := { nodes := #[scalarFactsNode fn start, scalarSucc (start + len) rd], entry := 0, helpers := #[] } }
+
+/-- Direct unmasked `UInt8.land` is accepted when preceding block statements establish `0xff` masks. -/
+theorem narrowBit_u8_land_masked_ok :
+    checkScalarFacts
+      (scalarFactsCtx (wn "UInt8" "land")
+        #[.load .b1 1 0 0, .constImm 2 32, .binOp .and64 3 1 2] 2 1 3)
+      (scalarFactsNode (wn "UInt8" "land") 2) = true := by decide
+
+/-- Changing `.load .b1` to `.load .b8` removes the `0xff` mask and rejects unmasked `UInt8.land`. -/
+theorem narrowBit_u8_land_unmasked_rejected :
+    checkScalarFacts
+      (scalarFactsCtx (wn "UInt8" "land")
+        #[.load .b8 1 0 0, .constImm 2 32, .binOp .and64 3 1 2] 2 1 3)
+      (scalarFactsNode (wn "UInt8" "land") 2) = false := by decide
+
+/-- 32-bit ALU operations emit a `0xffffffff` mask fact on their destination register. -/
+theorem alu32_transfer_mask_ok :
+    hasMask (transferStmt [] (.binOp .add32 5 1 2)) 5 0xffffffff = true ∧
+    hasMask (transferStmt [.masked 1 0xff, .masked 2 0xff] (.binOp .or64 6 1 2)) 6 0xff = true ∧
+    hasMask (transferStmt [.masked 1 0xff] (.binOp .or64 6 1 2)) 6 0xff = false := by decide
+
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerScalar."
 
 end LeanSVM.Compiler.LowerScalar
@@ -1423,6 +1521,7 @@ end LeanSVM.Compiler.LowerScalar
 #print axioms LeanSVM.Compiler.LowerScalar.checkScalarFacts_sound
 
 #print axioms LeanSVM.Compiler.LowerScalar.narrowCmpPlans_sound
+#print axioms LeanSVM.Compiler.LowerScalar.narrowBitPlans_sound
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerWidenZeroStep."
 #print axioms LeanSVM.Compiler.LowerWidenZeroStep.checkWidenZeroStep_sound

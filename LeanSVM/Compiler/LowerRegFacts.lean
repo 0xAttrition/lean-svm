@@ -111,6 +111,58 @@ theorem andFacts_sound {d p st} (h : ∀ m, p m = true → st.vregs d &&& m = st
   obtain ⟨m, hm, rfl⟩ := List.mem_map.mp hf
   exact h m (List.find?_some (Option.mem_toList.mp hm))
 
+private theorem u32_mask (x : UInt32) : x.toUInt64 &&& 0xffffffff = x.toUInt64 := by
+  apply UInt64.toNat_inj.mp
+  rw [UInt64.toNat_and]
+  have h : x.toNat < 2 ^ 32 := by
+    have := x.toNat_lt
+    omega
+  have h2 : UInt64.toNat (0xffffffff : UInt64) = 2 ^ 32 - 1 := rfl
+  rw [h2]
+  exact Nat.and_two_pow_sub_one_of_lt_two_pow h
+
+theorem evalAlu32_masked (op : AluOp) (a b : UInt64) :
+    evalAlu32 op a b &&& 0xffffffff = evalAlu32 op a b := by
+  unfold evalAlu32
+  dsimp only
+  cases op with
+  | add => exact u32_mask _
+  | sub => exact u32_mask _
+  | mul => exact u32_mask _
+  | div =>
+    by_cases h : b.toUInt32 = 0
+    · simp [h]
+    · exact u32_mask _
+  | or => exact u32_mask _
+  | and => exact u32_mask _
+  | lsh => exact u32_mask _
+  | rsh => exact u32_mask _
+  | mod =>
+    by_cases h : b.toUInt32 = 0
+    · simp [h]
+    · exact u32_mask _
+  | xor => exact u32_mask _
+  | mov => exact u32_mask _
+  | arsh => exact u32_mask _
+
+theorem masked_or {a b m : UInt64} (ha : a &&& m = a) (hb : b &&& m = b) :
+    (a ||| b) &&& m = a ||| b := by
+  apply UInt64.eq_of_toBitVec_eq
+  have ha' := congrArg UInt64.toBitVec ha
+  have hb' := congrArg UInt64.toBitVec hb
+  rw [UInt64.toBitVec_and, UInt64.toBitVec_or, BitVec.and_or_distrib_right]
+  rw [← UInt64.toBitVec_and, ha', ← UInt64.toBitVec_and, hb']
+
+theorem masked_xor {a b m : UInt64} (ha : a &&& m = a) (hb : b &&& m = b) :
+    (a ^^^ b) &&& m = a ^^^ b := by
+  apply UInt64.eq_of_toBitVec_eq
+  ext i
+  have ha' := congrArg (fun x => x.toBitVec.getLsbD i) ha
+  have hb' := congrArg (fun x => x.toBitVec.getLsbD i) hb
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_xor, BitVec.getLsbD_and] at ha' hb' ⊢
+  cases hm : m.toBitVec.getLsbD i
+  all_goals simp_all
+
 def transferStmt (fs : List RegFact) (s : Stmt) : List RegFact :=
   let kept := kill s.defReg? fs
   match s with
@@ -119,7 +171,11 @@ def transferStmt (fs : List RegFact) (s : Stmt) : List RegFact :=
   | .cmp _ d _ _ => kept ++ [.isBit d]
   | .load sz d _ _ | .loadStack sz d _ => kept ++ (loadMask sz).toList.map (.masked d)
   | .binImm .and64 d _ imm => kept ++ andFacts d (fun m => signExt32 imm == m)
+  | .binImm op d _ _ => if op.is32 then kept ++ [.masked d 0xffffffff] else kept
   | .binOp .and64 d l r => kept ++ andFacts d (fun m => hasMask fs l m || hasMask fs r m)
+  | .binOp .or64 d l r => kept ++ andFacts d (fun m => hasMask fs l m && hasMask fs r m)
+  | .binOp .xor64 d l r => kept ++ andFacts d (fun m => hasMask fs l m && hasMask fs r m)
+  | .binOp op d _ _ => if op.is32 then kept ++ [.masked d 0xffffffff] else kept
   | _ => kept
 
 def transferBlock (fs : List RegFact) (ss : List Stmt) : List RegFact :=
@@ -195,26 +251,82 @@ theorem transfer_sound {fs : List RegFact} {s : Stmt} {st st' : IRState}
       load_mask (Option.mem_toList.mp hm) _ _
   | binImm op d a imm =>
     cases op
-    all_goals try exact hk
-    cases he
-    apply append_sound hk
-    apply andFacts_sound
-    intro m hm
-    have hm : signExt32 imm = m := by simpa using hm
-    simp [IRState.setVReg_same, evalBinImm, BinOp.is32, BinOp.toAluOp,
-      evalAlu64, hm, UInt64.and_assoc]
+    all_goals first
+      | (cases he
+         apply append_sound hk
+         apply andFacts_sound
+         intro m hm
+         have hm : signExt32 imm = m := by simpa using hm
+         simp [IRState.setVReg_same, evalBinImm, BinOp.is32, BinOp.toAluOp,
+           evalAlu64, hm, UInt64.and_assoc])
+      | (cases he
+         apply append_sound hk
+         intro f hf
+         have hf : f = .masked d 0xffffffff := by simpa using hf
+         subst hf
+         simpa only [RegFact.Holds, IRState.setVReg_same, evalBinImm, BinOp.is32, ↓reduceIte] using
+           evalAlu32_masked _ _ _)
+      | (simp only [evalIRStmt] at he
+         split at he
+         · cases he
+         · split at he
+           · cases he
+           · cases he
+             apply append_sound hk
+             intro f hf
+             have hf : f = .masked d 0xffffffff := by simpa using hf
+             subst hf
+             simpa only [RegFact.Holds, IRState.setVReg_same, evalBinImm, BinOp.is32, ↓reduceIte] using
+               evalAlu32_masked _ _ _)
+      | exact hk
   | binOp op d l r =>
     cases op
-    all_goals try exact hk
-    cases he
-    apply append_sound hk
-    apply andFacts_sound
-    intro m hm
-    simp only [IRState.setVReg_same]
-    change (st.vregs l &&& st.vregs r) &&& m = st.vregs l &&& st.vregs r
-    rcases Bool.or_eq_true_iff.mp hm with hl | hr
-    · rw [UInt64.and_comm (st.vregs l), UInt64.and_assoc, hasMask_sound h hl]
-    · rw [UInt64.and_assoc, hasMask_sound h hr]
+    all_goals first
+      | (cases he
+         apply append_sound hk
+         apply andFacts_sound
+         intro m hm
+         simp only [IRState.setVReg_same]
+         change (st.vregs l &&& st.vregs r) &&& m = st.vregs l &&& st.vregs r
+         rcases Bool.or_eq_true_iff.mp hm with hl | hr
+         · rw [UInt64.and_comm (st.vregs l), UInt64.and_assoc, hasMask_sound h hl]
+         · rw [UInt64.and_assoc, hasMask_sound h hr])
+      | (cases he
+         apply append_sound hk
+         apply andFacts_sound
+         intro m hm
+         simp only [IRState.setVReg_same]
+         change (st.vregs l ||| st.vregs r) &&& m = st.vregs l ||| st.vregs r
+         rcases Bool.and_eq_true_iff.mp hm with ⟨hl, hr⟩
+         exact masked_or (hasMask_sound h hl) (hasMask_sound h hr))
+      | (cases he
+         apply append_sound hk
+         apply andFacts_sound
+         intro m hm
+         simp only [IRState.setVReg_same]
+         change (st.vregs l ^^^ st.vregs r) &&& m = st.vregs l ^^^ st.vregs r
+         rcases Bool.and_eq_true_iff.mp hm with ⟨hl, hr⟩
+         exact masked_xor (hasMask_sound h hl) (hasMask_sound h hr))
+      | (cases he
+         apply append_sound hk
+         intro f hf
+         have hf : f = .masked d 0xffffffff := by simpa using hf
+         subst hf
+         simpa only [RegFact.Holds, IRState.setVReg_same, evalBinOp, BinOp.is32, ↓reduceIte] using
+           evalAlu32_masked _ _ _)
+      | (simp only [evalIRStmt] at he
+         split at he
+         · cases he
+         · split at he
+           · cases he
+           · cases he
+             apply append_sound hk
+             intro f hf
+             have hf : f = .masked d 0xffffffff := by simpa using hf
+             subst hf
+             simpa only [RegFact.Holds, IRState.setVReg_same, evalBinOp, BinOp.is32, ↓reduceIte] using
+               evalAlu32_masked _ _ _)
+      | exact hk
   | _ => exact hk
 
 theorem host_sound {fs : List RegFact} {st : IRState} {d rv mem}
