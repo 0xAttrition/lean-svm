@@ -624,12 +624,68 @@ private def lookupNatAux {α : Type} (tbl : Array (Nat × List α)) (key : Nat) 
 private def lookupNat {α : Type} (tbl : Array (Nat × List α)) (key : Nat) : List α :=
   lookupNatAux tbl key (tbl.size + 1) 0 tbl.size
 
+private def stmtUseRegs : Stmt → List VReg
+  | .constImm _ _ | .constRodata _ _ | .loadStack _ _ _ | .storeStackImm _ _ _
+  | .stackAddr _ _ => []
+  | .mov _ s | .binImm _ _ s _ | .neg64 _ s | .load _ _ s _
+  | .storeImm _ s _ _ | .storeStack _ _ s | .rodataLoad _ _ s _ _ => [s]
+  | .binOp _ _ l r | .cmp _ _ l r | .store _ l _ r => [l, r]
+  | .syscall _ _ args | .call _ _ args => args.toList
+
+private def termUseRegs : Term → List VReg
+  | .jmp _ args => args.toList
+  | .br c _ tArgs _ eArgs => c :: (tArgs.toList ++ eArgs.toList)
+  | .brCmp _ l r _ tArgs _ eArgs => l :: r :: (tArgs.toList ++ eArgs.toList)
+  | .brCmpImm _ l _ _ tArgs _ eArgs => l :: (tArgs.toList ++ eArgs.toList)
+  | .ret v => [v]
+  | .unreach => []
+
+/-- Registers that can be read across a basic-block boundary in `f`: function params, block
+    params, and any register read in a block before being defined in that block. Dropping facts
+    for strictly block-local dead temporaries at block entries shrinks fixpoint sets dramatically
+    without losing any cross-block fact, and `checkRegFacts` independently validates the result. -/
+private def crossBlockKeepRegs (f : Func) : Option (Array Bool) :=
+  if f.blocks.size ≤ 8 then none
+  else
+    let maxReg := f.blocks.toList.foldl (fun mx b =>
+      let mx1 := b.params.toList.foldl max mx
+      let mx2 := b.stmts.toList.foldl (fun m s =>
+        let m' := match s.defReg? with | some d => max m d | none => m
+        (stmtUseRegs s).foldl max m') mx1
+      (termUseRegs b.term).foldl max mx2) (f.params.toList.foldl max 0)
+    let init := Array.replicate (maxReg + 1) false
+    let withFParams := f.params.toList.foldl (fun arr r => arr.set! r true) init
+    some (f.blocks.toList.foldl (fun keep b =>
+      let keep1 := b.params.toList.foldl (fun arr r => arr.set! r true) keep
+      let (keep2, defs) := b.stmts.toList.foldl (fun (kp, defs) s =>
+        let kp' := (stmtUseRegs s).foldl (fun a u =>
+          if defs.contains u then a else a.set! u true) kp
+        let defs' := match s.defReg? with | some d => d :: defs | none => defs
+        (kp', defs')) (keep1, b.params.toList)
+      (termUseRegs b.term).foldl (fun a u =>
+        if defs.contains u then a else a.set! u true) keep2) withFParams)
+
+private def intersectFactsFast (first : List RegFact) (rest : List (List RegFact)) : List RegFact :=
+  match rest with
+  | [] => first
+  | _ =>
+    if first.length ≤ 8 then
+      first.filter (fun fact => rest.all (fun xs => fact ∈ xs))
+    else
+      let maxReg := first.foldl (fun sz fact => max sz (fact.reg + 1)) 0
+      let buckets := rest.map fun xs =>
+        xs.foldl (fun arr fact =>
+          if fact.reg < maxReg then arr.set! fact.reg (fact :: arr[fact.reg]!) else arr)
+          (Array.replicate maxReg [])
+      first.filter fun fact =>
+        buckets.all fun arr => (arr[fact.reg]?.getD []).contains fact
+
 private def indexBlocks (f : Func) : Array (Option Block) :=
   let size := f.blocks.toList.foldl (fun sz b => max sz (b.id + 1)) 0
   f.blocks.toList.reverse.foldl (fun arr b => arr.set! b.id (some b)) (Array.replicate size none)
 
 private def scanFuncFast (labelTbl : Array (String × Nat)) (f : Func)
-    (blocks : Array (Option Block)) (ent : Array (List RegFact)) :
+    (blocks : Array (Option Block)) (keepRegs : Option (Array Bool)) (ent : Array (List RegFact)) :
     Array (List (List RegFact)) × Array (Nat × List CallSite) :=
   let initInc : Array (List (List RegFact)) := Array.replicate blocks.size []
   let (inc, callsRev) := f.blocks.toList.foldl (fun (inc, calls) pred =>
@@ -641,7 +697,10 @@ private def scanFuncFast (labelTbl : Array (String × Nat)) (f : Func)
     let inc' := (edges pred.term).foldl (fun acc edge =>
       match blocks[edge.target]? with
       | some (some target) =>
-        let out := paramFacts (fs ++ edge.extra) target.params edge.args
+        let rawOut := paramFacts (fs ++ edge.extra) target.params edge.args
+        let out := match keepRegs with
+          | none => rawOut
+          | some kr => rawOut.filter (fun fact => kr[fact.reg]?.getD false)
         acc.set! edge.target (out :: acc[edge.target]?.getD [])
       | _ => acc) inc
     (inc', calls')) (initInc, [])
@@ -661,12 +720,12 @@ private def updateFuncEntries (optimistic : Bool) (fi : Nat) (f : Func)
       else if optimistic then ins.flatten
       else match ins with
         | [] => []
-        | first :: rest => first.filter (fun fact => rest.all (fun xs => fact ∈ xs))
+        | first :: rest => intersectFactsFast first rest
     let ufs := uniqueFactsFast fs
     let ch' := ch || (ufs != (oldEnt[b.id]?.getD []))
     (cur.set! b.id ufs, ch')) (oldEnt, false)
 
-private def workLoopFast (funcs : Array (Func × Array (Option Block)))
+private def workLoopFast (funcs : Array (Func × Array (Option Block) × Option (Array Bool)))
     (labelTbl : Array (String × Nat)) (calleesOf callersOf : Array (List Nat))
     (optimistic : Bool) :
     Nat → List Nat → List Nat → Array Bool → Array (Array (List RegFact)) →
@@ -684,9 +743,9 @@ private def workLoopFast (funcs : Array (Func × Array (Option Block)))
       let inQ0 := inQueue.set! fi false
       match funcs[fi]? with
       | none => workLoopFast funcs labelTbl calleesOf callersOf optimistic fuel q' b' inQ0 entries emitted
-      | some (f, blocks) =>
+      | some (f, blocks, keepRegs) =>
         let oldEnt := entries[fi]?.getD #[]
-        let (incoming, newCalls) := scanFuncFast labelTbl f blocks oldEnt
+        let (incoming, newCalls) := scanFuncFast labelTbl f blocks keepRegs oldEnt
         let incomingSites : List CallSite :=
           if fi == 0 then [] else
             (callersOf[fi]?.getD []).foldl (fun acc caller =>
@@ -697,7 +756,7 @@ private def workLoopFast (funcs : Array (Func × Array (Option Block)))
         let (inQ1, b1) :=
           if entChanged && !(inQ0[fi]?.getD false) then (inQ0.set! fi true, fi :: b')
           else (inQ0, b')
-        let finalCalls := if entChanged then (scanFuncFast labelTbl f blocks newEnt).2 else newCalls
+        let finalCalls := if entChanged then (scanFuncFast labelTbl f blocks keepRegs newEnt).2 else newCalls
         let (emitted1, inQ2, b2) :=
           if finalCalls != (emitted[fi]?.getD #[]) then
             let em1 := emitted.set! fi finalCalls
@@ -712,17 +771,18 @@ callee label lookup, and per-caller binary-searched callee buckets (`groupByNat`
 Purely structural so `decide` and `decide +kernel` both reduce it cleanly.
 Untrusted: `computeRegFactsBudget` validates the result via `checkRegFacts`. -/
 private def inferRegFactsFast (p : Program) (budget : Option Nat := none) : RegFactsCert :=
-  let funcs := ((p.entry :: p.helpers.toList).map fun f => (f, indexBlocks f)).toArray
+  let funcs := ((p.entry :: p.helpers.toList).map fun f =>
+    (f, indexBlocks f, crossBlockKeepRegs f)).toArray
   let nFuncs := funcs.size
   let labelPairs := (List.range (nFuncs - 1)).filterMap fun j =>
     match funcs[j + 1]? with
-    | some (f, _) => some (f.labelPrefix, j + 1)
+    | some (f, _, _) => some (f.labelPrefix, j + 1)
     | none => none
   let labelTbl := sortLabels labelPairs
   let (calleesOf, callersOf) := (List.range nFuncs).foldl (fun (ce, cr) fi =>
     match funcs[fi]? with
     | none => (ce, cr)
-    | some (f, _) =>
+    | some (f, _, _) =>
       let rawCallees := f.blocks.toList.foldl (fun acc b =>
         b.stmts.toList.foldl (fun acc2 s =>
           match s with
@@ -741,18 +801,18 @@ private def inferRegFactsFast (p : Program) (budget : Option Nat := none) : RegF
       Array (Array (List RegFact)) :=
     let initEmitted := (List.range nFuncs).foldl (fun em fi =>
       match funcs[fi]? with
-      | some (f, blocks) =>
-        em.set! fi (scanFuncFast labelTbl f blocks (initEntries[fi]?.getD #[])).2
+      | some (f, blocks, keepRegs) =>
+        em.set! fi (scanFuncFast labelTbl f blocks keepRegs (initEntries[fi]?.getD #[])).2
       | none => em) (Array.replicate nFuncs #[])
     workLoopFast funcs labelTbl calleesOf callersOf optimistic maxPops
       (List.range nFuncs) [] (Array.replicate nFuncs true) initEntries initEmitted
-  let emptyEntries := (funcs.toList.map fun (_, blocks) => Array.replicate blocks.size []).toArray
+  let emptyEntries := (funcs.toList.map fun (_, blocks, _) => Array.replicate blocks.size []).toArray
   let opt := runPhase true emptyEntries
   let cons := runPhase false opt
   ((List.range nFuncs).flatMap fun fi =>
     match funcs[fi]? with
     | none => []
-    | some (f, _) =>
+    | some (f, _, _) =>
       let ent := cons[fi]?.getD #[]
       f.blocks.toList.map fun b => ((f.name, b.id), ent[b.id]?.getD []))
 

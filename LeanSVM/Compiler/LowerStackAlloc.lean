@@ -396,6 +396,7 @@ def blockReservationsProg (p : Program) (f : Func) (s : Site) : Nat → List Stm
           decide (off.toInt + (8 * (k + 2) : Int) ≤ 0) &&
           match findHelper? p.helpers.toList lbl with
           | some hf =>
+            args.size == hf.params.size &&
             match hf.params.back? with
             | some ptr => helperPtrUsesBounded hf ptr (8 * (k + 2) : Int)
             | none => false

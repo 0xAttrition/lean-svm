@@ -37,8 +37,8 @@ private def packProg (packOff : Int16) (helperOff : Int16) (dupUse : Bool := fal
   let packStmts : Array Stmt :=
     if dupUse then
       #[.stackAddr 5 packOff,
-        .binOp .add64 6 5 5,
-        .call (some 7) "fn_pack_" #[6, 5]]
+        .call (some 7) "fn_pack_" #[0, 5],
+        .binOp .add64 6 5 5]
     else
       #[.stackAddr 5 packOff,
         .call (some 7) "fn_pack_" #[0, 5]]

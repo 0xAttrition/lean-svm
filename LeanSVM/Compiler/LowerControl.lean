@@ -1044,6 +1044,8 @@ def joinFields : List VarRep → List VReg → List VReg → Option (List VarRep
   | .erased :: fs, bp, ar => (joinFields fs bp ar).map (.erased :: ·)
   | .reg r :: fs, b :: bp, a :: ar =>
     if r = b then (joinFields fs bp ar).map (.reg a :: ·) else none
+  | .boolReg r :: fs, b :: bp, a :: ar =>
+    if r = b then (joinFields fs bp ar).map (.boolReg a :: ·) else none
   | _, _, _ => none
 
 /-- Expanded fields match the entry layout after the corresponding parallel register writes. -/
@@ -1093,6 +1095,28 @@ theorem joinFields_matches {st post : IRState} : ∀ (fs : List VarRep) (bp ar :
               · have hv := hm.1
                 cases v
                 all_goals simp_all only [VarRep.Matches, hz r a (List.mem_cons_self ..)]
+              · intro b a ha
+                exact hz b a (List.mem_cons_of_mem _ ha)
+          next he => simp at h
+    | boolReg r =>
+      cases bp with
+      | nil => simp [joinFields] at h
+      | cons b bp =>
+        cases ar with
+        | nil => simp [joinFields] at h
+        | cons a ar =>
+          simp only [joinFields] at h
+          split at h
+          next he =>
+            subst b
+            obtain ⟨rest, hr, rfl⟩ := Option.map_eq_some_iff.mp h
+            cases vs with
+            | nil => simp [VarRep.MatchesList] at hm
+            | cons v vs =>
+              refine ⟨?_, ih bp ar rest vs hr ?_ hm.2⟩
+              · have hv := hm.1
+                cases v
+                all_goals simp_all only [VarRep.Matches, hz r a (List.mem_cons_self ..), and_self]
               · intro b a ha
                 exact hz b a (List.mem_cons_of_mem _ ha)
           next he => simp at h
