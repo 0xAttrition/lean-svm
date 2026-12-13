@@ -1460,6 +1460,116 @@ theorem switch_control_coverage :
 end Step98b
 
 
+namespace Step98c
+
+/-- The middle binder is erased, while the two live binders retain their source order. -/
+def jump (bad : Bool := false) : MonoCode :=
+  .jmp 10 [.var 0, if bad then .var 0 else .erased, .var 1]
+
+def joinBody : MonoCode :=
+  .letBind 4 (.app ``UInt64.add [.var 2, .var 3])
+    (.letBind 5 (.app ``UInt64.add [.var 0, .var 4])
+      (.letBind 6 (.ctor 0 []) (.ret 6)))
+
+def source (bad : Bool := false) : MonoProgram :=
+  ⟨`erasedJoin, [⟨`erasedJoin, [0],
+    .letBind 1 (.atom (.lit (.uint64 7)))
+      (.jp 10 [2, 9, 3] joinBody
+        (.cases 0 [(0, [], jump bad), (1, [], jump bad)] none))⟩]⟩
+
+/-- Two distinct incoming blocks carry only the two live arguments. The body captures register 0. -/
+def target : Program :=
+  { entry := { name := "erasedJoin", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 1 7], term := .br 0 1 #[] 3 #[] },
+      { id := 1, term := .jmp 2 #[0, 1] },
+      { id := 2, params := #[2, 3], stmts := #[
+          .binOp .add64 4 2 3, .binOp .add64 5 0 4, .constImm 6 0], term := .ret 6 },
+      { id := 3, term := .jmp 2 #[0, 1] }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98c_erased_evidence" : term => do
+  match LowerTrace.emitRaw (source false).entry target (source false) [] with
+  | .error msg => throwError "Step98c erased join: {msg}"
+  | .ok ev => return toExpr ev
+
+def evidence : LowerEvidence := step98c_erased_evidence
+
+theorem erased_emitRaw :
+    LowerTrace.emitRaw (source false).entry target (source false) [] = .ok evidence := by
+  kernel_refl_before
+
+theorem erased_validated :
+    LowerABIEndToEnd.validateLowerProgramABI (source false) [] target evidence.lowerCert = true := by
+  decide +kernel
+
+theorem erased_cursor_validated :
+    LowerABIEndToEnd.validateLowerProgramABI (source false) [] target evidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+/-- Freeze the source-order entry map, including the captured entry pointer. -/
+theorem erased_entry_order :
+    evidence.lowerCert.nodes.toList.any (fun n =>
+      n.varMap.take 3 == [(2, .reg 2), (9, .erased), (3, .reg 3)] &&
+      n.varMap.lookup? 0 == some (.reg 0)) = true := by
+  decide +kernel
+
+/-- Rewrite the source and every certificate suffix together, isolating the erased argument check. -/
+def liveErasedArg : Nat → MonoCode → MonoCode
+  | 0, code => code
+  | fuel + 1, .letBind dst rhs body => .letBind dst rhs (liveErasedArg fuel body)
+  | fuel + 1, .jp j ps jb body => .jp j ps (liveErasedArg fuel jb) (liveErasedArg fuel body)
+  | fuel + 1, .cases discr alts dflt =>
+    .cases discr (alts.map fun (tag, ps, body) => (tag, ps, liveErasedArg fuel body))
+      (dflt.map (liveErasedArg fuel))
+  | _ + 1, .jmp 10 _ => jump true
+  | _ + 1, code => code
+
+def badErasedCert : LowerCert :=
+  { evidence.lowerCert with nodes := evidence.lowerCert.nodes.map fun n =>
+      { n with srcCode := liveErasedArg 16 n.srcCode } }
+
+theorem live_erased_argument_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI (source true) [] target badErasedCert = false := by
+  decide +kernel
+
+def swappedTarget : Program :=
+  { target with entry.blocks := target.entry.blocks.map fun b =>
+      if b.id == 3 then { b with term := .jmp 2 #[1, 0] } else b }
+
+theorem swapped_live_arguments_rejected :
+    LowerABIEndToEnd.validateLowerProgramABI (source false) [] swappedTarget evidence.lowerCert = false := by
+  decide +kernel
+
+theorem negative_targets_cfg :
+    checkProgramCFG target = true ∧ checkProgramCFG swappedTarget = true := by
+  decide +kernel
+
+/-- Candidate rejection preserves the actual jump-check failure for diagnostics. -/
+theorem swapped_diagnostic :
+    LowerTrace.emitRaw (source false).entry swappedTarget (source false) [] =
+      .error "replay join block 2: replay jump rejected" := by
+  kernel_refl_before
+
+/-- The original diagnostic remains appropriate when no block has a compatible arity. -/
+theorem empty_candidates_diagnostic :
+    LowerTrace.emitRaw (source false).entry
+      { target with entry.blocks := target.entry.blocks.map fun b => { b with params := #[] } }
+      (source false) [] = .error "no checked replay join block" := by
+  kernel_refl_before
+
+/-- The live-to-erased mutation reaches and fails the generalized jump checker itself. -/
+theorem live_erased_jump_check_rejected :
+    let ctx : LowerCtx := ⟨source true, [], target, badErasedCert⟩
+    badErasedCert.nodes.toList.any (fun n => match n.srcCode with
+      | .jmp j args => !LowerControl.checkJmp ctx n j args
+      | _ => false) = true := by
+  decide +kernel
+
+end Step98c
+
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -1526,3 +1636,23 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.negative_targets_cfg
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98b.cursor_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.erased_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.erased_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.erased_cursor_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.erased_entry_order
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.live_erased_argument_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.swapped_live_arguments_rejected
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.negative_targets_cfg
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.swapped_diagnostic
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.empty_candidates_diagnostic
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98c.live_erased_jump_check_rejected

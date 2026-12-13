@@ -185,7 +185,13 @@ private def chooseBlock (attempt : Block → ReplayM Nat) : List Block → Repla
     let counted := { st with joinAttempts := st.joinAttempts + 1 }
     match (attempt b).run counted with
     | .ok result => .ok result
-    | .error _ => (chooseBlock attempt bs).run counted
+    | .error cause =>
+      match (chooseBlock attempt bs).run counted with
+      | .ok result => .ok result
+      | .error nested =>
+        if nested == "no checked replay join block" then
+          .error s!"replay join block {b.id}: {cause}"
+        else .error nested
 
 private def context (source : MonoProgram) (p : Program) : ReplayM LowerCtx := do
   return ⟨source, [], p, ⟨(← get).nodes, 0, (← get).helpers⟩⟩
@@ -309,6 +315,43 @@ private def usesJoin (j : MonoVar) : Nat → MonoCode → Bool
       dflt.any (usesJoin j fuel)
   | _ + 1, .jmp k _ => k == j
   | _ + 1, _ => false
+
+/-- Infer a source-order erasure mask from an incoming jump, following static aliases and fields.
+    Unknown values remain live. The checker independently verifies every incoming edge. -/
+private def incomingJoinMask (j : MonoVar) : Nat → VarMap → MonoCode → Option (List Bool)
+  | 0, _, _ => none
+  | fuel + 1, vars, .letBind dst rhs body =>
+    let rep : Option VarRep := match rhs with
+      | .atom a => (atomRep vars a).toOption
+      | .ctor tag args => (args.mapM (atomRep vars)).toOption.map (.ctorTag tag ·)
+      | .proj idx src => match vars.lookup? src with
+        | some (.ctorTag _ fs) => fs[idx]?
+        | some (.joinedStep _ _) => if idx == 1 then some .erased else none
+        | _ => none
+      | _ => none
+    let saved := vars.filter (fun q => q.1 != dst)
+    incomingJoinMask j fuel (rep.toList.map (dst, ·) ++ saved) body
+  | fuel + 1, vars, .jp k _ jb body =>
+    incomingJoinMask j fuel vars jb <|> if k == j then none else incomingJoinMask j fuel vars body
+  | fuel + 1, vars, .cases discr alts dflt =>
+    let arms := alts.findSome? fun (_, ps, body) =>
+      let fields := match vars.lookup? discr with
+        | some (.ctorTag _ fs) => fs
+        | some (.joinedStep _ payload) => [.reg payload, .erased]
+        | _ => []
+      let armVars := ps.zip fields ++ vars.filter (fun q => !ps.contains q.1)
+      incomingJoinMask j fuel armVars body
+    arms <|> dflt.bind (incomingJoinMask j fuel vars)
+  | _ + 1, vars, .jmp k args =>
+    if k == j then some (args.map fun a => (atomRep vars a).toOption == some .erased) else none
+  | _ + 1, _, _ => none
+
+/-- Assign registers only to live source positions, rejecting any leftover or missing slot. -/
+private def joinReps : List Bool → List VReg → Option (List VarRep)
+  | [], [] => some []
+  | true :: mask, regs => (joinReps mask regs).map (.erased :: ·)
+  | false :: mask, r :: regs => (joinReps mask regs).map (.reg r :: ·)
+  | _, _ => none
 
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
@@ -614,15 +657,27 @@ private def replay (source : MonoProgram) (p : Program) :
     | .jp j ps jb body =>
       let id := reserved
       let f ← requireSome "missing replay join function" (loc.func? p)
-      let arityOk := f.blocks.toList.filter (fun b => b.params.size == ps.length)
-      let candidates := if (← get).pruneJoins && usesJoin j 512 body then
-          let inc := joinCandidates f ps.length
-          inc ++ arityOk.filter (fun b => !(inc.any (·.id == b.id)))
-        else arityOk
+      let mask := incomingJoinMask j 512 vars body
+      let liveArity := mask.map (fun bs => bs.count false)
+      let prune := (← get).pruneJoins && usesJoin j 512 body
+      let ordered (arity : Nat) : List Block :=
+        let compatible := f.blocks.toList.filter (fun b => b.params.size == arity)
+        if prune then
+          let inc := joinCandidates f arity
+          inc ++ compatible.filter (fun b => !(inc.any (·.id == b.id)))
+        else compatible
+      let candidates := ordered ps.length ++ match liveArity with
+        | some arity => if arity < ps.length then ordered arity else []
+        | none => []
       chooseBlock (fun blk => do
-        if blk.params.size != ps.length then throw "replay join arity"
+        let reps ← if blk.params.size == ps.length then
+            pure (blk.params.toList.map VarRep.reg)
+          else do
+            let bs ← requireSome "missing replay join erasure mask" mask
+            unless bs.length == ps.length do throw "replay join source arity"
+            requireSome "replay join erased arity" (joinReps bs blk.params.toList)
         let captured := vars.filter (fun q => !ps.contains q.1)
-        let entryVars := ps.zip (blk.params.toList.map VarRep.reg) ++ captured
+        let entryVars := ps.zip reps ++ captured
         let entryLoc : IRLoc := ⟨loc.helperLabel?, blk.id, 0⟩
         let key : ReplayKey := ⟨jb, entryLoc, entryVars, jpMap, kont, depth⟩
         let entry ← match memoLookup (← get).memo key with

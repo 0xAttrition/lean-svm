@@ -2091,74 +2091,72 @@ theorem checkJmp_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {j : M
             cases hbt : blockAt ctx n tgt with
             | none => simp [hT, hq, hs, hbt] at h
             | some tb =>
-              simp only [hT, hq, hs, hbt, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
-                List.contains_iff_mem] at h
-              obtain ⟨hsucc, ⟨⟨⟨hEdge, hflds⟩, hsnd⟩, hnd⟩, hdrop⟩ := h
-              have hqm : q ∈ n.jpMap := List.mem_of_find?_eq_some hq
-              have hqj : q.1 = j := by simpa using List.find?_some hq
-              obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩, hm, hh, hsp,
-                hro, hv, hj⟩ := (id hrel)
-              cases hms
-              have hj0 := hj
-              obtain ⟨tb', hbt', hfind, _, hndp, hprot, hloc, hdep, hstep⟩ :=
-                edge_run hT rfl hEdge hf hb hblk hstmts
-              have htb : tb' = tb := Option.some.inj (hbt'.symm.trans hbt)
-              subst htb
-              refine ⟨q.2, hsucc, s, ks, _, cs, hs, StackSegs.of_segs (IRSegs.single hstep) cs, ?_⟩
-              unfold jmpTarget at hJ
-              cases hfj : env.findJp j with
-              | none => simp [hfj] at hJ
-              | some jp =>
-                cases hev : evalAtoms env args with
-                | none => simp [hfj, hev] at hJ
-                | some xs =>
-                  simp only [hfj, hev, Option.map_eq_some_iff, Prod.mk.injEq] at hJ
-                  obtain ⟨e1, hbind, rfl, rfl⟩ := hJ
-                  cases hj0 with
-                  | mk h1 h2 =>
-                    obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, hcap⟩ := h1 q hqm
-                    have hfi' : findJpIn env.jps j = some jp0 := hqj ▸ hfi
-                    have hjp : jp0 = jp := Option.some.inj (hfi'.symm.trans hfj)
-                    have hs0 : s0 = s := Option.some.inj (hn0.symm.trans hs)
-                    subst hjp
-                    subst hs0
-                    obtain ⟨vs, hevs, hml⟩ := fields_sound' hv hflds
-                    have hvs : vs = xs := Option.some.inj (hevs.symm.trans hev)
-                    subst hvs
-                    have hlen : jp0.params.length = args.length :=
-                      (bindAll_length _ _ _ _ hbind).trans
-                        ((matchesList_length _ _ hml).symm.trans
-                          (checkFields_length _ _ _ hflds).symm)
-                    rw [hlen] at hpar
-                    have hxs := matchesList_regs _ _ hml
-                    have hndps : listNoDup jp0.params = true := hpar ▸ hnd
-                    have htake : s0.varMap.take args.length =
-                        jp0.params.zip (tb'.params.toList.map VarRep.reg) := by
-                      rw [← hpar, ← hsnd]
-                      exact (zip_fst_snd _).symm
-                    refine jump_rel hrel hfind hloc hdep hb0.symm ?_ ?_ (.step hstep (.refl _))
-                    · intro p hp
-                      have hsplit : p ∈ s0.varMap.take args.length ∨ p ∈ s0.varMap.drop args.length := by
-                        rw [← List.mem_append, List.take_append_drop]
-                        exact hp
-                      rcases hsplit with ht | hdr
-                      · rw [htake] at ht
-                        obtain ⟨x0, r0⟩ := p
-                        obtain ⟨b, hr, hxb⟩ := mem_zip_map VarRep.reg _ _ x0 r0 ht
-                        subst hr
-                        rw [hxs] at hbind
-                        obtain ⟨w, hw1, hw2⟩ := bind_regs ic.st.vregs jp0.params tb'.params.toList
-                          irArgs.toList ic.st _ e1 hbind hndps hndp x0 b hxb
-                        exact ⟨.scalar w, hw1, hw2⟩
-                      · have hdp := hdrop p hdr
-                        have hpn : p.1 ∉ jp0.params := hpar ▸ hdp.1
-                        obtain ⟨val, hjv, hmt⟩ := hcap p (List.mem_of_mem_drop hdr) hpn
-                        exact ⟨val, (bindAll_not_mem jp0.params vs _ e1 hbind hpn).trans hjv,
-                          matches_bbp tb'.params irArgs ic.st hdp.2 hmt⟩
-                    · have hjr := JpEnvRel.jmp hj hqm (by simpa only [hqj] using hJ0) hs
-                      exact jp_bbp tb'.params irArgs hprot hjr
+              cases hfields : joinFields ((s.varMap.take args.length).map Prod.snd)
+                  tb.params.toList irArgs.toList with
+              | none => simp only [hT, hq, hs, hbt, hfields, Bool.and_false, Bool.false_eq_true] at h
+              | some fields =>
+                simp only [hT, hq, hs, hbt, hfields, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
+                  List.contains_iff_mem] at h
+                obtain ⟨hsucc, ⟨⟨⟨hEdge, hflds⟩, hsnd⟩, hnd⟩, hdrop⟩ := h
+                have hqm : q ∈ n.jpMap := List.mem_of_find?_eq_some hq
+                have hqj : q.1 = j := by simpa using List.find?_some hq
+                obtain ⟨_, env0, k0, mc0, hms, _, hk, hd, hf, hb, ⟨blk, hblk, hstmts⟩, hm, hh, hsp,
+                  hro, hv, hj⟩ := (id hrel)
+                cases hms
+                have hj0 := hj
+                obtain ⟨tb', hbt', hfind, _, hndp, hprot, hloc, hdep, hstep⟩ :=
+                  edge_run hT rfl hEdge hf hb hblk hstmts
+                have htb : tb' = tb := Option.some.inj (hbt'.symm.trans hbt)
+                subst htb
+                refine ⟨q.2, hsucc, s, ks, _, cs, hs, StackSegs.of_segs (IRSegs.single hstep) cs, ?_⟩
+                unfold jmpTarget at hJ
+                cases hfj : env.findJp j with
+                | none => simp [hfj] at hJ
+                | some jp =>
+                  cases hev : evalAtoms env args with
+                  | none => simp [hfj, hev] at hJ
+                  | some xs =>
+                    simp only [hfj, hev, Option.map_eq_some_iff, Prod.mk.injEq] at hJ
+                    obtain ⟨e1, hbind, rfl, rfl⟩ := hJ
+                    cases hj0 with
+                    | mk h1 h2 =>
+                      obtain ⟨jp0, s0, hfi, hn0, hb0, hpar, hcap⟩ := h1 q hqm
+                      have hfi' : findJpIn env.jps j = some jp0 := hqj ▸ hfi
+                      have hjp : jp0 = jp := Option.some.inj (hfi'.symm.trans hfj)
+                      have hs0 : s0 = s := Option.some.inj (hn0.symm.trans hs)
+                      subst hjp
+                      subst hs0
+                      obtain ⟨vs, hevs, hml⟩ := fields_sound' hv hflds
+                      have hvs : vs = xs := Option.some.inj (hevs.symm.trans hev)
+                      subst hvs
+                      have hlen : jp0.params.length = args.length :=
+                        (bindAll_length _ _ _ _ hbind).trans
+                          ((matchesList_length _ _ hml).symm.trans
+                            (checkFields_length _ _ _ hflds).symm)
+                      rw [hlen] at hpar
+                      have hndps : listNoDup jp0.params = true := hpar ▸ hnd
+                      have htake : s0.varMap.take args.length =
+                          jp0.params.zip ((s0.varMap.take args.length).map Prod.snd) := by
+                        rw [← hpar]
+                        exact (zip_fst_snd _).symm
+                      have hpost := joinFields_matches _ _ _ _ _ hfields
+                        (bpv_zip ic.st.vregs tb'.params.toList irArgs.toList ic.st hndp) hml
+                      refine jump_rel hrel hfind hloc hdep hb0.symm ?_ ?_ (.step hstep (.refl _))
+                      · intro p hp
+                        have hsplit : p ∈ s0.varMap.take args.length ∨ p ∈ s0.varMap.drop args.length := by
+                          rw [← List.mem_append, List.take_append_drop]
+                          exact hp
+                        rcases hsplit with ht | hdr
+                        · rw [htake] at ht
+                          exact bindAll_zip_matches jp0.params _ vs _ e1 hbind hndps hpost p.1 p.2 ht
+                        · have hdp := hdrop p hdr
+                          have hpn : p.1 ∉ jp0.params := hpar ▸ hdp.1
+                          obtain ⟨val, hjv, hmt⟩ := hcap p (List.mem_of_mem_drop hdr) hpn
+                          exact ⟨val, (bindAll_not_mem jp0.params vs _ e1 hbind hpn).trans hjv,
+                            matches_bbp tb'.params irArgs ic.st hdp.2 hmt⟩
+                      · have hjr := JpEnvRel.jmp hj hqm (by simpa only [hqj] using hJ0) hs
+                        exact jp_bbp tb'.params irArgs hprot hjr
       | _ => simp [hT] at h
-
 
 theorem joinedArm_sound {ctx : LowerCtx} {n : LowerNode} [JumpGuard ctx n] {payload : VReg}
     {ps : List MonoVar} {body : MonoCode} {tgt : BlockId}
@@ -5704,3 +5702,7 @@ end LeanSVM.Compiler.LowerABIEndToEnd
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.switchArm_sound
 
 #print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkSwitchChain_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkJp_sound
+
+#print axioms LeanSVM.Compiler.LowerABIEndToEnd.OrdinaryLift.Control.checkJmp_sound
