@@ -89,8 +89,8 @@ private def consumerReg? (vars : VarMap) (dst : MonoVar) (body : MonoCode) (blk 
     | .var v => v == dst
     | _ => false)).map (·.2)
 
-/-- Bindings use actual emitted destinations. Entry error literals stay static for the
-    entry-return rule. Helper error payloads materialize before their output-slot stores. -/
+/-- Bindings use emitted destinations. Entry error literals stay static except at pending
+    joined inline returns. Helper error payloads materialize before their output-slot stores. -/
 private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars : VarMap) (loc : IRLoc)
     (dst : MonoVar) (rhs : MonoRhs)
     (body : MonoCode) (jpMap : List (MonoVar × Nat)) (kont : KontMode) (depth : Option Nat) :
@@ -105,6 +105,11 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
       | _ => false
     match rep with
     | .constScalar c =>
+      if kont.site.isSome then
+        if let [.constImm rPay v, .constImm rTag 1] := ss then
+          if let .jmp _ args := blk.term then
+            if v == c && args == #[rTag, rPay] then
+              return (.val, .reg rPay, advance loc 1)
       if !staticError || loc.helperLabel?.isSome then
         if let .constImm r v :: _ := ss then
           if v == c then return (.val, .reg r, advance loc 1)
@@ -373,10 +378,13 @@ private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRu
 private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
   modify fun st => { st with nodes := st.nodes.modify id (fun n => { n with succs }) }
 
-/-- Every return of an inline invocation must agree on its reserved resume cursor. -/
+/-- Every return agrees on both the reserved resume cursor and its result representation. -/
 private def inlineReturn (id dst : Nat) (loc : IRLoc) (rep : VarRep) : ReplayM Unit := do
   if let some (_, previous) := (← get).inlineResumes.find? (fun q => q.1 == id) then
     unless previous == loc do throw "replay inline returns disagree on resume location"
+    let resume ← requireSome "missing replay inline resume" (← get).nodes[id]?
+    unless resume.varMap.lookup? dst == some rep do
+      throw "replay inline returns disagree on resume representation"
   else
     modify fun st => { st with inlineResumes := (id, loc) :: st.inlineResumes }
   modify fun st => { st with nodes := st.nodes.modify id fun n =>
@@ -508,6 +516,19 @@ private def usesJoin (j : MonoVar) : Nat → MonoCode → Bool
   | _ + 1, .jmp k _ => k == j
   | _ + 1, _ => false
 
+/-- Only erasure is inferred here. Register 0 stands for an unknown live result,
+    never an actual register assignment. Incoming edges are independently checked. -/
+private def primitiveJoinLayout (fn : Lean.Name) : Option VarRep :=
+  if (storeOps.lookup fn).isSome then some (.ctorTag 0 [.erased, .erased])
+  else if (loadOps.lookup fn).isSome || fn == `LeanSVM.rawStackAlloc ||
+      fn == `LeanSVM.sysSecp256k1Recover || fn == `LeanSVM.sysCreateProgramAddress then
+    some (.ctorTag 0 [.reg 0, .erased])
+  else if let some (_, _, scalar) := LowerExtract.syscallModel? fn then
+    some (.ctorTag 0 [if scalar then .reg 0 else .erased, .erased])
+  else if fn == `LeanSVM.sysLog then some (.ctorTag 0 [.erased, .erased])
+  else if fn == `Unit.unit || fn == `PUnit.unit then some .erased
+  else none
+
 /-- Infer a source-order erasure mask from an incoming jump, following static aliases and fields.
     Unknown values remain live. The checker independently verifies every incoming edge. -/
 private def incomingJoinMask (j : MonoVar) : Nat → VarMap → MonoCode → Option (List Bool)
@@ -515,11 +536,13 @@ private def incomingJoinMask (j : MonoVar) : Nat → VarMap → MonoCode → Opt
   | fuel + 1, vars, .letBind dst rhs body =>
     let rep : Option VarRep := match rhs with
       | .atom a => (atomRep vars a).toOption
-      | .ctor tag args => (args.mapM (atomRep vars)).toOption.map (.ctorTag tag ·)
+      | .ctor tag args => some (.ctorTag tag (args.map fun a =>
+          (atomRep vars a).toOption.getD (.reg 0)))
       | .proj idx src => match vars.lookup? src with
         | some (.ctorTag _ fs) => fs[idx]?
         | some (.joinedStep _ _) => if idx == 1 then some .erased else none
         | _ => none
+      | .app fn _ => primitiveJoinLayout fn
       | _ => none
     let saved := vars.filter (fun q => q.1 != dst)
     incomingJoinMask j fuel (rep.toList.map (dst, ·) ++ saved) body
@@ -705,7 +728,8 @@ private def replay (source : MonoProgram) (p : Program) :
                     let _ ← replay source p fuel body resume.irLoc resume.varMap [] kont depth (some resumeId)
                     let ctx ← context source p
                     let n ← requireSome "missing inline loop entry" ctx.cert.nodes[id]?
-                    unless LowerInline.checkInlineLoopEntryWith LowerInline.savedTo ctx n do throw "replay inline loop entry rejected"
+                    unless LowerInline.checkInlineLoopEntryWith LowerInline.savedTo ctx n do
+                      throw "replay inline loop entry rejected"
                     return id
             if body == .ret dst then
               if let .loop _ _ := kont then

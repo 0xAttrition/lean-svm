@@ -2616,7 +2616,7 @@ def outerSSABackedge : Program :=
   { outerTarget with entry.blocks := outerTarget.entry.blocks.map fun b =>
     if b.id == 7 then { b with term := .jmp 1 #[26] } else b }
 
-/-- Structural gates and node 11 pass; only capture preservation fails at entry node 6. -/
+/-- Structural gates and node 11 pass. Only capture preservation fails at entry node 6. -/
 theorem outer_ssa_backedge_entry_discriminates :
     checkProgramCFG outerSSABackedge = true ∧
     checkFuncSSA outerSSABackedge.entry.params outerSSABackedge.entry.blocks.toList = true ∧
@@ -2635,6 +2635,98 @@ theorem outer_ssa_backedge_entry_discriminates :
   decide +kernel
 
 end Step98e2
+
+namespace Step98f2
+
+/-- Entry inline errors materialize distinct payloads before the shared tag/payload join. -/
+def matcherError (dst : MonoVar) (code : UInt64) : MonoCode :=
+  .letBind dst (.atom (.lit (.uint64 code)))
+    (.letBind (dst + 1) (.ctor 1 [.var dst, .var 11]) (.ret (dst + 1)))
+
+def matcherSource : MonoProgram :=
+  ⟨`matcherEntry, [⟨`matcherEntry, [0],
+    .letBind 1 (.app `matcherDispatch [.var 0, .erased])
+      (.cases 1 [(0, [2, 3], .ret 2), (1, [4, 5], .ret 4)] none)⟩,
+    ⟨`matcherDispatch, [10, 11], .cases 10 [(0, [], matcherError 20 12884901888)]
+      (some (matcherError 22 123))⟩]⟩
+
+def matcherTarget : Program :=
+  { entry := { name := "matcherEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .brCmpImm .eq 0 0 2 #[] 8 #[] },
+      { id := 2, stmts := #[.constImm 3 12884901888, .constImm 4 1], term := .jmp 1 #[4, 3] },
+      { id := 8, stmts := #[.constImm 5 123, .constImm 6 1], term := .jmp 1 #[6, 5] },
+      { id := 1, params := #[1, 2], term := .brCmpImm .eq 1 0 3 #[] 4 #[] },
+      { id := 3, term := .ret 2 }, { id := 4, term := .ret 2 }] }
+    rodata := ByteArray.empty }
+
+/-- Both store continuations project erased state and pass six source arguments to five IR slots. -/
+def incentivesStore : MonoCode :=
+  .letBind 30 (.app `LeanSVM.rawStoreU64 [.var 0, .var 1, .erased])
+    (.cases 30 [(0, [31, 32], .letBind 33 (.proj 1 30)
+      (.jmp 20 [.var 0, .var 1, .var 2, .var 3, .var 4, .var 33]))] none)
+
+def incentivesSource : MonoProgram :=
+  ⟨`incentivesEntry, [⟨`incentivesEntry, [0],
+    .letBind 1 (.atom (.lit (.uint64 7)))
+      (.letBind 2 (.atom (.lit (.uint64 8)))
+        (.letBind 3 (.atom (.lit (.uint64 9)))
+          (.letBind 4 (.atom (.lit (.uint64 10)))
+            (.jp 20 [10, 11, 12, 13, 14, 15] (.ret 10)
+              (.cases 0 [(0, [], incentivesStore)] (some incentivesStore))))))⟩]⟩
+
+def incentivesTarget : Program :=
+  { entry := { name := "incentivesEntry", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 1 7, .constImm 2 8, .constImm 3 9, .constImm 4 10],
+        term := .brCmpImm .eq 0 0 2 #[] 3 #[] },
+      { id := 1, params := #[5, 6, 7, 8, 9], term := .ret 5 },
+      { id := 2, stmts := #[.store .b8 0 0 1], term := .jmp 1 #[0, 1, 2, 3, 4] },
+      { id := 3, stmts := #[.store .b8 0 0 1], term := .jmp 1 #[0, 1, 2, 3, 4] }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "step98f2_evidence" fixture:ident : term => do
+  let (source, target) := if fixture.getId == `matcher then
+      (matcherSource, matcherTarget)
+    else (incentivesSource, incentivesTarget)
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "Step98f2 {fixture}: {msg}"
+  | .ok ev => return toExpr ev
+
+def matcherEvidence : LowerEvidence := step98f2_evidence matcher
+def incentivesEvidence : LowerEvidence := step98f2_evidence incentives
+
+theorem matcher_emitRaw :
+    LowerTrace.emitRaw matcherSource.entry matcherTarget matcherSource [] = .ok matcherEvidence := by
+  kernel_refl_before
+
+theorem matcher_validated :
+    LowerABIEndToEnd.validateLowerProgramABI matcherSource [] matcherTarget matcherEvidence.lowerCert = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI matcherSource [] matcherTarget matcherEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+theorem matcher_joined_resume :
+    matcherEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.irLoc == IRLoc.mk none 1 0 && n.varMap.lookup? 1 == some (.joinedStep 1 2)) = true := by
+  decide +kernel
+
+theorem incentives_emitRaw :
+    LowerTrace.emitRaw incentivesSource.entry incentivesTarget incentivesSource [] = .ok incentivesEvidence := by
+  kernel_refl_before
+
+theorem incentives_validated :
+    LowerABIEndToEnd.validateLowerProgramABI incentivesSource [] incentivesTarget incentivesEvidence.lowerCert = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI incentivesSource [] incentivesTarget incentivesEvidence.lowerCert
+      .allocationCursor = true := by
+  decide +kernel
+
+theorem incentives_erased_join :
+    incentivesEvidence.lowerCert.nodes.toList.any (fun n =>
+      n.irLoc == IRLoc.mk none 1 0 && n.varMap.take 6 ==
+        [(10, .reg 5), (11, .reg 6), (12, .reg 7), (13, .reg 8), (14, .reg 9), (15, .erased)]) = true := by
+  decide +kernel
+
+end Step98f2
 
 end LeanSVM.Compiler.LowerTraceRegression
 
@@ -2834,3 +2926,15 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.outer_ssa_backedge_entry_discriminates
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2.nested_scoped_loop_entry
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.matcher_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.matcher_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.matcher_joined_resume
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.incentives_emitRaw
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.incentives_validated
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98f2.incentives_erased_join
