@@ -338,12 +338,13 @@ def siteMode? (ctx : LowerCtx) (n : LowerNode) : Option Mode := do
     pure (some ⟨out, extra, unitOK⟩)
   | _, _ => none
 
-/-- All syntactically recognized call sites for a helper must select the same convention. -/
+/-- Only call-rule nodes select the convention, even when other nodes share their IR location. -/
 def classification? (ctx : LowerCtx) (label : String) : Option Mode := do
   let sites := ctx.cert.nodes.toList.filter (fun n =>
-    match callSyntax? ctx n with
-    | some c => c.label == label
-    | none => false)
+    (n.rule == .helperCall || n.rule == .argPack) &&
+      match callSyntax? ctx n with
+      | some c => c.label == label
+      | none => false)
   let first :: rest := sites | pure none
   let m ← siteMode? ctx first
   if rest.all (fun n => siteMode? ctx n == some m) then pure m else none
