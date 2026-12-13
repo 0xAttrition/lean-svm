@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerScalar
+import LeanSVM.Compiler.LowerValue
 import LeanSVM.Verify.Hygiene
 
 /-!
@@ -9,7 +9,7 @@ Modular leaf lemmas for fact-checked zero-instruction widening (`UInt8/16/32.toU
 namespace LeanSVM.Compiler.LowerWidenZeroStep
 
 open LeanSVM.Compiler.LowerSource LeanSVM.Compiler.LowerSemantics
-open LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerScalar
+open LeanSVM.Compiler.LowerRegFacts
 open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerProofs
 open LeanSVM.Compiler.LowerCertificate
 
@@ -23,23 +23,29 @@ theorem widen_zero_step_evalPrim (ro : MonoRodata) (mc : MonoMach)
       (fn = `UInt32.toUInt64 ∧ w &&& 4294967295 = w)) :
     evalPrim ro fn [.scalar w] mc = .val (.scalar w) mc := by
   rcases h with ⟨rfl, hw⟩ | ⟨rfl, hw⟩ | ⟨rfl, hw⟩ | ⟨rfl, hw⟩ | ⟨rfl, hw⟩ | ⟨rfl, hw⟩
-  · rw [eval_un false ro _ (.conv .m8) (by rfl) w w mc]
-    show RhsOut.val (.scalar (w &&& 255)) mc = RhsOut.val (.scalar w) mc
+  · change RhsOut.val (.scalar ((w &&& 255) &&& 65535)) mc = RhsOut.val (.scalar w) mc
+    rw [UInt64.and_assoc]
+    change RhsOut.val (.scalar (w &&& 255)) mc = RhsOut.val (.scalar w) mc
     rw [hw]
-  · rw [eval_un false ro _ (.conv .m8) (by rfl) w w mc]
-    show RhsOut.val (.scalar (w &&& 255)) mc = RhsOut.val (.scalar w) mc
+  · change RhsOut.val (.scalar ((w &&& 255) &&& 4294967295)) mc = RhsOut.val (.scalar w) mc
+    rw [UInt64.and_assoc]
+    change RhsOut.val (.scalar (w &&& 255)) mc = RhsOut.val (.scalar w) mc
     rw [hw]
-  · rw [eval_un false ro _ (.conv .m8) (by rfl) w w mc]
-    show RhsOut.val (.scalar (w &&& 255)) mc = RhsOut.val (.scalar w) mc
+  · change RhsOut.val (.scalar ((w &&& 255) &&& 18446744073709551615)) mc = RhsOut.val (.scalar w) mc
+    rw [UInt64.and_assoc]
+    change RhsOut.val (.scalar (w &&& 255)) mc = RhsOut.val (.scalar w) mc
     rw [hw]
-  · rw [eval_un false ro _ (.conv .m16) (by rfl) w w mc]
-    show RhsOut.val (.scalar (w &&& 65535)) mc = RhsOut.val (.scalar w) mc
+  · change RhsOut.val (.scalar ((w &&& 65535) &&& 4294967295)) mc = RhsOut.val (.scalar w) mc
+    rw [UInt64.and_assoc]
+    change RhsOut.val (.scalar (w &&& 65535)) mc = RhsOut.val (.scalar w) mc
     rw [hw]
-  · rw [eval_un false ro _ (.conv .m16) (by rfl) w w mc]
-    show RhsOut.val (.scalar (w &&& 65535)) mc = RhsOut.val (.scalar w) mc
+  · change RhsOut.val (.scalar ((w &&& 65535) &&& 18446744073709551615)) mc = RhsOut.val (.scalar w) mc
+    rw [UInt64.and_assoc]
+    change RhsOut.val (.scalar (w &&& 65535)) mc = RhsOut.val (.scalar w) mc
     rw [hw]
-  · rw [eval_un false ro _ (.conv .m32) (by rfl) w w mc]
-    show RhsOut.val (.scalar (w &&& 4294967295)) mc = RhsOut.val (.scalar w) mc
+  · change RhsOut.val (.scalar ((w &&& 4294967295) &&& 18446744073709551615)) mc = RhsOut.val (.scalar w) mc
+    rw [UInt64.and_assoc]
+    change RhsOut.val (.scalar (w &&& 4294967295)) mc = RhsOut.val (.scalar w) mc
     rw [hw]
 
 def widenMask? : Lean.Name → Option UInt64

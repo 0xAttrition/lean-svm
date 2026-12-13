@@ -3046,6 +3046,92 @@ theorem mask_fact_transfers :
 
 end Step98e2e
 
+namespace Step98e2eZeroStep
+
+open LowerRegFacts LowerScalar LowerWidenZeroStep
+
+/-- The conversion lies between the byte load and an unrelated constant/comparison slice. -/
+def source : MonoProgram :=
+  ⟨`widenEntry, [⟨`widenEntry, [0],
+    .letBind 4 (.app `LeanSVM.rawLoadU8 [.var 0, .erased])
+      (.cases 4 [(0, [1, 5],
+        .letBind 6 (.app `UInt8.toUInt64 [.var 1])
+          (.letBind 2 (.atom (.lit (.uint64 8)))
+            (.letBind 3 (.app `UInt64.decLt [.var 6, .var 2]) (.ret 3))))] none)⟩]⟩
+
+def target : Program :=
+  { entry := { name := "widenEntry", params := #[0], blocks := #[{
+      id := 0, stmts := #[.load .b1 12 0 0, .constImm 13 8, .cmp .ult 14 12 13], term := .ret 14 }] }
+    rodata := ByteArray.empty }
+
+open Lean Elab Term in
+elab "widen_evidence" : term => do
+  match LowerTrace.emitRaw source.entry target source [] with
+  | .error msg => throwError "zero-step widening replay: {msg}"
+  | .ok ev => return toExpr ev
+
+def evidence : LowerEvidence := widen_evidence
+
+def ctx : LowerCtx := ⟨source, [], target, evidence.lowerCert⟩
+
+def node : LowerNode :=
+  (ctx.cert.nodes.toList.find? fun n => match n.srcCode with
+    | .letBind _ (.app `UInt8.toUInt64 _) _ => true
+    | _ => false).getD
+      ⟨0, .unreach, ⟨none, 0, 0⟩, [], [], none, .scalar, [], .direct none⟩
+
+theorem replay_zero_step :
+    LowerTrace.emitRaw source.entry target source [] = .ok evidence := by
+  kernel_refl_before
+
+theorem masked_zero_step_accepted :
+    hasMask (atLoc target (computeRegFacts target) node.irLoc) 12 255 = true ∧
+    node.irLoc.stmtIdx = 1 ∧
+    checkWidenZeroStep ctx node = true ∧
+    checkScalarFactsWith false ctx node = true ∧
+    checkScalarFactsWith true ctx node = true ∧
+    LowerABIEndToEnd.validateLowerNodeABI ctx node = true ∧
+    LowerABIEndToEnd.checkABICoreFacts ctx node .exactHost = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert .exactHost = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI source [] target evidence.lowerCert .allocationCursor = true := by
+  decide +kernel
+
+/-- An otherwise well-linked zero-step certificate cannot widen the unmasked entry register. -/
+def unmaskedSource : MonoProgram :=
+  ⟨`widenEntry, [⟨`widenEntry, [0], .letBind 1 (.app `UInt8.toUInt64 [.var 0]) (.ret 1)⟩]⟩
+
+def unmaskedTarget : Program :=
+  { entry := { name := "widenEntry", params := #[0], blocks := #[{ id := 0, term := .ret 0 }] }
+    rodata := ByteArray.empty }
+
+def unmaskedNode : LowerNode :=
+  { id := 0, srcCode := .letBind 1 (.app `UInt8.toUInt64 [.var 0]) (.ret 1)
+    irLoc := ⟨none, 0, 0⟩, varMap := [(0, .reg 0)], jpMap := [], callDepth? := some 0
+    rule := .scalar, succs := [1] }
+
+def unmaskedCert : LowerCert :=
+  { nodes := #[unmaskedNode,
+      { id := 1, srcCode := .ret 1, irLoc := ⟨none, 0, 0⟩, varMap := [(1, .reg 0), (0, .reg 0)]
+        jpMap := [], callDepth? := some 0, rule := .ret, succs := [] }]
+    entry := 0, helpers := #[] }
+
+def unmaskedCtx : LowerCtx := ⟨unmaskedSource, [], unmaskedTarget, unmaskedCert⟩
+
+theorem unmasked_zero_step_rejected :
+    hasMask (atLoc unmaskedTarget (computeRegFacts unmaskedTarget) unmaskedNode.irLoc) 0 255 = false ∧
+    checkWidenZeroStep unmaskedCtx unmaskedNode = false ∧
+    checkScalarFactsWith false unmaskedCtx unmaskedNode = false ∧
+    checkScalarFactsWith true unmaskedCtx unmaskedNode = false ∧
+    LowerABIEndToEnd.validateLowerNodeABI unmaskedCtx unmaskedNode = false ∧
+    LowerABIEndToEnd.checkABICoreFacts unmaskedCtx unmaskedNode .exactHost = false ∧
+    Step98e2e.exactHostIsolated unmaskedCtx = true ∧
+    LowerABIEndToEnd.validateLowerProgramABI unmaskedSource [] unmaskedTarget unmaskedCert .exactHost = false ∧
+    LowerABIEndToEnd.validateLowerProgramABI unmaskedSource [] unmaskedTarget unmaskedCert
+      .allocationCursor = false := by
+  decide +kernel
+
+end Step98e2eZeroStep
+
 end LeanSVM.Compiler.LowerTraceRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceRegression."
@@ -3274,3 +3360,7 @@ end LeanSVM.Compiler.LowerTraceRegression
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.wrong_width_rejected
 
 #print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2e.mask_fact_transfers
+
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2eZeroStep.replay_zero_step
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2eZeroStep.masked_zero_step_accepted
+#print axioms LeanSVM.Compiler.LowerTraceRegression.Step98e2eZeroStep.unmasked_zero_step_rejected

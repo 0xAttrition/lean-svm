@@ -155,7 +155,13 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
       ss.take sh.len == sh.stmts a b (LowerScalar.slot ss 0) (LowerScalar.slot ss 1)
         (LowerScalar.slot ss 2) (LowerScalar.slot ss 3) (LowerScalar.slot ss (sh.len - 1))
     let ordinary := [LowerScalar.plan true vars fn args, LowerScalar.plan false vars fn args].filterMap id
-    let some (sh, _, _) := ordinary.find? fitsSlice <|> candidates.find? fitsSlice
+    let matched := ordinary.find? fitsSlice <|> candidates.find? fitsSlice
+    if matched.isNone then
+      if let some m := LowerWidenZeroStep.widenMask? fn then
+        if let [x] := args then
+          if let some r := (LowerScalar.regsWithFacts fs vars x).find? (LowerRegFacts.hasMask fs · m) then
+            return (.scalar, .reg r, loc)
+    let some (sh, _, _) := matched
       | throw s!"unsupported replay application: {fn} {repr args}"
     let rd := LowerScalar.slot ss (sh.len - 1)
     return (.scalar, .reg rd, advance loc sh.len)

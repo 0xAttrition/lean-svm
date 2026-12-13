@@ -1022,11 +1022,20 @@ theorem facts_sound (production : Bool) (ctx : LowerCtx) (n : LowerNode)
   next => contradiction
 
 
+theorem checkWidenZeroStep_sound_abi {ctx n}
+    (h : LowerWidenZeroStep.checkWidenZeroStep ctx n = true) :
+    NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
+  apply LowerWidenZeroStep.checkWidenZeroStep_sound_with (fun hloc hkont hk => ?_) h
+  simpa only [abiK, abiScopedK, hloc, hkont] using hk
+
 def checkFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  checkFactsWith false ctx n || checkFactsWith true ctx n
+  LowerWidenZeroStep.checkWidenZeroStep ctx n ||
+    (checkFactsWith false ctx n || checkFactsWith true ctx n)
 
 theorem checkFacts_sound (ctx : LowerCtx) (n : LowerNode) (h : checkFacts ctx n = true) :
     NodeSimulationWith (withFacts abiK) (ABIInvariant ctx) ctx n := by
+  obtain hz | h := Bool.or_eq_true_iff.mp h
+  · exact checkWidenZeroStep_sound_abi hz
   obtain h | h := Bool.or_eq_true_iff.mp h
   · exact facts_sound false ctx n h
   · exact facts_sound true ctx n h

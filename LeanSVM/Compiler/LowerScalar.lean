@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerValue
+import LeanSVM.Compiler.LowerWidenZeroStep
 import LeanSVM.Verify.Hygiene
 
 namespace LeanSVM.Compiler.LowerScalar
@@ -1003,9 +1003,101 @@ theorem checkScalar_sound : RuleSound checkScalar := by
   · exact checkScalarWith_sound false ctx n h
   · exact checkScalarWith_sound true ctx n h
 
+end LeanSVM.Compiler.LowerScalar
+
+namespace LeanSVM.Compiler.LowerWidenZeroStep
+
+open LeanSVM.Compiler LeanSVM.Compiler.LowerSource LeanSVM.Compiler.LowerSemantics
+open LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerScalar
+open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerProofs
+open LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
+
+/-- Widen only a certified masked operand, preserving the entire target cursor. -/
+def checkWidenZeroStep (ctx : LowerCtx) (n : LowerNode) : Bool :=
+  n.rule == .scalar && match n.srcCode, n.succs with
+  | .letBind dst (.app fn [x]) body, [j] =>
+    match ctx.cert.nodes[j]?, widenMask? fn with
+    | some s, some m =>
+      let facts := atLoc ctx.target (computeRegFacts ctx.target) n.irLoc
+      decide (findDecl ctx.source fn = none) &&
+      decide (s.irLoc = n.irLoc) && decide (s.srcCode = body) &&
+      decide (s.callDepth? = n.callDepth?) && decide (s.kont = n.kont) && decide (s.jpMap = n.jpMap) &&
+      (regsWithFacts facts n.varMap x).any fun r =>
+        hasMask facts r m && s.varMap.all fun p =>
+          if p.1 = dst then decide (p.2 = .reg r) else decide (p ∈ n.varMap)
+    | _, _ => false
+  | _, _ => false
+
+/-- The continuation moves only across equal locations and equal continuation metadata. -/
+theorem checkWidenZeroStep_sound_with {K : KontSpec} {P ctx n}
+    (hmove : ∀ {s x ic k ks cs}, s.irLoc = n.irLoc → s.kont = n.kont →
+      K ctx n x ic k ks cs → K ctx s x ic k ks cs)
+    (h : checkWidenZeroStep ctx n = true) : NodeSimulationWith (withFacts K) P ctx n := by
+  simp only [checkWidenZeroStep, Bool.and_eq_true] at h
+  obtain ⟨_, h⟩ := h
+  split at h
+  next dst fn atom body j hcode hsucc =>
+    split at h
+    next s m hn hw =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨⟨⟨⟨⟨⟨hdecl, hloc⟩, hbody⟩, hdepth⟩, hkont⟩, hjps⟩, hr⟩ := h
+      obtain ⟨r, hr, hmask, hvars⟩ := by
+        simpa only [List.any_eq_true, Bool.and_eq_true] using hr
+      intro ks x ms ic cs hrel _
+      obtain ⟨code, env, k, mc, hms, hc, ⟨hk, hfacts⟩, hd, hf, hb, ⟨blk, hblk, hstmts⟩,
+        hm, hh, hsp, hro, hv, hj⟩ := hrel
+      have hhere := cursor_atLoc (hfacts ic List.mem_cons_self) hf hb hblk hstmts
+      have ha := regsWithFacts_sound hhere hv hr
+      have hargs : evalAtoms env [atom] = some [.scalar (ic.st.vregs r)] := by
+        simp [evalAtoms, ha]
+      have hp := widen_zero_step_hasMask ctx.rodata mc _ r ic.st fn m hw hmask hhere
+      subst ms
+      rw [hc, hcode]
+      constructor
+      · intro y hs
+        cases hs
+      · intro code' env' k' mc' hs
+        cases hs with
+        | letCall heval => simp [evalRhs, hargs, hdecl, hp] at heval
+        | letVal heval =>
+          simp only [evalRhs, hargs, hdecl, hp, RhsOut.val.injEq] at heval
+          obtain ⟨rfl, rfl⟩ := heval
+          refine ⟨j, by simp [hsucc], s, ks, ic, cs, hn, StackSegs.of_segs (.refl _) cs, ?_⟩
+          refine ⟨body, env.bind dst (.scalar (ic.st.vregs r)), k, mc, rfl, hbody.symm,
+            ⟨hmove hloc hkont hk, hfacts⟩, ?_, hloc ▸ hf, hloc ▸ hb,
+            ⟨blk, hblk, hloc ▸ hstmts⟩, hm, hh, hsp, hro, ?_, ?_⟩
+          · simpa only [hdepth] using hd
+          · intro p hp
+            have hvp := List.all_eq_true.mp hvars p hp
+            by_cases he : p.1 = dst
+            · simp only [he, ↓reduceIte, decide_eq_true_eq] at hvp
+              refine ⟨.scalar (ic.st.vregs r), by simp [MonoEnv.bind, he], ?_⟩
+              rw [hvp]
+              rfl
+            · simp only [he, ↓reduceIte, decide_eq_true_eq] at hvp
+              obtain ⟨v, hev, hmatch⟩ := hv p hvp
+              exact ⟨v, by simpa [MonoEnv.bind, he] using hev, hmatch⟩
+          · simpa only [hjps, MonoEnv.bind] using hj
+    next => contradiction
+  next => contradiction
+
+theorem checkWidenZeroStep_sound {P ctx n} (h : checkWidenZeroStep ctx n = true) :
+    NodeSimulationWith (withFacts PlainK) P ctx n :=
+  checkWidenZeroStep_sound_with (fun hloc hkont hk => by simpa only [PlainK, hkont] using hk) h
+
+end LeanSVM.Compiler.LowerWidenZeroStep
+
+namespace LeanSVM.Compiler.LowerScalar
+
+open LeanSVM LeanSVM.SBPF LeanSVM.Compiler LeanSVM.Compiler.Proofs
+open LeanSVM.Compiler.LowerProofs LeanSVM.Compiler.LowerSource
+open LeanSVM.Compiler.LowerSemantics LeanSVM.Compiler.LowerObservation
+open LeanSVM.Compiler.LowerIRBridge LeanSVM.Compiler.LowerCertificate LeanSVM.Compiler.LowerValue
+open LeanSVM.Compiler.LowerRegFacts LeanSVM.Compiler.LowerWidenZeroStep
+
 /-- Certified operands are enumerated so repeated constants select the emitted register. -/
 def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : Bool :=
-  n.rule == .scalar && match n.srcCode, n.succs with
+  checkWidenZeroStep ctx n || (n.rule == .scalar && match n.srcCode, n.succs with
   | .letBind dst (.app fn args) body, [j] =>
     match ctx.cert.nodes[j]?, n.irLoc.func? ctx.target with
     | some s, some f => match findBlock? f.blocks.toList n.irLoc.blockId with
@@ -1014,7 +1106,7 @@ def checkScalarFactsWith (production : Bool) (ctx : LowerCtx) (n : LowerNode) : 
           n.varMap fn args).any fun (sh, a, b) => sliceOk ctx n s dst fn body sh a b blk
       | none => false
     | _, _ => false
-  | _, _ => false
+  | _, _ => false)
 
 def checkScalarFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
   checkScalarFactsWith false ctx n || checkScalarFactsWith true ctx n
@@ -1023,7 +1115,9 @@ def checkScalarFacts (ctx : LowerCtx) (n : LowerNode) : Bool :=
 theorem checkScalarFactsWith_sound {P} (production : Bool) (ctx : LowerCtx) (n : LowerNode)
     (h : checkScalarFactsWith production ctx n = true) :
     NodeSimulationWith (withFacts PlainK) P ctx n := by
-  simp only [checkScalarFactsWith, Bool.and_eq_true] at h
+  obtain hz | h := Bool.or_eq_true_iff.mp h
+  · exact checkWidenZeroStep_sound hz
+  simp only [Bool.and_eq_true] at h
   obtain ⟨_, h⟩ := h
   split at h
   next dst fn args body j hcode hsucc =>
@@ -1329,3 +1423,6 @@ end LeanSVM.Compiler.LowerScalar
 #print axioms LeanSVM.Compiler.LowerScalar.checkScalarFacts_sound
 
 #print axioms LeanSVM.Compiler.LowerScalar.narrowCmpPlans_sound
+
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerWidenZeroStep."
+#print axioms LeanSVM.Compiler.LowerWidenZeroStep.checkWidenZeroStep_sound
