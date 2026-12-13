@@ -108,3 +108,10 @@ python3 .lake/packages/lean-svm/scripts/lean_prover.py tasks.json \
    - Provides read-only `eval_lean` (`#check`/`#print`/`#eval`) so provers inspect exact lemma types instead of guessing.
    - Supports bounded thinking (`--think-tokens 3000`), `--act-first` stagnation bursts, cross-attempt best-attempt warm-start (`nerr <= 4`), early-stop after ~8 stagnant checks, and both single-theorem and `mode: "module"` leaf tasks.
 3. **Dual read-only review:** audit every final diff for non-circularity, edge cases, and isolated negative tests (every negative fixture differs from a passing positive fixture by **exactly one** defect) before pushing.
+
+### 5.1 Empirical Small-Model Swarm Sizing Rules (Qwen4-35B / Similar)
+- **Target 10–40 line leaf lemmas** per task: small, crisp lemmas solve in **5–20 seconds** at 75–100% pass rates (~500–800 theorems/hr on a single GPU).
+- **Paste exact 10–25 line definitions/templates into `hint`:** small models spend 50%+ of their turns grepping if struct field names or helper signatures aren't in context; pasting the exact target struct/template triples solve rate.
+- **Chain Wave N into Wave N+1:** insert already-solved Wave-N lemmas into the frozen header of Wave N+1 so dependent theorems solve in 1 check (~1–2s).
+- **Warm-start near-misses (`att > 0`, `nerr <= 4`):** `lean_prover.py` automatically feeds the lowest-error previous attempt into the next attempt; when a short lemma repeatedly fails on all attempts, check whether the statement itself is false before retrying.
+- **Never normalize frozen source:** strip trailing whitespace only on model-generated `helpers`/`proof`/`body`, keeping frozen `header`/`statement`/`footer` byte-identical.

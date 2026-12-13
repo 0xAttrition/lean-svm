@@ -18,8 +18,8 @@ Key optimizations for high-throughput proving at scale:
    models inspect exact lemma signatures instead of guessing.
 5. Supports both single-theorem tasks (`header` + `statement`) and small leaf-module tasks
    (`mode: "module"` with `header`, optional `footer`, and `check_axioms`).
-6. Cross-attempt best-attempt warm-start on even attempts (`nerr <= 4`), attempt-major
-   scheduling, bounded thinking + `--act-first` stagnation bursts, and early-stop.
+6. Cross-attempt best-attempt warm-start on subsequent staged attempts (`att > 0`, `nerr <= 4`),
+   staged attempt rounds, bounded thinking + `--act-first` stagnation bursts, and early-stop.
 """
 import argparse
 import asyncio
@@ -45,6 +45,7 @@ Rules:
 - Zero-tolerance gate: NO `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `maxHeartbeats`, `maxRecDepth`,
   `dbg_trace`, `;`, `<;>`, trailing whitespace, or lines > 120 chars.
   (Put `all_goals` on a new line instead of `<;>`, and put sequential tactics on separate lines instead of `;`.)
+  NEVER pass `sorry` to `check` — if you want to inspect intermediate goal types with `sorry`, use `eval_lean`!
 - Use `let x := e` (not `set`), `show P from pf` (no comma before `from`), `ite_eq_left`/`ite_eq_right` (not `if_pos`/`if_neg`).
 - Keep proofs succinct and modular: extract small `<60`-line `private theorem` helpers in `helpers` if needed.
 - You must prove ONE theorem whose statement is frozen. Do not emit `import` in `helpers` or `proof`.
@@ -57,6 +58,7 @@ Rules:
 - Zero-tolerance gate: NO `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `maxHeartbeats`, `maxRecDepth`,
   `dbg_trace`, `;`, `<;>`, trailing whitespace, or lines > 120 chars.
   (Use `all_goals` on a new line instead of `<;>`, and separate lines instead of `;`.)
+  NEVER pass `sorry` to `check` — use `eval_lean` to inspect intermediate goal types!
 - Keep every theorem/def small (<80 lines), clean, and pure-kernel (`[propext, Classical.choice, Quot.sound]`).
 - Do NOT write `import` in `body` (all imports/namespace are in the frozen header).
 - All required declarations listed in the task prompt MUST appear with exact matching types.
@@ -271,7 +273,7 @@ async def t_eval_lean(task: dict, code: str, workdir: pathlib.Path, slots: async
     if not lines or not all(l.lstrip().startswith(("#eval", "#check", "#print", "--")) for l in lines):
         return "eval_lean error: every non-empty line must start with `#eval`, `#check`, `#print`, or `--`."
     f = workdir / f"{task['name']}.eval.lean"
-    f.write_text(f"{task['header'].rstrip()}\n\n{code.strip()}\n")
+    f.write_bytes(f"{task['header']}\n\n{code.strip()}\n".encode())
     async with slots:
         proc = await asyncio.create_subprocess_exec(
             CFG.lean_bin, str(f), cwd=CFG.repo, env=CFG.lean_env,
@@ -298,6 +300,8 @@ async def gate(task: dict, args: dict, workdir: pathlib.Path, slots: asyncio.Sem
     else:
         helpers = strip_trailing(args.get("helpers", ""))
         proof = strip_trailing(args.get("proof", ""))
+        if re.search(r"^\s*(?:@\[[^\]]*\]\s*)*(?:private\s+)?(?:theorem|lemma|def)\s+", proof, re.MULTILINE):
+            return False, "REJECTED: do not repeat the declaration header in `proof`; pass ONLY the tactic body after `:= by`"
         err = style_check(helpers + "\n" + proof)
         if err:
             return False, err
@@ -318,7 +322,7 @@ async def gate(task: dict, args: dict, workdir: pathlib.Path, slots: asyncio.Sem
         axs = set(re.findall(r"[\w.]+", line.split("]")[0]))
         if not axs <= OK_AXIOMS:
             return False, f"Non-standard axioms: {sorted(axs - OK_AXIOMS)}"
-    (workdir / f"{task['name']}.SOLVED.lean").write_text(text)
+    (workdir / f"{task['name']}.SOLVED.lean").write_bytes(text.encode())
     return True, f"SUCCESS ({dt:.1f}s)."
 
 
@@ -370,7 +374,7 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
             f"Hint:\n{hint_text or '(none)'}"
         )
         b = BEST.get(task["name"])
-        if b and att > 0 and att % 2 == 0 and b.get("nerr", 999) <= 4:
+        if b and att > 0 and b.get("nerr", 999) <= 4:
             user += (
                 f"\n\nBEST PREVIOUS ATTEMPT ({b['nerr']} Lean errors) — fix from here:\n"
                 f"helpers:\n```lean\n{b['helpers'][-12000:]}\n```\n"
@@ -440,7 +444,6 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
             seen[key] = seen.get(key, 0) + 1
             if fn == "check":
                 checks += 1
-                STATS["checks"] = STATS.get("checks", 0) + 1
             try:
                 if fn != "check":
                     explore += 1
@@ -461,6 +464,11 @@ async def run_agent(task: dict, workdir: pathlib.Path, slots: asyncio.Semaphore,
                 elif fn == "check":
                     ok, res = await gate(task, a, workdir, slots)
                     log(f"[{task['name']}] a{att} t{turn} check -> {res.splitlines()[0][:120]}")
+                    if res.startswith("REJECTED:"):
+                        checks = max(0, checks - 1)
+                        STATS["style_rejected"] = STATS.get("style_rejected", 0) + 1
+                    else:
+                        STATS["checks"] = STATS.get("checks", 0) + 1
                     if ok:
                         return {"name": task["name"], "solved": True, "turns": turn + 1, "checks": checks}
                     nerr = err_score(res)
@@ -534,6 +542,8 @@ async def main():
     ap.add_argument("--lean-timeout", type=int, default=60)
     ap.add_argument("--allow-semicolon", action="store_true")
     ap.add_argument("--max-line-len", type=int, default=120)
+    ap.add_argument("--parallel-attempts", action="store_true",
+                    help="Launch all attempts concurrently instead of staged rounds (disables cross-attempt warm-start on small batches)")
     a = ap.parse_args()
 
     CFG.api = a.api
@@ -584,12 +594,19 @@ async def main():
             if res["solved"]:
                 SOLVED.add(task["name"])
                 solve_turns.append(res.get("turns", 0))
-                (out / f"{task['name']}.SOLVED.lean").write_text((wd / f"{task['name']}.SOLVED.lean").read_text())
+                (out / f"{task['name']}.SOLVED.lean").write_bytes((wd / f"{task['name']}.SOLVED.lean").read_bytes())
             dt_h = max((time.time() - t0) / 3600.0, 1e-6)
             log(f"[{task['name']}] a{k} done: {res} | live={len(SOLVED)}/{len(tasks)} ({len(SOLVED)/dt_h:.1f}/hr)")
             return res
 
-    await asyncio.gather(*(one(t, k) for k in range(a.attempts) for t in tasks))
+    if a.parallel_attempts:
+        await asyncio.gather(*(one(t, k) for k in range(a.attempts) for t in tasks))
+    else:
+        for k in range(a.attempts):
+            pending = [t for t in tasks if t["name"] not in SOLVED]
+            if not pending:
+                break
+            await asyncio.gather(*(one(t, k) for t in pending))
     wall_s = time.time() - t0
     metrics = {
         "wall_s": round(wall_s, 1),
