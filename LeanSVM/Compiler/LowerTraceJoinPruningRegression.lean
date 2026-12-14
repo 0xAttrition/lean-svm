@@ -136,7 +136,7 @@ def erasedUnitHelperTarget : Program :=
     rodata := ByteArray.empty }
 
 /-- Depth-10 chain of pure atom bindings over 10 empty-arg jumps ending in `.unreach`.
-    Without `jumpValueRetriesLeft`, speculation backtracks `C(20, 10) = 184,756` times. -/
+    Without `jumpValueRetriesLeft`, speculation explores `C(20, 10) = 184,756` terminal paths. -/
 def jumpValueChainCode : Nat → MonoCode
   | 0 => .unreach
   | k + 1 => .letBind (k + 1) (.atom (.lit (.uint64 0))) (jumpValueChainCode k)

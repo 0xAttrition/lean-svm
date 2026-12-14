@@ -187,6 +187,56 @@ theorem sharedInline_resumes :
       sharedInlineCert.nodes[6]?.map (fun n => (n.id, n.rule, n.succs)) = some (6, .val, [4]) := by
   decide
 
+/-- A reserved graph header can be revisited with no remaining expansion budget. -/
+private def memoBackEdge : ReplayM Nat := do
+  let code : MonoCode := .jmp 10 []
+  let loc : IRLoc := ⟨none, 0, 0⟩
+  let jps := [(10, 0)]
+  let id ← node code loc [] .control (.direct none) jps (some 0)
+  let key : ReplayKey := ⟨code, loc, [], jps, .direct none, some 0⟩
+  modify fun st => { st with memo := memoInsert [] key id }
+  let back ← replay capturedJoinSource capturedJoinTarget 0 code loc [] jps (.direct none) (some 0) none
+  link id [back]
+  return id
+
+/-- Graph construction closes a finite back-edge without allocating a duplicate header. -/
+theorem replay_reserved_backEdge :
+    (memoBackEdge.run {}).toOption.map (fun (root, st) =>
+      (root, st.nodes.size, st.nodes[0]?.map (·.succs))) = some (0, 1, some [0]) := by
+  simp only [memoBackEdge, replay]
+  cbv
+
+private def replayKeyProbe : ReplayM Nat := do
+  let code : MonoCode := .ret 0
+  let loc : IRLoc := ⟨none, 0, 0⟩
+  let vars : VarMap := [(0, .reg 0)]
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 0 code loc vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 (.ret 1) loc vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code ⟨none, 1, 0⟩ vars [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc [] [] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [(10, 0)] (.direct none) (some 0) none
+  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.loop none [1]) (some 0) none
+  replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.direct none) none none
+
+/-- Equality reuses a node at zero fuel. Changing any of the six key fields reserves a new node. -/
+theorem replay_key_fields :
+    (replayKeyProbe.run {}).toOption.map (fun (last, st) => (last, st.nodes.size)) = some (6, 7) := by
+  simp only [replayKeyProbe, replay]
+  cbv
+
+private def replayFlowProbe : ReplayM Nat :=
+  replay capturedJoinSource capturedJoinTarget 2
+    (.letBind 1 (.atom (.lit (.uint64 7))) (.ret 1)) ⟨none, 0, 0⟩ [(0, .reg 0)]
+    [(10, 7)] (.loop none [8]) (some 3) none
+
+/-- Nonzero depth, join maps and nontrivial continuation modes survive an ordinary binding. -/
+theorem replay_flow_fields :
+    (replayFlowProbe.run {}).toOption.map (fun (_, st) =>
+      st.nodes.toList.map (fun n => (n.jpMap, n.kont, n.callDepth?))) =
+        some [([(10, 7)], .loop none [8], some 3), ([(10, 7)], .loop none [8], some 3)] := by
+  cbv
+
 end LeanSVM.Compiler.LowerTrace
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTrace.checkedCounter"
@@ -194,3 +244,8 @@ end LeanSVM.Compiler.LowerTrace
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTrace.capturedJoin"
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTrace.sharedInline"
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTrace.joinInline"
+#eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTrace.replay_"
+
+#print axioms LeanSVM.Compiler.LowerTrace.replay_reserved_backEdge
+#print axioms LeanSVM.Compiler.LowerTrace.replay_key_fields
+#print axioms LeanSVM.Compiler.LowerTrace.replay_flow_fields

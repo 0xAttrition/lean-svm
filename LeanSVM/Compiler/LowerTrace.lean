@@ -208,7 +208,7 @@ private def binding (p : Program) (regFacts : LowerRegFacts.RegFactsCert) (vars 
 attribute [local instance] instDecidableEqVarRep instDecidableEqMonoCode
 
 /-- All semantic replay inputs, excluding the search budget and the node's eventual rule. -/
-private structure ReplayKey where
+structure ReplayKey where
   code : MonoCode
   loc : IRLoc
   vars : VarMap
@@ -218,7 +218,7 @@ private structure ReplayKey where
   deriving DecidableEq
 
 /-- Pure location buckets avoid comparing syntax at unrelated IR cursors. -/
-private abbrev IndexedMemo := List (IRLoc × List (ReplayKey × Nat))
+abbrev IndexedMemo := List (IRLoc × List (ReplayKey × Nat))
 
 private def memoBucket (memo : IndexedMemo) (loc : IRLoc) : List (ReplayKey × Nat) :=
   ((memo.find? (fun q => q.1 == loc)).map (·.2)).getD []
@@ -226,7 +226,7 @@ private def memoBucket (memo : IndexedMemo) (loc : IRLoc) : List (ReplayKey × N
 private def memoLookup (memo : IndexedMemo) (key : ReplayKey) : Option (ReplayKey × Nat) :=
   (memoBucket memo key.loc).find? (fun q => q.1 == key)
 
-private def memoInsert : IndexedMemo → ReplayKey → Nat → IndexedMemo
+def memoInsert : IndexedMemo → ReplayKey → Nat → IndexedMemo
   | [], key, id => [(key.loc, [(key, id)])]
   | (loc, entries) :: rest, key, id =>
     if loc == key.loc then (loc, (key, id) :: entries) :: rest
@@ -279,7 +279,7 @@ theorem indexedMemo_lookup_eq (entries : List (ReplayKey × Nat)) (key : ReplayK
 def replayRegFacts (p : Program) (budget : Option Nat := none) : LowerRegFacts.RegFactsCert :=
   LowerRegFacts.computeRegFactsBudget p budget
 
-private structure ReplayState where
+structure ReplayState where
   nodes : Array LowerNode := #[]
   memo : IndexedMemo := []
   helpers : Array HelperBinding := #[]
@@ -308,7 +308,7 @@ private def mergeVars (src dst : List Nat) : List Nat :=
 private def mergeSlots (src dst : List (Nat × Nat)) : List (Nat × Nat) :=
   src.foldl (fun acc p => if p ∈ acc then acc else p :: acc) dst
 
-private abbrev ReplayM := EStateM String ReplayState
+abbrev ReplayM := EStateM String ReplayState
 
 private instance : MonadLift (Except String) ReplayM where
   monadLift action := fun st => match action with
@@ -338,7 +338,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
     }
 
 /-- Public replay observations discard failed state. Speculation can inspect its progress. -/
-private def ReplayM.run (action : ReplayM α) (st : ReplayState) :
+def ReplayM.run (action : ReplayM α) (st : ReplayState) :
     Except String (α × ReplayState) :=
   match EStateM.run action st with
   | .ok result next => .ok (result, next)
@@ -436,7 +436,7 @@ where
 private def context (source : MonoProgram) (p : Program) : ReplayM LowerCtx := do
   return ⟨source, [], p, ⟨(← get).nodes, 0, (← get).helpers⟩⟩
 
-private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule)
+def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule)
     (kont : KontMode) (jpMap : List (MonoVar × Nat)) (depth : Option Nat)
     (reuse : Option Nat := none) : ReplayM Nat := do
   let id := reuse.getD (← get).nodes.size
@@ -446,7 +446,7 @@ private def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRu
     { st with nodes, progress := st.progress + 1 }
   return id
 
-private def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
+def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
   modify fun st => { st with nodes := st.nodes.modify id (fun n => { n with succs }) }
 
 /-- Every return agrees on both the reserved resume cursor and its result representation. -/
@@ -768,7 +768,7 @@ private def joinReps : List JoinSlot → List VReg → Option (List VarRep)
 
 /-- Reserve before descending and memoize the complete semantic key. A repeated key can
     close an edge even at zero fuel. Inline resume slots are filled after callee replay. -/
-private def replay (source : MonoProgram) (p : Program) :
+def replay (source : MonoProgram) (p : Program) :
     Nat → MonoCode → IRLoc → VarMap → List (MonoVar × Nat) → KontMode → Option Nat →
       Option Nat → ReplayM Nat
   | fuel, code, loc, vars, jpMap, kont, depth, reuse => do
@@ -1596,56 +1596,6 @@ def capturedJoinTarget : Program :=
         term := .ret 6 }] }
     rodata := ByteArray.empty }
 
-/-- A reserved graph header can be revisited with no remaining expansion budget. -/
-private def memoBackEdge : ReplayM Nat := do
-  let code : MonoCode := .jmp 10 []
-  let loc : IRLoc := ⟨none, 0, 0⟩
-  let jps := [(10, 0)]
-  let id ← node code loc [] .control (.direct none) jps (some 0)
-  let key : ReplayKey := ⟨code, loc, [], jps, .direct none, some 0⟩
-  modify fun st => { st with memo := memoInsert [] key id }
-  let back ← replay capturedJoinSource capturedJoinTarget 0 code loc [] jps (.direct none) (some 0) none
-  link id [back]
-  return id
-
-/-- Graph construction closes a finite back-edge without allocating a duplicate header. -/
-theorem replay_reserved_backEdge :
-    (memoBackEdge.run {}).toOption.map (fun (root, st) =>
-      (root, st.nodes.size, st.nodes[0]?.map (·.succs))) = some (0, 1, some [0]) := by
-  simp only [memoBackEdge, replay]
-  cbv
-
-private def replayKeyProbe : ReplayM Nat := do
-  let code : MonoCode := .ret 0
-  let loc : IRLoc := ⟨none, 0, 0⟩
-  let vars : VarMap := [(0, .reg 0)]
-  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.direct none) (some 0) none
-  let _ ← replay capturedJoinSource capturedJoinTarget 0 code loc vars [] (.direct none) (some 0) none
-  let _ ← replay capturedJoinSource capturedJoinTarget 1 (.ret 1) loc vars [] (.direct none) (some 0) none
-  let _ ← replay capturedJoinSource capturedJoinTarget 1 code ⟨none, 1, 0⟩ vars [] (.direct none) (some 0) none
-  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc [] [] (.direct none) (some 0) none
-  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [(10, 0)] (.direct none) (some 0) none
-  let _ ← replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.loop none [1]) (some 0) none
-  replay capturedJoinSource capturedJoinTarget 1 code loc vars [] (.direct none) none none
-
-/-- Equality reuses a node at zero fuel. Changing any of the six key fields reserves a new node. -/
-theorem replay_key_fields :
-    (replayKeyProbe.run {}).toOption.map (fun (last, st) => (last, st.nodes.size)) = some (6, 7) := by
-  simp only [replayKeyProbe, replay]
-  cbv
-
-private def replayFlowProbe : ReplayM Nat :=
-  replay capturedJoinSource capturedJoinTarget 2
-    (.letBind 1 (.atom (.lit (.uint64 7))) (.ret 1)) ⟨none, 0, 0⟩ [(0, .reg 0)]
-    [(10, 7)] (.loop none [8]) (some 3) none
-
-/-- Nonzero depth, join maps and nontrivial continuation modes survive an ordinary binding. -/
-theorem replay_flow_fields :
-    (replayFlowProbe.run {}).toOption.map (fun (_, st) =>
-      st.nodes.toList.map (fun n => (n.jpMap, n.kont, n.callDepth?))) =
-        some [([(10, 7)], .loop none [8], some 3), ([(10, 7)], .loop none [8], some 3)] := by
-  cbv
-
 end LowerTrace
 end LeanSVM.Compiler
 
@@ -1654,6 +1604,3 @@ end LeanSVM.Compiler
 
 #print axioms LeanSVM.Compiler.LowerTrace.indexedMemo_lookup_eq
 #print axioms LeanSVM.Compiler.LowerTrace.indexedMemo_rollback
-#print axioms LeanSVM.Compiler.LowerTrace.replay_reserved_backEdge
-#print axioms LeanSVM.Compiler.LowerTrace.replay_key_fields
-#print axioms LeanSVM.Compiler.LowerTrace.replay_flow_fields
