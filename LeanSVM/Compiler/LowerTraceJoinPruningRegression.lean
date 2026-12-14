@@ -95,6 +95,24 @@ def shadowSameJpTarget : Program :=
       { id := 2, params := #[2], stmts := #[.binOp .add64 4 2 0], term := .ret 4 }] }
     rodata := ByteArray.empty }
 
+/-- Three nested shadowed `.jp 10` binders: innermost jumps to middle, middle jumps to outermost.
+    Transitive `jpClosure` ensures outermost `10` stays marked looked-up on cache hit. -/
+def tripleShadowSameJpCode : MonoCode :=
+  .jp 10 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) (.ret 4))
+    (.jp 10 [3] (.jmp 10 [.var 3])
+      (.jp 10 [5] (.jmp 10 [.var 5]) (.jmp 10 [.var 0])))
+
+def tripleShadowSameJpSource : MonoProgram :=
+  ⟨`tripleShadowSameJp, [⟨`tripleShadowSameJp, [0], tripleShadowSameJpCode⟩]⟩
+
+def tripleShadowSameJpTarget : Program :=
+  { entry := { name := "tripleShadowSameJp", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[5], term := .jmp 2 #[5] },
+      { id := 2, params := #[3], term := .jmp 3 #[3] },
+      { id := 3, params := #[2], stmts := #[.binOp .add64 4 2 0], term := .ret 4 }] }
+    rodata := ByteArray.empty }
+
 /-- Void `SolanaM Unit` helper call (`Stmt.call none`) returning `.ctorTag 0 [.erased, .erased]`
     with a dummy `constImm r 0` + `ret r` (matching `LeanSVM.CPI.zeroWords`). -/
 def erasedUnitHelperCode : MonoCode :=
@@ -233,6 +251,13 @@ elab "shadow_same_jp_ev" : term => do
   | .ok ev => return toExpr ev
 
 open Lean Elab Term in
+elab "triple_shadow_same_jp_ev" : term => do
+  match LowerTrace.emitRaw tripleShadowSameJpSource.entry tripleShadowSameJpTarget
+      tripleShadowSameJpSource [] with
+  | .error msg => throwError "tripleShadowSameJp: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Elab Term in
 elab "erased_unit_helper_ev" : term => do
   match LowerTrace.emitRaw erasedUnitHelperSource.entry erasedUnitHelperTarget
       erasedUnitHelperSource [] with
@@ -243,6 +268,7 @@ def deadArmBoolSlotEv : LowerEvidence := dead_arm_bool_slot_ev
 def wideMixedBoolSlotEv : LowerEvidence := wide_mixed_bool_slot_ev
 def foldedWideBoolEv : LowerEvidence := folded_wide_bool_ev
 def shadowSameJpEv : LowerEvidence := shadow_same_jp_ev
+def tripleShadowSameJpEv : LowerEvidence := triple_shadow_same_jp_ev
 def erasedUnitHelperEv : LowerEvidence := erased_unit_helper_ev
 def deadNestedJpEv : LowerEvidence := dead_nested_jp_ev
 def inlineCalleeSameJpEv : LowerEvidence := inline_callee_same_jp_ev
@@ -318,6 +344,16 @@ theorem shadowSameJp_validated :
       shadowSameJpEv.lowerCert = true := by
   decide +kernel
 
+theorem tripleShadowSameJp_emitRaw :
+    LowerTrace.emitRaw tripleShadowSameJpSource.entry tripleShadowSameJpTarget
+      tripleShadowSameJpSource [] = .ok tripleShadowSameJpEv := by
+  kernel_refl_pruning
+
+theorem tripleShadowSameJp_validated :
+    validateLowerProgramABI tripleShadowSameJpSource [] tripleShadowSameJpTarget
+      tripleShadowSameJpEv.lowerCert = true := by
+  decide +kernel
+
 theorem erasedUnitHelper_emitRaw :
     LowerTrace.emitRaw erasedUnitHelperSource.entry erasedUnitHelperTarget
       erasedUnitHelperSource [] = .ok erasedUnitHelperEv := by
@@ -340,6 +376,8 @@ end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.foldedWideBool_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.shadowSameJp_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.shadowSameJp_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.tripleShadowSameJp_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.tripleShadowSameJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_emitRaw

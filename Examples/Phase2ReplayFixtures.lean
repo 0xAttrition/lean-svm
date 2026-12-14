@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.LowerTraceToExpr
 
 namespace Examples.Phase2ReplayFixtures
 

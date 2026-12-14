@@ -809,15 +809,17 @@ private def replay (source : MonoProgram) (p : Program) :
           if let .jmp tgt args := blk.term then
             let hdr ← blockAt p ⟨loc.helperLabel?, tgt, 0⟩
             if args.isEmpty && hdr.params.isEmpty then
-              let first ← replay source p fuel code ⟨loc.helperLabel?, tgt, 0⟩
-                vars jpMap kont depth none
-              let step ← requireSome "missing replay jump binding" (← get).nodes[first]?
-              let id ← node code loc vars .inline kont jpMap depth reuse
-              link id step.succs
-              let ctx ← context source p
-              let n ← requireSome "missing replay jump value" ctx.cert.nodes[id]?
-              unless LowerInline.checkJumpValue ctx n do throw "replay jump value rejected"
-              return id
+              let accepted ← attemptReplay do
+                let first ← replay source p fuel code ⟨loc.helperLabel?, tgt, 0⟩
+                  vars jpMap kont depth none
+                let step ← requireSome "missing replay jump binding" (← get).nodes[first]?
+                let id ← node code loc vars .inline kont jpMap depth reuse
+                link id step.succs
+                let ctx ← context source p
+                let n ← requireSome "missing replay jump value" ctx.cert.nodes[id]?
+                unless LowerInline.checkJumpValue ctx n do throw "replay jump value rejected"
+                return id
+              if let some result := accepted then return result
       if let .app fn args := rhs then
         if !LowerExtract.modeledPrimitive fn then
           if let some decl := findDecl source fn then
@@ -1373,7 +1375,7 @@ private def replay (source : MonoProgram) (p : Program) :
             if let .jmp tgt _ := blk.term then
               if tgt == en.irLoc.blockId then
                 let entrySids := (← get).jpEntrySids
-                let outerSids := en.jpMap.filterMap fun (_, oe) =>
+                let outerSids := (LowerCertificate.jpClosure ctx en.jpMap).filterMap fun oe =>
                   (entrySids.find? (fun q => q.1 == oe)).map (·.2)
                 if !outerSids.isEmpty then
                   modify fun st => { st with lookedUpJps := mergeVars outerSids st.lookedUpJps }
