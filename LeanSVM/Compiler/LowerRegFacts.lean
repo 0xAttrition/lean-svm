@@ -655,11 +655,16 @@ private def crossBlockKeepRegs (f : Func) : Option (Array Bool) :=
       (termUseRegs b.term).foldl max mx2) (f.params.toList.foldl max 0)
     let init := Array.replicate (maxReg + 1) false
     let withFParams := f.params.toList.foldl (fun arr r => arr.set! r true) init
+    let hasStack := f.stackAllocBytes > 0
     some (f.blocks.toList.foldl (fun keep b =>
       let keep1 := b.params.toList.foldl (fun arr r => arr.set! r true) keep
       let (keep2, defs) := b.stmts.toList.foldl (fun (kp, defs) s =>
+        let kp0 := match s with
+          | .constImm d w =>
+            if hasStack && 0 < w.toNat && w.toNat ≤ 4096 then kp.set! d true else kp
+          | _ => kp
         let kp' := (stmtUseRegs s).foldl (fun a u =>
-          if defs.contains u then a else a.set! u true) kp
+          if defs.contains u then a else a.set! u true) kp0
         let defs' := match s.defReg? with | some d => d :: defs | none => defs
         (kp', defs')) (keep1, b.params.toList)
       (termUseRegs b.term).foldl (fun a u =>
