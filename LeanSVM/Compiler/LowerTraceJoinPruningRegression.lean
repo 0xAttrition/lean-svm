@@ -96,7 +96,7 @@ def shadowSameJpTarget : Program :=
     rodata := ByteArray.empty }
 
 /-- Three nested shadowed `.jp 10` binders: innermost jumps to middle, middle jumps to outermost.
-    Transitive `jpClosure` ensures outermost `10` stays marked looked-up on cache hit. -/
+    Transitive `jpClosure` ensures outermost `10` stays marked looked-up across nested scopes. -/
 def tripleShadowSameJpCode : MonoCode :=
   .jp 10 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) (.ret 4))
     (.jp 10 [3] (.jmp 10 [.var 3])
@@ -133,6 +133,21 @@ def erasedUnitHelperTarget : Program :=
     helpers := #[{
       name := "unitHelper", labelPrefix := "fn_unit_", params := #[5], isEntry := false,
       blocks := #[{ id := 0, stmts := #[.constImm 7 0], term := .ret 7 }] }],
+    rodata := ByteArray.empty }
+
+/-- Depth-10 chain of pure atom bindings over 10 empty-arg jumps ending in `.unreach`.
+    Without `jumpValueRetriesLeft`, speculation backtracks `C(20, 10) = 184,756` times. -/
+def jumpValueChainCode : Nat → MonoCode
+  | 0 => .unreach
+  | k + 1 => .letBind (k + 1) (.atom (.lit (.uint64 0))) (jumpValueChainCode k)
+
+def jumpValueChainSource : MonoProgram :=
+  ⟨`jumpValueChain, [⟨`jumpValueChain, [0], jumpValueChainCode 10⟩]⟩
+
+def jumpValueChainTarget : Program :=
+  let blks := (List.range 10).map (fun i => ({ id := i, term := .jmp (i + 1) #[] } : Block)) ++
+    [({ id := 10, term := .ret 0 } : Block)]
+  { entry := { name := "jumpValueChain", params := #[0], isEntry := true, blocks := blks.toArray },
     rodata := ByteArray.empty }
 
 /-- Outer join 10 has wrong candidate `bb2` (`sub64`) and right candidate `bb3` (`add64`).
@@ -364,6 +379,11 @@ theorem erasedUnitHelper_validated :
       erasedUnitHelperEv.lowerCert = true := by
   decide +kernel
 
+theorem jumpValueChain_depth10_fast :
+    (LowerTrace.emitRaw jumpValueChainSource.entry jumpValueChainTarget
+      jumpValueChainSource []).isOk = false := by
+  decide +kernel
+
 end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceJoinPruningRegression."
@@ -380,6 +400,7 @@ end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.tripleShadowSameJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.jumpValueChain_depth10_fast
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.inlineCalleeSameJp_emitRaw
