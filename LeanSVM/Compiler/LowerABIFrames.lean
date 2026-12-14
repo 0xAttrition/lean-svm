@@ -38,7 +38,8 @@ def scalarizedOkLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
       | some c, some r => decide (c.irLoc.helperLabel? = label) &&
         match r.varMap.lookup? dst with
-        | some (.ctorTag 0 [.reg _, .erased]) | some (.ctorTag 0 [.boolReg _, .erased]) => true
+        | some (.ctorTag 0 [.reg _, .erased]) | some (.ctorTag 0 [.boolReg _, .erased])
+        | some (.ctorTag 0 [.erased, .erased]) => true
         | _ => false
       | _, _ => false
     | _, _ => false
@@ -52,6 +53,19 @@ def scalarizedOkBoolLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       | some c, some r => decide (c.irLoc.helperLabel? = label) &&
         match r.varMap.lookup? dst with
         | some (.ctorTag 0 [.boolReg _, .erased]) => true
+        | _ => false
+      | _, _ => false
+    | _, _ => false
+
+/-- All callers of this label agree on an erased (unit) payload when any caller uses one. -/
+def scalarizedOkErasedLabel (ctx : LowerCtx) (label : Option String) : Bool :=
+  ctx.cert.nodes.toList.any fun n =>
+    match n.srcCode, n.succs with
+    | .letBind dst (.app _ _) _, [jc, jr] =>
+      match ctx.cert.nodes[jc]?, ctx.cert.nodes[jr]? with
+      | some c, some r => decide (c.irLoc.helperLabel? = label) &&
+        match r.varMap.lookup? dst with
+        | some (.ctorTag 0 [.erased, .erased]) => true
         | _ => false
       | _, _ => false
     | _, _ => false
@@ -73,7 +87,8 @@ def suspendedLabel (ctx : LowerCtx) (label : Option String) : Bool :=
       | [] => false
 
 def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCode) (e : MonoEnv)
-    (fr : CallFrameRel) (c : IRCursor) (depth : Nat) (boolMode : Bool) : Prop :=
+    (fr : CallFrameRel) (c : IRCursor) (depth : Nat) (boolMode : Bool)
+    (erasedMode : Bool := false) : Prop :=
   ∃ lbl args rest s,
     c.stmts = .call fr.dst? lbl args :: rest ∧ ctx.cert.nodes[fr.retNode]? = some s ∧
     s.srcCode = body ∧ s.irLoc.func? ctx.target = some c.func ∧ s.irLoc.blockId = c.bid ∧
@@ -84,7 +99,9 @@ def ScalarizedOkWait (ctx : LowerCtx) (x : Input) (dst : MonoVar) (body : MonoCo
     (∀ p ∈ s.varMap, p.1 ≠ dst → ∃ v, e.vars p.1 = some v ∧ p.2.Matches c.st v) ∧
     JpEnvRel ctx s.jpMap e.jps c.st ∧
     (∀ d, s.callDepth? = some d → depth = d) ∧
-    (∀ p ∈ s.varMap, p.1 = dst → ∃ r, fr.dst? = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased]) ∧
+    (∀ p ∈ s.varMap, p.1 = dst →
+      if erasedMode then p.2 = .ctorTag 0 [.erased, .erased]
+      else ∃ r, fr.dst? = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased]) ∧
     (∀ r, fr.dst? = some r →
       (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
 
@@ -116,7 +133,8 @@ inductive ABIFramesWith
       ABIFramesWith cap ctx x m ic label (.direct none) (.call dst body env :: k) (fr :: ks) (caller :: cs)
   | okCall {m ic label dst body env k fr ks caller cs t} :
       m = none → scalarizedOkLabel ctx label = true →
-      ScalarizedOkWait ctx x dst body env fr caller ks.length (scalarizedOkBoolLabel ctx label) →
+      ScalarizedOkWait ctx x dst body env fr caller ks.length
+        (scalarizedOkBoolLabel ctx label) (scalarizedOkErasedLabel ctx label) →
       ctx.cert.nodes[fr.retNode]? = some t →
       (∀ l, Pending ctx t.kont.site l → ¬ l.AtCursor ctx.target caller) →
       (∀ sg r, modeOf ctx t.irLoc.helperLabel? = some sg → fr.dst? = some r → sg.out ≠ r) →

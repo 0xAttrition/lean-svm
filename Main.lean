@@ -5,7 +5,8 @@
     lake exe lean-svm build <Module> <DeclName> -o <out.so> [--dump-ir] [--dump-asm]
 -/
 import Lean
-import LeanSVM.Compiler.Certify
+import LeanSVM.Compiler.CertifyBase
+import LeanSVM.Compiler.CertificateArtifact
 
 open Lean
 open LeanSVM.Compiler

@@ -104,19 +104,22 @@ theorem payloadReturn_sound {boolMode facts rep r st v}
 
 /- Scalarized successful steps retain their erased state field. -/
 def scalarizedOkResumeSafe (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg)
-    (boolMode : Bool := false) : Prop :=
+    (boolMode : Bool := false) (erasedMode : Bool := false) : Prop :=
   s.srcCode = (match n.srcCode with | .letBind _ _ b => b | c => c) ∧
   s.irLoc = { n.irLoc with stmtIdx := n.irLoc.stmtIdx + 1 } ∧
   (s.callDepth? = none ∨ s.callDepth? = n.callDepth?) ∧
   (∀ q ∈ s.jpMap, q ∈ n.jpMap) ∧
   (∃ p ∈ s.varMap, p.1 = dst) ∧
   (∀ p ∈ s.varMap, if p.1 = dst then
-    ∃ r, rd = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased] else p ∈ n.varMap) ∧
+    if erasedMode then p.2 = .ctorTag 0 [.erased, .erased]
+    else ∃ r, rd = some r ∧ p.2 = .ctorTag 0 [okResultRep boolMode r, .erased]
+    else p ∈ n.varMap) ∧
   (∀ r ∈ rd.toList,
     (∀ p ∈ s.varMap, p.1 ≠ dst → avoids r p.2 = true) ∧ jpProtected ctx r s.jpMap)
 
-instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg) (boolMode : Bool) :
-    Decidable (scalarizedOkResumeSafe ctx n s dst rd boolMode) := by
+instance (ctx : LowerCtx) (n s : LowerNode) (dst : MonoVar) (rd : Option VReg)
+    (boolMode erasedMode : Bool) :
+    Decidable (scalarizedOkResumeSafe ctx n s dst rd boolMode erasedMode) := by
   unfold scalarizedOkResumeSafe
   infer_instance
 /-- Exact declaration-to-label binding, positional scalar arguments, erased parameters,

@@ -292,25 +292,20 @@ private structure ReplayState where
   noScalarJoinLocs : List IRLoc := []
   usedScalarJoinLocs : List IRLoc := []
   scalarJoinRetriesLeft : Nat := 64
-  lookedUpJps : List MonoVar := []
-  matchedJps : List MonoVar := []
-  failedBoolSlots : List (MonoVar × Nat) := []
+  nextJpScope : Nat := 0
+  jpScopes : List (MonoVar × Nat) := []
+  jpEntrySids : List (Nat × Nat) := []
+  lookedUpJps : List Nat := []
+  matchedJps : List Nat := []
+  failedBoolSlots : List (Nat × Nat) := []
   inDeadJp : Bool := false
   failedTailCalls : List (Lean.Name × IRLoc) := []
 
-private def mergeVars (src dst : List MonoVar) : List MonoVar :=
+private def mergeVars (src dst : List Nat) : List Nat :=
   src.foldl (fun acc v => if v ∈ acc then acc else v :: acc) dst
 
-private def mergeSlots (src dst : List (MonoVar × Nat)) : List (MonoVar × Nat) :=
+private def mergeSlots (src dst : List (Nat × Nat)) : List (Nat × Nat) :=
   src.foldl (fun acc p => if p ∈ acc then acc else p :: acc) dst
-
-private def restoreJpMembership (jp : MonoVar) (orig next : List MonoVar) : List MonoVar :=
-  let stripped := next.filter (· != jp)
-  if jp ∈ orig then jp :: stripped else stripped
-
-private def restoreBoolSlots (jp : MonoVar) (orig next : List (MonoVar × Nat)) :
-    List (MonoVar × Nat) :=
-  next.filter (·.1 != jp) ++ orig.filter (·.1 == jp)
 
 private abbrev ReplayM := EStateM String ReplayState
 
@@ -322,11 +317,12 @@ private instance : MonadLift (Except String) ReplayM where
 /-- Isolate join-tracking state across calls that reset `jpMap := []` so inner join IDs
     cannot collide with or pollute caller join observations. -/
 private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
-  let fresh := { st with lookedUpJps := [], matchedJps := [], failedBoolSlots := [] }
+  let fresh := { st with jpScopes := [], lookedUpJps := [], matchedJps := [], failedBoolSlots := [] }
   match EStateM.run action fresh with
   | .ok result next =>
     .ok result {
       next with
+      jpScopes := st.jpScopes
       lookedUpJps := st.lookedUpJps
       matchedJps := st.matchedJps
       failedBoolSlots := st.failedBoolSlots
@@ -334,6 +330,7 @@ private def withFreshJpScope (action : ReplayM α) : ReplayM α := fun st =>
   | .error msg failed =>
     .error msg {
       failed with
+      jpScopes := st.jpScopes
       lookedUpJps := st.lookedUpJps
       matchedJps := st.matchedJps
       failedBoolSlots := st.failedBoolSlots
@@ -379,7 +376,7 @@ theorem indexedMemo_rollback (action : ReplayM α) (st : ReplayState) (msg : Str
     - If `jp` already matched a live `.jmp jp` edge (`jp ∈ failed.matchedJps`), the fixed IR
       terminator uniquely pins this block ID, so no other block can pass that `checkJmp`.
     In either case backtracking stops immediately, keeping nested `.jp` search linear. -/
-private def chooseBlock (jp : MonoVar) (attempt : Block → ReplayM Nat) (blocks : List Block) :
+private def chooseBlock (jpSid : Nat) (attempt : Block → ReplayM Nat) (blocks : List Block) :
     ReplayM Nat :=
   fun st => go blocks st none
 where
@@ -390,35 +387,36 @@ where
       let counted := {
         st with
         joinAttempts := st.joinAttempts + 1
-        lookedUpJps := st.lookedUpJps.filter (· != jp)
-        matchedJps := st.matchedJps.filter (· != jp)
-        failedBoolSlots := st.failedBoolSlots.filter (·.1 != jp)
+        lookedUpJps := st.lookedUpJps.filter (· != jpSid)
+        matchedJps := st.matchedJps.filter (· != jpSid)
+        failedBoolSlots := st.failedBoolSlots.filter (·.1 != jpSid)
       }
       match EStateM.run (attempt b) counted with
       | .ok result next =>
         .ok result {
           next with
-          lookedUpJps := restoreJpMembership jp st.lookedUpJps next.lookedUpJps
-          matchedJps := restoreJpMembership jp st.matchedJps next.matchedJps
-          failedBoolSlots := restoreBoolSlots jp st.failedBoolSlots next.failedBoolSlots
+          lookedUpJps := next.lookedUpJps.filter (· != jpSid)
+          matchedJps := next.matchedJps.filter (· != jpSid)
+          failedBoolSlots := next.failedBoolSlots.filter (·.1 != jpSid)
         }
       | .error cause failed =>
         let candidate := (s!"replay join block {b.id}: {cause}", failed.progress)
         let best := match best with
           | none => candidate
           | some prev => if candidate.2 > prev.2 then candidate else prev
-        let wasLookedUp := jp ∈ failed.lookedUpJps
-        let wasMatched := jp ∈ failed.matchedJps
-        let outerLooked := mergeVars (failed.lookedUpJps.filter (· != jp)) st.lookedUpJps
-        let outerSlots := mergeSlots (failed.failedBoolSlots.filter (·.1 != jp)) st.failedBoolSlots
+        let wasLookedUp := jpSid ∈ failed.lookedUpJps
+        let wasMatched := jpSid ∈ failed.matchedJps
+        let outerLooked := mergeVars (failed.lookedUpJps.filter (· != jpSid)) st.lookedUpJps
+        let outerSlots := mergeSlots (failed.failedBoolSlots.filter (·.1 != jpSid)) st.failedBoolSlots
         if !wasLookedUp || wasMatched then
           .error best.1 {
             st with
             joinAttempts := counted.joinAttempts
             progress := max st.progress best.2
             scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
+            nextJpScope := max st.nextJpScope failed.nextJpScope
             lookedUpJps := outerLooked
-            matchedJps := mergeVars (failed.matchedJps.filter (· != jp)) st.matchedJps
+            matchedJps := mergeVars (failed.matchedJps.filter (· != jpSid)) st.matchedJps
             failedBoolSlots := outerSlots
           }
         else
@@ -426,6 +424,7 @@ where
             st with
             joinAttempts := counted.joinAttempts
             scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
+            nextJpScope := max st.nextJpScope failed.nextJpScope
             lookedUpJps := outerLooked
             failedBoolSlots := outerSlots
           } (some best)
@@ -538,6 +537,16 @@ private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Opti
       | some (.ctorTag t []) => boolMode && decide (t ≤ 1)
       | some (.boolReg _) => boolMode
       | _ => false) then some boolMode else none
+
+/-- True when every exposed helper return is an erased-unit `Step.ok () s` constructor. -/
+private def scalarizedOkErasedHelper (nodes : Array LowerNode) (label : String) : Bool :=
+  let returns := nodes.toList.filter fun n =>
+    n.irLoc.helperLabel? == some label && match n.srcCode with
+    | .ret _ => true
+    | _ => false
+  !returns.isEmpty && returns.all fun n => match n.srcCode with
+    | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .erased
+    | _ => false
 
 /-- Recognize both the callee's hidden-slot ABI and the caller's exact error-word reload. -/
 private def fallibleCall (p : Program) (loc : IRLoc) (blk : Block)
@@ -942,10 +951,14 @@ private def replay (source : MonoProgram) (p : Program) :
                 let callee ← withFreshJpScope (replay source p fuel decl.body
                   ⟨some lbl, 0, zeros.length⟩ cm [] (.direct none) (depth.map (· + 1)) none)
                 modify fun st => { st with helpers := st.helpers.push ⟨fn, lbl, callee⟩ }
-                let rd ← requireSome "replay scalar helper destination" rd
-                let result := match scalarizedOkHelper (← get).nodes lbl with
-                  | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
-                  | none => .reg rd
+                let result ←
+                  if scalarizedOkErasedHelper (← get).nodes lbl then
+                    pure (VarRep.ctorTag 0 [.erased, .erased])
+                  else do
+                    let rd ← requireSome "replay scalar helper destination" rd
+                    pure (match scalarizedOkHelper (← get).nodes lbl with
+                      | some boolMode => VarRep.ctorTag 0 [LowerHelpers.okResultRep boolMode rd, .erased]
+                      | none => .reg rd)
                 let resume ← replay source p fuel body (advance loc 1)
                   ((dst, result) :: vars.filter (fun q => q.1 != dst)) jpMap kont depth none
                 link id [callee, resume]
@@ -1251,7 +1264,9 @@ private def replay (source : MonoProgram) (p : Program) :
       let candidates := ordered ps.length ++ match liveArity with
         | some arity => if arity < ps.length then ordered arity else []
         | none => []
-      chooseBlock j (fun blk => do
+      let sid := (← get).nextJpScope
+      modify fun st => { st with nextJpScope := sid + 1 }
+      chooseBlock sid (fun blk => do
         let tryReps (reps : List VarRep) : ReplayM Nat := do
           let captured := vars.filter (fun q => !ps.contains q.1)
           let entryVars := ps.zip reps ++ captured
@@ -1260,12 +1275,19 @@ private def replay (source : MonoProgram) (p : Program) :
           let entry ← match memoLookup (← get).memo key with
             | some (_, entry) => pure entry
             | none => node jb entryLoc entryVars .control kont jpMap depth
-          let succ ← replay source p fuel body loc vars ((j, entry) :: jpMap.filter (fun q => q.1 != j)) kont depth none
-          let prevDead := (← get).inDeadJp
-          let isDead := !(j ∈ (← get).matchedJps)
+          let outerScopes := (← get).jpScopes
           modify fun st => {
             st with
-            lookedUpJps := mergeVars [j] st.lookedUpJps
+            jpScopes := (j, sid) :: outerScopes.filter (fun q => q.1 != j)
+            jpEntrySids := (entry, sid) :: st.jpEntrySids.filter (fun q => q.1 != entry)
+          }
+          let succ ← replay source p fuel body loc vars ((j, entry) :: jpMap.filter (fun q => q.1 != j)) kont depth none
+          let prevDead := (← get).inDeadJp
+          let isDead := !(sid ∈ (← get).matchedJps)
+          modify fun st => {
+            st with
+            jpScopes := outerScopes
+            lookedUpJps := mergeVars [sid] st.lookedUpJps
             inDeadJp := prevDead || isDead
           }
           let _ ← replay source p fuel jb entryLoc entryVars jpMap kont depth (some entry)
@@ -1291,7 +1313,7 @@ private def replay (source : MonoProgram) (p : Program) :
                 let reps ← requireSome "replay join erased arity" (joinReps curMask blk.params.toList)
                 let attemptSt := {
                   curSt with
-                  failedBoolSlots := curSt.failedBoolSlots.filter (·.1 != j)
+                  failedBoolSlots := curSt.failedBoolSlots.filter (·.1 != sid)
                 }
                 match EStateM.run (tryReps reps) attemptSt with
                 | .ok res next =>
@@ -1303,13 +1325,14 @@ private def replay (source : MonoProgram) (p : Program) :
                     | some (pm, pf) =>
                       if failed.progress > pf.progress then some (msg, failed) else some (pm, pf)
                   let badIdxs := failed.failedBoolSlots.filterMap fun q =>
-                    if q.1 == j then some q.2 else none
+                    if q.1 == sid then some q.2 else none
                   curSt := {
                     saved with
                     scalarJoinRetriesLeft := failed.scalarJoinRetriesLeft
+                    nextJpScope := max curSt.nextJpScope failed.nextJpScope
                     lookedUpJps := mergeVars failed.lookedUpJps curSt.lookedUpJps
                     failedBoolSlots := mergeSlots
-                      (failed.failedBoolSlots.filter (·.1 != j)) curSt.failedBoolSlots
+                      (failed.failedBoolSlots.filter (·.1 != sid)) curSt.failedBoolSlots
                   }
                   if badIdxs.isEmpty then break
                   let nextMask := downgradeBoolSlots curMask badIdxs
@@ -1320,6 +1343,7 @@ private def replay (source : MonoProgram) (p : Program) :
                 set {
                   failed with
                   scalarJoinRetriesLeft := curSt.scalarJoinRetriesLeft
+                  nextJpScope := max curSt.nextJpScope failed.nextJpScope
                   lookedUpJps := mergeVars curSt.lookedUpJps failed.lookedUpJps
                   failedBoolSlots := mergeSlots curSt.failedBoolSlots failed.failedBoolSlots
                 }
@@ -1336,29 +1360,42 @@ private def replay (source : MonoProgram) (p : Program) :
             throw "missing replay join erasure mask") candidates
     | .jmp j args =>
       let some (_, entry) := jpMap.find? (fun q => q.1 == j) | throw "missing replay join"
-      modify fun st => { st with lookedUpJps := mergeVars [j] st.lookedUpJps }
+      let sid? := ((← get).jpScopes.find? (fun q => q.1 == j)).map (·.2)
+      if let some sid := sid? then
+        modify fun st => { st with lookedUpJps := mergeVars [sid] st.lookedUpJps }
       link reserved [entry]
       let ctx ← context source p
       let n ← requireSome "missing replay jump node" ctx.cert.nodes[reserved]?
       unless LowerControl.checkJmp ctx n j args do
         if let some en := ctx.cert.nodes[entry]? then
-          let paramReps := en.varMap.take args.length
-          if paramReps.length == args.length then
-            let mismatched := (args.zip paramReps).zipIdx.filterMap fun ((a, (_, pRep)), idx) =>
-              match pRep with
-              | .boolReg _ =>
-                match (atomRep vars a).toOption with
-                | some (.boolReg _) => none
-                | some _ => some (j, idx)
-                | none => none
-              | _ => none
-            if !mismatched.isEmpty then
-              modify fun st => { st with failedBoolSlots := mergeSlots mismatched st.failedBoolSlots }
+          let blk? := (loc.func? p).bind (fun f => findBlock? f.blocks.toList loc.blockId)
+          if let some blk := blk? then
+            if let .jmp tgt _ := blk.term then
+              if tgt == en.irLoc.blockId then
+                let entrySids := (← get).jpEntrySids
+                let outerSids := en.jpMap.filterMap fun (_, oe) =>
+                  (entrySids.find? (fun q => q.1 == oe)).map (·.2)
+                if !outerSids.isEmpty then
+                  modify fun st => { st with lookedUpJps := mergeVars outerSids st.lookedUpJps }
+          if let some sid := sid? then
+            let paramReps := en.varMap.take args.length
+            if paramReps.length == args.length then
+              let mismatched := (args.zip paramReps).zipIdx.filterMap fun ((a, (_, pRep)), idx) =>
+                match pRep with
+                | .boolReg _ =>
+                  match (atomRep vars a).toOption with
+                  | some (.reg _) => some (sid, idx)
+                  | _ => none
+                | _ => none
+              if !mismatched.isEmpty then
+                modify fun st => { st with failedBoolSlots := mergeSlots mismatched st.failedBoolSlots }
         throw "replay jump rejected"
       modify fun st => {
         st with
         progress := st.progress + 1
-        matchedJps := if st.inDeadJp then st.matchedJps else mergeVars [j] st.matchedJps
+        matchedJps := match sid?, st.inDeadJp with
+          | some sid, false => mergeVars [sid] st.matchedJps
+          | _, _ => st.matchedJps
       }
       return reserved
     | .ret v =>
@@ -1506,114 +1543,13 @@ namespace LowerTrace
 
 open LeanSVM LowerSource LowerSemantics LowerCertificate LowerEndToEnd LowerValue
 
-/-- Real state-threading counter with a checked overflow path. -/
-def checkedCounter (input : Ptr) : SolanaM Unit := fun s =>
-  match rawLoadU64 input s with
-  | .ok v t =>
-    if v == 0xFFFFFFFFFFFFFFFF then
-      .err 0x0000001800000000 t
-    else rawStoreU64 input (v + 1) t
-  | .err e t => .err e t
-
-/- The elaborator reifies data only. Acceptance below is proved by kernel reduction of
-   the independent validator, with no trusted evaluation of a proposition. -/
-private instance : Lean.ToExpr ByteArray where
-  toTypeExpr := .const ``ByteArray []
-  toExpr bytes := Lean.mkApp (.const ``ByteArray.mk []) (Lean.toExpr bytes.data)
-
-deriving instance Lean.ToExpr for LeanSVM.SBPF.MemSize
-deriving instance Lean.ToExpr for BinOp
-deriving instance Lean.ToExpr for CmpOp
-deriving instance Lean.ToExpr for Stmt
-deriving instance Lean.ToExpr for Term
-deriving instance Lean.ToExpr for Block
-deriving instance Lean.ToExpr for Func
-deriving instance Lean.ToExpr for RodataTable
-deriving instance Lean.ToExpr for Program
-deriving instance Lean.ToExpr for MonoLit
-deriving instance Lean.ToExpr for MonoAtom
-deriving instance Lean.ToExpr for MonoRhs
-deriving instance Lean.ToExpr for MonoCode
-deriving instance Lean.ToExpr for MonoDecl
-deriving instance Lean.ToExpr for MonoProgram
-deriving instance Lean.ToExpr for VarRep
-deriving instance Lean.ToExpr for IRLoc
-deriving instance Lean.ToExpr for LowerRule
-deriving instance Lean.ToExpr for KontMode
-deriving instance Lean.ToExpr for LowerNode
-deriving instance Lean.ToExpr for HelperBinding
-deriving instance Lean.ToExpr for LowerCert
-deriving instance Lean.ToExpr for LowerEvidence
-
-open Lean Elab Term in
-elab "checked_counter_result" : term => do
-  let env ← getEnv
-  let result ← match lowerEntrypointWithCert env ``checkedCounter with
-    | .ok (p, .ok ev) => pure (p, ev)
-    | .ok (_, .error msg) => throwError "counter evidence: {msg}"
-    | .error msg => throwError "counter lowering: {msg}"
-  let compiled ← match compileEntrypoint env ``checkedCounter with
-    | .ok c => pure c
-    | .error msg => throwError "counter compilation: {msg}"
-  unless compiled.elfBytes.size == 408 do throwError "counter ELF size changed"
-  unless result.2.lowerCert.nodes.size == 13 do throwError "counter replay shape changed"
-  return toExpr result
-
-/-- Actual successful production output and emitted evidence, regenerated from the real
-    environment on every build. The elaborator fails if either nested result is an error. -/
-def checkedCounterResult : Program × LowerEvidence := checked_counter_result
-
-def checkedCounterProgram : Program := checkedCounterResult.1
-def checkedCounterEvidence : LowerEvidence := checkedCounterResult.2
-
-/-- Independent kernel check of the extracted, state-erased checked counter and its final IR. -/
-theorem checkedCounter_accepted :
-    validateLowerProgram checkedCounterEvidence.monoProg checkedCounterEvidence.rodata
-      checkedCounterProgram checkedCounterEvidence.lowerCert = true := by
-  decide
-
-/-- Refinement follows from the validator soundness theorem. -/
-theorem checkedCounter_refines :
-    LowerSemantics.LowerRefines checkedCounterEvidence.monoProg checkedCounterEvidence.rodata
-      checkedCounterProgram :=
-  validateLowerProgram_sound _ _ _ _ checkedCounter_accepted
-
-/-- Change the emitted addition while preserving destinations and the CFG. -/
-def mutateAddToSub (p : Program) : Program :=
-  { p with entry := { p.entry with blocks := (p.entry.blocks.toList.map fun b =>
-      { b with stmts := (b.stmts.toList.map fun s => match s with
-        | .binOp .add64 dst a b => .binOp .sub64 dst a b
-        | s => s).toArray }).toArray } }
-
-def checkedCounterSub : Program := mutateAddToSub checkedCounterProgram
-
-theorem checkedCounter_sub_cfg : checkProgramCFG checkedCounterSub = true := by decide
-
-/-- Kernel mutation rejection uses the same extracted source and emitted certificate. -/
-theorem checkedCounter_sub_rejected :
-    validateLowerProgram checkedCounterEvidence.monoProg checkedCounterEvidence.rodata
-      checkedCounterSub checkedCounterEvidence.lowerCert = false := by
-  decide
-
-/-- Exercise a syscall outside the former memset/log64 specialization. -/
-def returnInput (input : Ptr) : SolanaM Unit := fun s => sysSetReturnData input 0 s
-
-open Lean Elab Term in
-elab "return_input_result" : term => do
-  let env ← getEnv
-  match lowerEntrypointWithCert env ``returnInput with
-  | .ok (p, .ok ev) => return toExpr (p, ev)
-  | .ok (_, .error msg) => throwError "return-data evidence: {msg}"
-  | .error msg => throwError "return-data lowering: {msg}"
-
-/-- Reified actual source extraction, syscall arguments, target, and certificate. -/
-def returnInputResult : Program × LowerEvidence := return_input_result
-
-/-- The general syscall dispatcher accepts the production return-data fixture in the kernel. -/
-theorem returnInput_accepted :
-    validateLowerProgram returnInputResult.2.monoProg returnInputResult.2.rodata
-      returnInputResult.1 returnInputResult.2.lowerCert = true := by
-  decide
+/-- Run `replay` from an empty state and return the resulting `LowerCert` for self-tests. -/
+def replayCert (source : MonoProgram) (p : Program) (fuel : Nat) (code : MonoCode)
+    (loc : IRLoc) (vars : VarMap) (jpMap : List (MonoVar × Nat)) (kont : KontMode)
+    (depth : Option Nat) : Except String LowerCert :=
+  match (replay source p fuel code loc vars jpMap kont depth none).run {} with
+  | .error msg => .error msg
+  | .ok (root, st) => .ok (LowerCert.mk st.nodes root #[])
 
 /-- A join body uses two ordered parameters and the captured entry pointer. -/
 def capturedJoinBody : MonoCode :=
@@ -1640,46 +1576,6 @@ def capturedJoinTarget : Program :=
           .binOp .add64 4 2 3, .syscall none "sol_set_return_data" #[0, 4], .constImm 6 0],
         term := .ret 6 }] }
     rodata := ByteArray.empty }
-
-open Lean Elab Term in
-elab "captured_join_certificate" : term => do
-  let result := replay capturedJoinSource capturedJoinTarget 32 capturedJoinCode
-    ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none
-  match result.run {} with
-  | .error msg => throwError "captured join replay: {msg}"
-  | .ok (root, st) => return toExpr (LowerCert.mk st.nodes root #[])
-
-/-- The graph is emitted by replay, rather than supplied as a handwritten certificate. -/
-def capturedJoinCert : LowerCert := captured_join_certificate
-
-/-- The entire emitted captured-variable join graph passes the independent kernel checker. -/
-theorem capturedJoin_accepted :
-    validateLowerProgram capturedJoinSource [] capturedJoinTarget capturedJoinCert = true := by
-  decide
-
-/-- The two branch edges have one successor node, and the join body retains the entry pointer. -/
-theorem capturedJoin_shared :
-    capturedJoinCert.nodes.size = 8 ∧
-      capturedJoinCert.nodes[3]?.map (·.succs) = some [4, 4] ∧
-      capturedJoinCert.nodes[2]?.map (fun n => n.varMap.lookup? 0) = some (some (.reg 0)) := by
-  decide
-
-/-- Permute block parameters without changing the source, statements or emitted certificate. -/
-def capturedJoinPermuted : Program :=
-  { capturedJoinTarget with entry.blocks := capturedJoinTarget.entry.blocks.modify 2 fun b =>
-      { b with params := #[3, 2] } }
-
-theorem capturedJoin_permutation_cfg : checkProgramCFG capturedJoinPermuted = true := by
-  decide
-
-/-- Ordered parameter validation rejects the mutation even though its CFG is well formed. -/
-theorem capturedJoin_permutation_rejected :
-    validateLowerProgram capturedJoinSource [] capturedJoinPermuted capturedJoinCert = false := by
-  decide
-
-theorem capturedJoin_refines : LowerRefines capturedJoinSource [] capturedJoinTarget :=
-  validateLowerProgram_sound _ _ _ _ capturedJoin_accepted
-
 
 /-- A reserved graph header can be revisited with no remaining expansion budget. -/
 private def memoBackEdge : ReplayM Nat := do
@@ -1730,65 +1626,6 @@ theorem replay_flow_fields :
       st.nodes.toList.map (fun n => (n.jpMap, n.kont, n.callDepth?))) =
         some [([(10, 7)], .loop none [8], some 3), ([(10, 7)], .loop none [8], some 3)] := by
   cbv
-
-/-- Distinct callees resume at the same non-return continuation and IR cursor. -/
-def sharedInlineCont : MonoCode := .letBind 2 (.atom (.var 1)) (.ret 2)
-
-def sharedInlineCode : MonoCode :=
-  .cases 0 [(0, [], .letBind 1 (.app `inlineFirst [.var 0]) sharedInlineCont),
-    (1, [], .letBind 1 (.app `inlineSecond [.var 0]) sharedInlineCont)] none
-
-def sharedInlineSource : MonoProgram :=
-  ⟨`sharedInline, [⟨`sharedInline, [0], sharedInlineCode⟩,
-    ⟨`inlineFirst, [3], .ret 3⟩, ⟨`inlineSecond, [3], .ret 3⟩]⟩
-
-def sharedInlineTarget : Program :=
-  { entry := { name := "sharedInline", params := #[0], isEntry := true, blocks := #[
-      { id := 0, term := .br 0 1 #[] 1 #[] }, { id := 1, term := .ret 0 }] }
-    rodata := ByteArray.empty }
-
-/-- The same calls also run while a join binding is in scope. -/
-def joinInlineCode : MonoCode := .jp 10 [3] (.ret 0) sharedInlineCode
-
-def joinInlineSource : MonoProgram :=
-  { sharedInlineSource with decls :=
-      ⟨`sharedInline, [0], joinInlineCode⟩ :: sharedInlineSource.decls.tail }
-
-def joinInlineTarget : Program :=
-  { sharedInlineTarget with entry.blocks := sharedInlineTarget.entry.blocks.push (
-      { id := 2, params := #[3], term := .ret 0 }) }
-
-open Lean Elab Term in
-elab "inline_regression_cert" scopeName:ident : term => do
-  let inJoin := scopeName.getId == `join
-  let source := if inJoin then joinInlineSource else sharedInlineSource
-  let code := if inJoin then joinInlineCode else sharedInlineCode
-  let target := if inJoin then joinInlineTarget else sharedInlineTarget
-  let result := replay source target 32 code
-    ⟨none, 0, 0⟩ [(0, .reg 0)] [] (.direct none) (some 0) none
-  match result.run {} with
-  | .error msg => throwError "inline regression replay: {msg}"
-  | .ok (root, st) => return toExpr (LowerCert.mk st.nodes root #[])
-
-def sharedInlineCert : LowerCert := inline_regression_cert shared
-def joinInlineCert : LowerCert := inline_regression_cert join
-
-/-- Both distinct inline calls, including the copied resume slot, pass every node checker. -/
-theorem sharedInline_accepted :
-    validateLowerProgram sharedInlineSource [] sharedInlineTarget sharedInlineCert = true := by
-  decide
-
-/-- Inline resumes have empty join maps even when their callers have a join in scope. -/
-theorem joinInline_accepted :
-    validateLowerProgram joinInlineSource [] joinInlineTarget joinInlineCert = true := by
-  decide
-
-/-- The second reserved resume is filled and shares the first resume's successor. -/
-theorem sharedInline_resumes :
-    sharedInlineCert.nodes.size = 8 ∧
-      sharedInlineCert.nodes[2]?.map (fun n => (n.rule, n.succs)) = some (.val, [4]) ∧
-      sharedInlineCert.nodes[6]?.map (fun n => (n.id, n.rule, n.succs)) = some (6, .val, [4]) := by
-  decide
 
 end LowerTrace
 end LeanSVM.Compiler

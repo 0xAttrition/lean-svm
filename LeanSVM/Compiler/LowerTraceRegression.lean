@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.LowerTraceSelfTest
 import LeanSVM.Compiler.LowerSyscallFraming
 
 /-!

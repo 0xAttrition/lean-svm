@@ -1362,7 +1362,9 @@ def checkScalarizedOkPrefix (ctx : LowerCtx) (n : LowerNode) : Bool :=
       c.srcCode = decl.body ∧ c.irLoc = ⟨some lbl, 0, zeros.length⟩ ∧
       (c.callDepth? = none ∨ c.callDepth? = n.callDepth?.map (· + 1)) ∧
       c.jpMap = [] ∧ c.kont.site = none ∧ Flow n s ∧
-      scalarizedOkResumeSafe ctx n s dst rd (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?) ∧
+      scalarizedOkResumeSafe ctx n s dst rd
+        (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?)
+        (scalarizedOkErasedLabel ctx c.irLoc.helperLabel?) ∧
       (∀ p ∈ decl.params, ∃ e ∈ c.varMap, e.1 = p) ∧
       (∀ p ∈ n.varMap, p.1 ≠ dst → p ∈ s.varMap) ∧ n.jpMap = s.jpMap) &&
       c.varMap.all (fun p => match p.2 with
@@ -1483,7 +1485,8 @@ theorem checkScalarizedOkResume_sound (ctx : LowerCtx) (n : LowerNode)
       · simp [hz] at heq
       · exact hd d (hz ▸ heq)
     have hwait : ScalarizedOkWait ctx x dst body env ⟨jr, rd⟩ ic ks.length
-        (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?) := by
+        (scalarizedOkBoolLabel ctx c.irLoc.helperLabel?)
+        (scalarizedOkErasedLabel ctx c.irLoc.helperLabel?) := by
       refine ⟨lbl, regs, rest, s, hcall', hs, ?_, ?_, ?_, ⟨blk, hblock, hrest⟩,
         hsp, hro, ?_, ?_, hresumeDepth, ?_, ?_⟩
       · simpa [scalarizedOkResumeSafe, hcode] using hresume.1
@@ -4563,18 +4566,27 @@ theorem checkScalarReturnLift_sound (ctx : LowerCtx) (n : LowerNode)
           | some r => exact jp_write (hprotected r hr).2 (jp_mem hjps ic.st.mem) rv
   next => contradiction
 
-/-- Only an actual successful step may use a scalar hardware return. -/
+/-- Only an actual successful step may use a scalar hardware return (including erased-unit returns
+    that optionally materialize a dummy constant before `.ret`). -/
 def scalarizedOkReturn? (ctx : LowerCtx) (n : LowerNode)
-    (facts : List RegFact := []) : Option (MonoVar × VReg) := do
+    (facts : List RegFact := []) : Option (MonoVar × VReg × Option (VReg × UInt64)) := do
   let .ret v := n.srcCode | none
   let rep ← n.varMap.lookup? v
   let payload ← okPayload? rep
   let f ← n.irLoc.func? ctx.target
   let b ← findBlock? f.blocks.toList n.irLoc.blockId
   let .ret r := b.term | none
+  let erasedMode := scalarizedOkErasedLabel ctx n.irLoc.helperLabel?
   let boolMode := scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
-  if b.stmts.size = n.irLoc.stmtIdx && checkPayloadReturn boolMode facts payload r &&
-      payloadModeCompatible boolMode payload then some (v, r) else none
+  if erasedMode then
+    if payload == .erased then
+      match b.stmts.toList.drop n.irLoc.stmtIdx with
+      | [] => some (v, r, none)
+      | [.constImm d c] => if d == r then some (v, r, some (d, c)) else none
+      | _ => none
+    else none
+  else if b.stmts.size = n.irLoc.stmtIdx && checkPayloadReturn boolMode facts payload r &&
+      payloadModeCompatible boolMode payload then some (v, r, none) else none
 
 def checkScalarizedOkReturn (ctx : LowerCtx) (n : LowerNode) (facts : List RegFact := []) : Bool :=
   decide (n.kont = .direct none ∧ modeOf ctx n.irLoc.helperLabel? = none) &&
@@ -4582,17 +4594,20 @@ def checkScalarizedOkReturn (ctx : LowerCtx) (n : LowerNode) (facts : List RegFa
     (match n.callDepth? with | some (_ + 1) => true | _ => false) &&
     canonicalReturnCoverage ctx.cert.nodes.size n.succs && (scalarizedOkReturn? ctx n facts).isSome
 
-private theorem scalarizedOkReturn_run {ctx n v r facts}
-    (hs : scalarizedOkReturn? ctx n facts = some (v, r))
+private theorem scalarizedOkReturn_run {ctx n v r act facts}
+    (hs : scalarizedOkReturn? ctx n facts = some (v, r, act))
     (ic : IRCursor) (blk : Block)
     (hf : n.irLoc.func? ctx.target = some ic.func) (hb : ic.bid = n.irLoc.blockId)
     (hblk : findBlock? ic.func.blocks.toList ic.bid = some blk)
     (hst : ic.stmts = blk.stmts.toList.drop n.irLoc.stmtIdx)
     (hfacts : FactsHold facts ic.st)
     {env : MonoEnv} (hv : ∀ p ∈ n.varMap, ∃ val, env.vars p.1 = some val ∧ p.2.Matches ic.st val) :
-    n.srcCode = .ret v ∧ ∃ val, env.vars v = some (.ctor 0 [val, .erased]) ∧
-      (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) r).Matches ic.st val ∧
-      ic.Ret (ic.st.vregs r) ic.st.mem ic.env := by
+    n.srcCode = .ret v ∧ ∃ ce rv val, env.vars v = some (.ctor 0 [val, .erased]) ∧
+      ce.st.mem = ic.st.mem ∧ ce.env = ic.env ∧
+      (if scalarizedOkErasedLabel ctx n.irLoc.helperLabel? then val = .erased
+       else (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) r).Matches ce.st val ∧
+         rv = ce.st.vregs r) ∧
+      IRSegs ctx.target ic ce ∧ ce.Ret rv ce.st.mem ce.env := by
   unfold scalarizedOkReturn? at hs
   split at hs
   next v' hc =>
@@ -4606,41 +4621,71 @@ private theorem scalarizedOkReturn_run {ctx n v r facts}
         simp only [hp, hf, ← hb, hblk] at hs
         split at hs
         next r' ht =>
-          split at hs
-          next hcheck =>
-            simp only [Bool.and_eq_true, decide_eq_true_eq] at hcheck
-            obtain ⟨⟨hend, hpay⟩, hmode⟩ := hcheck
-            cases hs
-            obtain ⟨val, hval, hm⟩ := hv _ (LowerControl.lookup_mem hr)
-            have hrep : rep = .ctorTag 0 [payload, .erased] := by
-              unfold okPayload? at hp
-              split at hp
-              next => simpa using hp
-              next => contradiction
-            rw [hrep] at hm
-            cases val
-            all_goals try simp [VarRep.Matches] at hm
-            next tag vs =>
-              obtain ⟨rfl, hm⟩ := hm
+          obtain ⟨val, hval, hm⟩ := hv _ (LowerControl.lookup_mem hr)
+          have hrep : rep = .ctorTag 0 [payload, .erased] := by
+            unfold okPayload? at hp
+            split at hp
+            next => simpa using hp
+            next => contradiction
+          rw [hrep] at hm
+          cases val
+          all_goals try simp [VarRep.Matches] at hm
+          next tag vs =>
+            obtain ⟨rfl, hm⟩ := hm
+            cases vs with
+            | nil => simp [VarRep.MatchesList] at hm
+            | cons val vs =>
               cases vs with
               | nil => simp [VarRep.MatchesList] at hm
-              | cons val vs =>
-                cases vs with
-                | nil => simp [VarRep.MatchesList] at hm
-                | cons state tail =>
-                  cases tail
-                  all_goals try simp [VarRep.MatchesList] at hm
-                  next =>
-                    have hstate : state = .erased := by
-                      cases state
-                      all_goals simp_all [VarRep.Matches]
-                    subst state
-                    refine ⟨hc, val, hval, payloadReturn_sound hpay hmode hfacts hm.1, ?_⟩
-                    refine ⟨?_, blk, hblk, ?_, rfl, rfl⟩
-                    · rw [hst, ← hend]
+              | cons state tail =>
+                cases tail
+                all_goals try simp [VarRep.MatchesList] at hm
+                next =>
+                  have hstate : state = .erased := by
+                    cases state
+                    all_goals simp_all [VarRep.Matches]
+                  subst state
+                  cases her : scalarizedOkErasedLabel ctx n.irLoc.helperLabel? with
+                  | true =>
+                    simp only [her, ↓reduceIte] at hs
+                    split at hs
+                    next hpeq =>
+                      have hpe : payload = .erased := beq_iff_eq.mp hpeq
+                      subst payload
+                      have hve : val = .erased := by
+                        cases val
+                        all_goals simp_all [VarRep.Matches]
+                      subst val
+                      split at hs
+                      next hnil =>
+                        cases hs
+                        refine ⟨hc, ic, ic.st.vregs r, .erased, hval, rfl, rfl, by simp,
+                          .refl _, hst.trans hnil, blk, hblk, by simp [ht, evalIRTerm], rfl, rfl⟩
+                      next d c htail =>
+                        split at hs
+                        next hdeq =>
+                          have hdr : d = r' := beq_iff_eq.mp hdeq
+                          cases hs
+                          refine ⟨hc, { ic with stmts := [], st := ic.st.setVReg d c }, c, .erased,
+                            hval, rfl, rfl, by simp,
+                            IRSegs.single (.plain (hst.trans htail) rfl rfl),
+                            rfl, blk, hblk, by simp [ht, evalIRTerm, hdr, IRState.setVReg], rfl, rfl⟩
+                        next => contradiction
+                      next => contradiction
+                    next => contradiction
+                  | false =>
+                    simp only [her, Bool.false_eq_true, ↓reduceIte] at hs
+                    split at hs
+                    next hcheck =>
+                      simp only [Bool.and_eq_true, decide_eq_true_eq] at hcheck
+                      obtain ⟨⟨hend, hpay⟩, hmode⟩ := hcheck
+                      cases hs
+                      refine ⟨hc, ic, ic.st.vregs r, val, hval, rfl, rfl,
+                        by simp [payloadReturn_sound hpay hmode hfacts hm.1],
+                        .refl _, ?_, blk, hblk, by simp [ht, evalIRTerm], rfl, rfl⟩
+                      rw [hst, ← hend]
                       simp
-                    · simp [ht, evalIRTerm]
-          next => contradiction
+                    next => contradiction
         next => contradiction
   next => contradiction
 
@@ -4658,7 +4703,7 @@ private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (
   simp only [checkScalarizedOkReturn, LowerHelpers.canonicalReturnCoverage_iff, Bool.and_eq_true,
     decide_eq_true_eq, List.all_eq_true] at h
   obtain ⟨⟨⟨⟨⟨hmode, hscalar⟩, hok⟩, hdepth⟩, hedges⟩, hsite⟩ := h
-  obtain ⟨⟨v, r⟩, hsite⟩ := Option.isSome_iff_exists.mp hsite
+  obtain ⟨⟨v, r, act⟩, hsite⟩ := Option.isSome_iff_exists.mp hsite
   have hpositive : ∃ d, n.callDepth? = some (d + 1) := by
     cases heq : n.callDepth? with
     | none => simp [heq] at hdepth
@@ -4671,9 +4716,8 @@ private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (
     ⟨blk, hblk, hstmts⟩, hm, hh, hsp, hro, hv, hj⟩ := hrel
   change ABIFramesScoped ctx x (modeOf ctx n.irLoc.helperLabel?) ic n.irLoc.helperLabel? n.kont k ks cs at hk
   rw [hmode, hscalar] at hk
-  obtain ⟨hcode, val, heval, hmatch, hret⟩ :=
+  obtain ⟨hcode, ce, rv, val, heval, hcmem, hcenv, hmatch, hseg, hret⟩ :=
     scalarizedOkReturn_run hsite ic blk hf hb hblk hstmts hfacts hv
-  let rv := ic.st.vregs r
   subst ms
   rw [hc, hcode]
   refine ⟨?_, ?_⟩
@@ -4700,7 +4744,7 @@ private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (
         have hj : fr.retNode ∈ n.succs := by
           have hlt := Array.getElem?_eq_some_iff.mp hs
           exact List.contains_iff_mem.mp (hedges fr.retNode (List.mem_range.mpr hlt.1))
-        have hkret : abiK ctx s x (callRet caller fr.dst? rest rv ic.st.mem ic.env) k' ks cs := by
+        have hkret : abiK ctx s x (callRet caller fr.dst? rest rv ce.st.mem ce.env) k' ks cs := by
           change ABIFramesScoped ctx x (modeOf ctx s.irLoc.helperLabel?) _ s.irLoc.helperLabel? s.kont k' ks cs
           apply ABIFramesScoped.transport hkont (.call hguard hcall)
           intro sg hsg
@@ -4708,39 +4752,53 @@ private theorem scalarizedOkReturn_simulation (ctx : LowerCtx) (n : LowerNode) (
           | none => rfl
           | some rd =>
             simp [hostResult, IRState.setVReg, IRState.setMem, hout sg rd hsg hr]
-        refine ⟨fr.retNode, hj, s, ks, callRet caller fr.dst? rest rv ic.st.mem ic.env, cs,
-          hs, .step (.pop hcall hret) (.refl _), ?_⟩
+        refine ⟨fr.retNode, hj, s, ks, callRet caller fr.dst? rest rv ce.st.mem ce.env, cs,
+          hs, (StackSegs.of_segs hseg _).trans (.step (.pop hcall hret) (.refl _)), ?_⟩
         refine ⟨_, _, _, _, rfl, hbody.symm, hkret, hdepth, hfunc, hb'.symm,
-          ?_, ?_, hh, ?_, ?_, ?_, ?_⟩
+          ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
         · obtain ⟨b, hb, htail⟩ := hrest
           exact ⟨b, hb, htail⟩
-        · cases fr.dst?
+        · rw [hcmem]
+          cases fr.dst?
           all_goals exact hm
+        · rw [hcenv]
+          cases fr.dst?
+          all_goals exact hh
         · cases fr.dst?
           all_goals exact hstack
         · cases fr.dst?
           all_goals exact hro'
         · intro p hp
           by_cases he : p.1 = dst
-          · obtain ⟨rd, hr, hrep⟩ := hdst p hp he
-            refine ⟨.ctor 0 [val, .erased], by simp [MonoEnv.bind, he], ?_⟩
-            rw [hrep]
-            have hmatch' : (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) rd).Matches
-                (hostResult caller.st (some rd) rv ic.st.mem) val := by
-              cases hmBool : scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
-              all_goals cases val
-              all_goals simp_all [okResultRep, VarRep.Matches, hostResult, IRState.setVReg, rv]
-            simpa [callRet, hr, VarRep.Matches, VarRep.MatchesList] using hmatch'
+          · have hdp := hdst p hp he
+            cases her : scalarizedOkErasedLabel ctx n.irLoc.helperLabel? with
+            | true =>
+              simp only [her, ↓reduceIte] at hdp hmatch
+              subst val
+              refine ⟨.ctor 0 [.erased, .erased], by simp [MonoEnv.bind, he], ?_⟩
+              simp [hdp, VarRep.Matches, VarRep.MatchesList]
+            | false =>
+              simp only [her, Bool.false_eq_true, ↓reduceIte] at hdp hmatch
+              obtain ⟨rd, hr, hrep⟩ := hdp
+              obtain ⟨hvm, hrv⟩ := hmatch
+              refine ⟨.ctor 0 [val, .erased], by simp [MonoEnv.bind, he], ?_⟩
+              rw [hrep]
+              have hmatch' : (okResultRep (scalarizedOkBoolLabel ctx n.irLoc.helperLabel?) rd).Matches
+                  (hostResult caller.st (some rd) rv ce.st.mem) val := by
+                cases hmBool : scalarizedOkBoolLabel ctx n.irLoc.helperLabel?
+                all_goals cases val
+                all_goals simp_all [okResultRep, VarRep.Matches, hostResult, IRState.setVReg]
+              simpa [callRet, hr, VarRep.Matches, VarRep.MatchesList] using hmatch'
           · obtain ⟨val, hval, hmatch⟩ := hvars p hp he
             refine ⟨val, by simpa [MonoEnv.bind, he] using hval, ?_⟩
             cases hr : fr.dst? with
-            | none => exact matches_mem caller.st ic.st.mem p.2 val hmatch
+            | none => exact matches_mem caller.st ce.st.mem p.2 val hmatch
             | some r =>
               exact matches_write r rv _ p.2 val ((hprotected r hr).1 p hp he)
-                (matches_mem caller.st ic.st.mem p.2 val hmatch)
+                (matches_mem caller.st ce.st.mem p.2 val hmatch)
         · cases hr : fr.dst? with
-          | none => exact jp_mem hjps ic.st.mem
-          | some r => exact jp_write (hprotected r hr).2 (jp_mem hjps ic.st.mem) rv
+          | none => exact jp_mem hjps ce.st.mem
+          | some r => exact jp_write (hprotected r hr).2 (jp_mem hjps ce.st.mem) rv
 
 theorem checkScalarizedOkReturn_sound (ctx : LowerCtx) (n : LowerNode)
     (h : checkScalarizedOkReturn ctx n = true) : NodeSimulationABI ctx n := by

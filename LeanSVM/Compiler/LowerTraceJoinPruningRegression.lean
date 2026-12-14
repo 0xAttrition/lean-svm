@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.LowerTraceToExpr
 import LeanSVM.Verify.Hygiene
 
 /-!
@@ -68,6 +68,53 @@ def wideMixedBoolSlotTarget : Program :=
   { entry := { name := "wideMixedBoolSlot", params := #[0], isEntry := true, blocks := #[
       { id := 0, stmts := #[.constImm 8 1], term := .jmp 1 #[0, 8, 8, 8] },
       { id := 1, params := #[2, 3, 4, 5], stmts := #[.binOp .add64 9 2 0], term := .ret 9 }] }
+    rodata := ByteArray.empty }
+
+/-- Same 4-slot mixed layout preceded by an empty zero-fold jump (`bb0 -> bb2 -> bb1`),
+    verifying failed static speculation does not record `.ctorTag` args as bool mismatches. -/
+def foldedWideBoolTarget : Program :=
+  { entry := { name := "wideMixedBoolSlot", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 2 #[] },
+      { id := 1, params := #[2, 3, 4, 5], stmts := #[.binOp .add64 9 2 0], term := .ret 9 },
+      { id := 2, stmts := #[.constImm 8 1], term := .jmp 1 #[0, 8, 8, 8] }] }
+    rodata := ByteArray.empty }
+
+/-- Lexical shadowing: inner `.jp 10` jumps in its body to outer `.jp 10`. Distinct scope IDs
+    ensure outer `10` keeps its lookup observation across inner `chooseBlock`. -/
+def shadowSameJpCode : MonoCode :=
+  .jp 10 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) (.ret 4))
+    (.jp 10 [3] (.jmp 10 [.var 3]) (.jmp 10 [.var 0]))
+
+def shadowSameJpSource : MonoProgram :=
+  ⟨`shadowSameJp, [⟨`shadowSameJp, [0], shadowSameJpCode⟩]⟩
+
+def shadowSameJpTarget : Program :=
+  { entry := { name := "shadowSameJp", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 1 #[0] },
+      { id := 1, params := #[3], term := .jmp 2 #[3] },
+      { id := 2, params := #[2], stmts := #[.binOp .add64 4 2 0], term := .ret 4 }] }
+    rodata := ByteArray.empty }
+
+/-- Void `SolanaM Unit` helper call (`Stmt.call none`) returning `.ctorTag 0 [.erased, .erased]`
+    with a dummy `constImm r 0` + `ret r` (matching `LeanSVM.CPI.zeroWords`). -/
+def erasedUnitHelperCode : MonoCode :=
+  .letBind 2 (.ctor 0 [.erased, .erased]) (.ret 2)
+
+def erasedUnitCallerCode : MonoCode :=
+  .letBind 1 (.app `unitHelper [.var 0, .erased])
+    (.cases 1 [(0, [3, 4], .ret 0)] none)
+
+def erasedUnitHelperSource : MonoProgram :=
+  ⟨`erasedUnitCaller,
+    [⟨`erasedUnitCaller, [0], erasedUnitCallerCode⟩,
+     ⟨`unitHelper, [5, 6], erasedUnitHelperCode⟩]⟩
+
+def erasedUnitHelperTarget : Program :=
+  { entry := { name := "erasedUnitCaller", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.call none "fn_unit_" #[0]], term := .ret 0 }] },
+    helpers := #[{
+      name := "unitHelper", labelPrefix := "fn_unit_", params := #[5], isEntry := false,
+      blocks := #[{ id := 0, stmts := #[.constImm 7 0], term := .ret 7 }] }],
     rodata := ByteArray.empty }
 
 /-- Outer join 10 has wrong candidate `bb2` (`sub64`) and right candidate `bb3` (`add64`).
@@ -171,8 +218,32 @@ elab "zero_fold_rollback_ev" : term => do
   | .error msg => throwError "zeroFoldRollback: {msg}"
   | .ok ev => return toExpr ev
 
+open Lean Elab Term in
+elab "folded_wide_bool_ev" : term => do
+  match LowerTrace.emitRaw wideMixedBoolSlotSource.entry foldedWideBoolTarget
+      wideMixedBoolSlotSource [] with
+  | .error msg => throwError "foldedWideBool: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Elab Term in
+elab "shadow_same_jp_ev" : term => do
+  match LowerTrace.emitRaw shadowSameJpSource.entry shadowSameJpTarget
+      shadowSameJpSource [] with
+  | .error msg => throwError "shadowSameJp: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Elab Term in
+elab "erased_unit_helper_ev" : term => do
+  match LowerTrace.emitRaw erasedUnitHelperSource.entry erasedUnitHelperTarget
+      erasedUnitHelperSource [] with
+  | .error msg => throwError "erasedUnitHelper: {msg}"
+  | .ok ev => return toExpr ev
+
 def deadArmBoolSlotEv : LowerEvidence := dead_arm_bool_slot_ev
 def wideMixedBoolSlotEv : LowerEvidence := wide_mixed_bool_slot_ev
+def foldedWideBoolEv : LowerEvidence := folded_wide_bool_ev
+def shadowSameJpEv : LowerEvidence := shadow_same_jp_ev
+def erasedUnitHelperEv : LowerEvidence := erased_unit_helper_ev
 def deadNestedJpEv : LowerEvidence := dead_nested_jp_ev
 def inlineCalleeSameJpEv : LowerEvidence := inline_callee_same_jp_ev
 def zeroFoldRollbackEv : LowerEvidence := zero_fold_rollback_ev
@@ -227,6 +298,36 @@ theorem zeroFoldRollback_validated :
       zeroFoldRollbackEv.lowerCert = true := by
   decide +kernel
 
+theorem foldedWideBool_emitRaw :
+    LowerTrace.emitRaw wideMixedBoolSlotSource.entry foldedWideBoolTarget
+      wideMixedBoolSlotSource [] = .ok foldedWideBoolEv := by
+  kernel_refl_pruning
+
+theorem foldedWideBool_validated :
+    validateLowerProgramABI wideMixedBoolSlotSource [] foldedWideBoolTarget
+      foldedWideBoolEv.lowerCert = true := by
+  decide +kernel
+
+theorem shadowSameJp_emitRaw :
+    LowerTrace.emitRaw shadowSameJpSource.entry shadowSameJpTarget
+      shadowSameJpSource [] = .ok shadowSameJpEv := by
+  kernel_refl_pruning
+
+theorem shadowSameJp_validated :
+    validateLowerProgramABI shadowSameJpSource [] shadowSameJpTarget
+      shadowSameJpEv.lowerCert = true := by
+  decide +kernel
+
+theorem erasedUnitHelper_emitRaw :
+    LowerTrace.emitRaw erasedUnitHelperSource.entry erasedUnitHelperTarget
+      erasedUnitHelperSource [] = .ok erasedUnitHelperEv := by
+  kernel_refl_pruning
+
+theorem erasedUnitHelper_validated :
+    validateLowerProgramABI erasedUnitHelperSource [] erasedUnitHelperTarget
+      erasedUnitHelperEv.lowerCert = true := by
+  decide +kernel
+
 end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 
 #eval LeanSVM.Verify.Hygiene.auditNamespace "LeanSVM.Compiler.LowerTraceJoinPruningRegression."
@@ -235,6 +336,12 @@ end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadArmBoolSlot_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.wideMixedBoolSlot_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.wideMixedBoolSlot_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.foldedWideBool_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.foldedWideBool_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.shadowSameJp_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.shadowSameJp_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.erasedUnitHelper_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.inlineCalleeSameJp_emitRaw

@@ -1,4 +1,4 @@
-import LeanSVM.Compiler.LowerTrace
+import LeanSVM.Compiler.LowerTraceToExpr
 import LeanSVM.Compiler.LowerScalarJoin
 import LeanSVM.Verify.Hygiene
 
