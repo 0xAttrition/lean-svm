@@ -2,14 +2,20 @@ import LeanSVM.Compiler.LowerTrace
 import LeanSVM.Verify.Hygiene
 
 /-!
-Kernel-verified regressions for observation-based join pruning and `.boolReg` fallback:
+Kernel-verified regressions for observation-based join pruning, lexical join scoping,
+and targeted `.boolReg` slot downgrade:
 1. `deadArmBoolSlot`: a statically unreachable arm passing `.ctor 0 []` to a join must not
    poison a live `.reg` parameter slot via `mergeSlot`.
-2. `deadNestedJp`: a `.jmp outer` inside a dead inner `.jp`'s body must not pin `outer` in
+2. `wideMixedBoolSlot`: with 4+ inferred `.boolReg` slots, targeted `failedBoolSlots`
+   downgrades only the mismatched `.reg` slot in a single retry, accepting mixed layouts
+   such as `[.reg, .boolReg, .boolReg, .boolReg]`.
+3. `deadNestedJp`: a `.jmp outer` inside a dead inner `.jp`'s body must not pin `outer` in
    `matchedJps` and abort outer backtracking.
-3. `zeroFoldRollback`: a failed `attemptReplay` (zero-fold speculation) must preserve
+4. `inlineCalleeSameJpId`: an inline callee reusing a dead inner join's ID must not leak
+   `matchedJps` into the caller's scope and falsely mark the caller's dead join live.
+5. `zeroFoldRollback`: a failed `attemptReplay` (zero-fold speculation) must preserve
    `lookedUpJps` so `chooseBlock` still tries subsequent candidate blocks when the fallback
-   fails before reaching `.jmp`.
+   fails on a non-atom binding (`UInt64.add`) before reaching `.jmp`.
 -/
 
 namespace LeanSVM.Compiler.LowerTraceJoinPruningRegression
@@ -43,6 +49,27 @@ def deadArmBoolSlotTarget : Program :=
       { id := 1, params := #[2], stmts := #[.binOp .add64 3 2 0], term := .ret 3 }] }
     rodata := ByteArray.empty }
 
+/-- 4 inferred `.boolReg` slots inside an inline callee where live arm passes
+    `[.reg, .boolReg, .boolReg, .boolReg]`. -/
+def wideMixedBoolSlotCallee : MonoCode :=
+  .letBind 1 (.ctor 1 [])
+    (.jp 10 [2, 3, 4, 5] (.letBind 9 (.app ``UInt64.add [.var 2, .var 0]) (.ret 9))
+      (.cases 1
+        [(0, [], .letBind 7 (.ctor 0 []) (.jmp 10 [.var 7, .var 7, .var 7, .var 7])),
+         (1, [], .letBind 8 (.ctor 1 []) (.jmp 10 [.var 0, .var 8, .var 8, .var 8]))]
+        none))
+
+def wideMixedBoolSlotSource : MonoProgram :=
+  ⟨`wideMixedBoolSlot,
+    [⟨`wideMixedBoolSlot, [0], .letBind 20 (.app `wideCallee [.var 0]) (.ret 20)⟩,
+     ⟨`wideCallee, [0], wideMixedBoolSlotCallee⟩]⟩
+
+def wideMixedBoolSlotTarget : Program :=
+  { entry := { name := "wideMixedBoolSlot", params := #[0], isEntry := true, blocks := #[
+      { id := 0, stmts := #[.constImm 8 1], term := .jmp 1 #[0, 8, 8, 8] },
+      { id := 1, params := #[2, 3, 4, 5], stmts := #[.binOp .add64 9 2 0], term := .ret 9 }] }
+    rodata := ByteArray.empty }
+
 /-- Outer join 10 has wrong candidate `bb2` (`sub64`) and right candidate `bb3` (`add64`).
     Dead inner join 11 has `bb1` jumping to `bb2` and `bb4` jumping to `bb3`. -/
 def deadNestedJpCode : MonoCode :=
@@ -61,15 +88,40 @@ def deadNestedJpTarget : Program :=
       { id := 4, params := #[7], term := .jmp 3 #[7] }] }
     rodata := ByteArray.empty }
 
-/-- Zero-fold speculates on `letBind 7` then `jmp 10` at `bb1` inside `attemptReplay`. With
+/-- Inline callee matches its own join 11 before returning. Caller's dead join 11 must remain
+    dead so `.jmp 10` inside caller's dead join 11 does not pin outer join 10. -/
+def inlineCalleeCode : MonoCode :=
+  .jp 11 [8] (.ret 8) (.jmp 11 [.var 0])
+
+def inlineCalleeSameJpCode : MonoCode :=
+  .jp 10 [2] (.letBind 4 (.app ``UInt64.add [.var 2, .var 0]) (.ret 4))
+    (.jp 11 [3] (.jmp 10 [.var 3])
+      (.letBind 9 (.app `inlineCallee [.var 0]) (.ret 9)))
+
+def inlineCalleeSameJpSource : MonoProgram :=
+  ⟨`inlineCalleeSameJp,
+    [⟨`inlineCalleeSameJp, [0], inlineCalleeSameJpCode⟩,
+     ⟨`inlineCallee, [0], inlineCalleeCode⟩]⟩
+
+def inlineCalleeSameJpTarget : Program :=
+  { entry := { name := "inlineCalleeSameJp", params := #[0], isEntry := true, blocks := #[
+      { id := 0, term := .jmp 5 #[0] },
+      { id := 1, params := #[3], term := .jmp 2 #[3] },
+      { id := 2, params := #[2], stmts := #[.binOp .sub64 4 2 0], term := .ret 4 },
+      { id := 3, params := #[5], stmts := #[.binOp .add64 6 5 0], term := .ret 6 },
+      { id := 4, params := #[7], term := .jmp 3 #[7] },
+      { id := 5, params := #[8], term := .ret 8 }] }
+    rodata := ByteArray.empty }
+
+/-- Zero-fold speculates on `UInt64.add` then `jmp 10` at `bb1` inside `attemptReplay`. With
     `prune = false`, wrong candidate `bb2` is tried first, looks up `10` inside `attemptReplay`
-    and rolls back. Then `replayStatic` at `bb0` fails immediately at `letBind 7` before reaching
-    `.jmp 10`. Preserving `lookedUpJps` across rollback lets `chooseBlock` advance to `bb3`. -/
+    and rolls back. Then `replayStatic` at `bb0` fails immediately on `UInt64.add` before
+    reaching `.jmp 10`. Preserving `lookedUpJps` across rollback lets `chooseBlock` try `bb3`. -/
 def zeroFoldRollbackCode : MonoCode :=
   .letBind 1 (.ctor 0 [])
     (.jp 10 [2] (.letBind 4 (.atom (.lit (.uint64 42))) (.ret 4))
       (.cases 1
-        [(0, [], .letBind 7 (.atom (.lit (.uint64 1))) (.jmp 10 [.var 7])),
+        [(0, [], .letBind 7 (.app ``UInt64.add [.var 0, .var 0]) (.jmp 10 [.var 7])),
          (1, [], .ret 0)]
         none))
 
@@ -79,7 +131,7 @@ def zeroFoldRollbackSource : MonoProgram :=
 def zeroFoldRollbackTarget : Program :=
   { entry := { name := "zeroFoldRollback", params := #[0], isEntry := true, blocks := #[
       { id := 0, term := .jmp 1 #[] },
-      { id := 1, stmts := #[.constImm 7 1], term := .jmp 3 #[7] },
+      { id := 1, stmts := #[.binOp .add64 7 0 0], term := .jmp 3 #[7] },
       { id := 2, params := #[2], stmts := #[.constImm 4 42], term := .ret 4 },
       { id := 3, params := #[5], stmts := #[.constImm 6 42], term := .ret 6 }] }
     rodata := ByteArray.empty }
@@ -92,10 +144,24 @@ elab "dead_arm_bool_slot_ev" : term => do
   | .ok ev => return toExpr ev
 
 open Lean Elab Term in
+elab "wide_mixed_bool_slot_ev" : term => do
+  match LowerTrace.emitRaw wideMixedBoolSlotSource.entry wideMixedBoolSlotTarget
+      wideMixedBoolSlotSource [] with
+  | .error msg => throwError "wideMixedBoolSlot: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Elab Term in
 elab "dead_nested_jp_ev" : term => do
   match LowerTrace.emitRaw deadNestedJpSource.entry deadNestedJpTarget
       deadNestedJpSource [] with
   | .error msg => throwError "deadNestedJp: {msg}"
+  | .ok ev => return toExpr ev
+
+open Lean Elab Term in
+elab "inline_callee_same_jp_ev" : term => do
+  match LowerTrace.emitRaw inlineCalleeSameJpSource.entry inlineCalleeSameJpTarget
+      inlineCalleeSameJpSource [] with
+  | .error msg => throwError "inlineCalleeSameJp: {msg}"
   | .ok ev => return toExpr ev
 
 open Lean Elab Term in
@@ -106,7 +172,9 @@ elab "zero_fold_rollback_ev" : term => do
   | .ok ev => return toExpr ev
 
 def deadArmBoolSlotEv : LowerEvidence := dead_arm_bool_slot_ev
+def wideMixedBoolSlotEv : LowerEvidence := wide_mixed_bool_slot_ev
 def deadNestedJpEv : LowerEvidence := dead_nested_jp_ev
+def inlineCalleeSameJpEv : LowerEvidence := inline_callee_same_jp_ev
 def zeroFoldRollbackEv : LowerEvidence := zero_fold_rollback_ev
 
 theorem deadArmBoolSlot_emitRaw :
@@ -119,6 +187,16 @@ theorem deadArmBoolSlot_validated :
       deadArmBoolSlotEv.lowerCert = true := by
   decide +kernel
 
+theorem wideMixedBoolSlot_emitRaw :
+    LowerTrace.emitRaw wideMixedBoolSlotSource.entry wideMixedBoolSlotTarget
+      wideMixedBoolSlotSource [] = .ok wideMixedBoolSlotEv := by
+  kernel_refl_pruning
+
+theorem wideMixedBoolSlot_validated :
+    validateLowerProgramABI wideMixedBoolSlotSource [] wideMixedBoolSlotTarget
+      wideMixedBoolSlotEv.lowerCert = true := by
+  decide +kernel
+
 theorem deadNestedJp_emitRaw :
     LowerTrace.emitRaw deadNestedJpSource.entry deadNestedJpTarget
       deadNestedJpSource [] = .ok deadNestedJpEv := by
@@ -127,6 +205,16 @@ theorem deadNestedJp_emitRaw :
 theorem deadNestedJp_validated :
     validateLowerProgramABI deadNestedJpSource [] deadNestedJpTarget
       deadNestedJpEv.lowerCert = true := by
+  decide +kernel
+
+theorem inlineCalleeSameJp_emitRaw :
+    LowerTrace.emitRaw inlineCalleeSameJpSource.entry inlineCalleeSameJpTarget
+      inlineCalleeSameJpSource [] = .ok inlineCalleeSameJpEv := by
+  kernel_refl_pruning
+
+theorem inlineCalleeSameJp_validated :
+    validateLowerProgramABI inlineCalleeSameJpSource [] inlineCalleeSameJpTarget
+      inlineCalleeSameJpEv.lowerCert = true := by
   decide +kernel
 
 theorem zeroFoldRollback_emitRaw :
@@ -145,7 +233,11 @@ end LeanSVM.Compiler.LowerTraceJoinPruningRegression
 
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadArmBoolSlot_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadArmBoolSlot_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.wideMixedBoolSlot_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.wideMixedBoolSlot_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.deadNestedJp_validated
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.inlineCalleeSameJp_emitRaw
+#print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.inlineCalleeSameJp_validated
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.zeroFoldRollback_emitRaw
 #print axioms LeanSVM.Compiler.LowerTraceJoinPruningRegression.zeroFoldRollback_validated
